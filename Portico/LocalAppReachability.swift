@@ -1,12 +1,6 @@
 import Foundation
 import Network
 
-enum LocalAppReachabilityState: String, Equatable {
-    case unknown
-    case reachable
-    case unavailable
-}
-
 protocol LocalAppProbing {
     func probe(port: UInt16, timeout: TimeInterval, completion: @escaping (Bool) -> Void)
 }

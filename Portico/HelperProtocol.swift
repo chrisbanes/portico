@@ -87,12 +87,6 @@ struct RemovePortalResult: Codable, Equatable {
     let accepted: Bool
 }
 
-struct LocalAppCandidatePayload: Codable, Equatable {
-    let localAppPort: UInt16
-    let processLabel: String
-    let suggestedPortalName: String?
-}
-
 struct DiscoverLocalAppsResult: Codable, Equatable {
     let candidates: [LocalAppCandidatePayload]
 }
@@ -107,22 +101,6 @@ struct HelperEvent<Payload: Codable>: Codable {
     let event: HelperEventType
     let portalId: UUID
     let payload: Payload
-}
-
-enum PortalTailscaleState: String, Codable, Equatable {
-    case authenticating
-    case awaitingApproval
-    case connecting
-    case online
-    case stopped
-    case error
-}
-
-enum PortalPublicAccessStatus: String, Codable, Equatable {
-    case off
-    case publishing
-    case enabled
-    case blocked
 }
 
 struct PortalStatusPayload: Codable, Equatable {
