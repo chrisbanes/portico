@@ -12,8 +12,8 @@ Use the five canonical triage labels without translation. See
 
 ### GitHub Project
 
-Run the configured Project lifecycle through
-`docs/agents/run-github-project.md`.
+Orchestration facts and the Project binding are in
+`docs/agents/orchestrate.md`.
 
 ### UI tests
 
