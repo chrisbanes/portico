@@ -13,6 +13,8 @@
 #
 #   Scripts/test-legacy-exclusion-in-vm.sh            run it (downloads, Tart)
 #   Scripts/test-legacy-exclusion-in-vm.sh --dry-run  validate and print the plan only
+#   Scripts/test-legacy-exclusion-in-vm.sh --ci       run the guest steps on this
+#     machine instead of a VM; refused anywhere but a clean GitHub-hosted runner
 
 set -euo pipefail
 
@@ -38,13 +40,25 @@ plist="$repo_root/helper/packaging/macos/dev.chrisbanes.Portico.ServiceTest.plis
 recovery="$repo_root/Scripts/legacy-guard-probe/recovery.py"
 
 dry_run=0
+ci=0
 case "${1:-}" in
   "") ;;
   --dry-run) dry_run=1 ;;
-  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+  --ci) ci=1 ;;
+  *) echo "usage: $0 [--dry-run|--ci]" >&2; exit 2 ;;
 esac
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# The guest steps replace the production root and launch old apps, so without a
+# VM they may only run on a machine that is thrown away and never had Portico.
+refuse_unless_disposable() {
+  [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] ||
+    fail "--ci runs only on a GitHub-hosted runner"
+  local root="$HOME/Library/Application Support/Portico"
+  [[ ! -e "$root" && ! -L "$root" ]] || fail "--ci refuses a machine with a production root"
+}
+if ((ci)); then refuse_unless_disposable; fi
 
 validate() {
   [[ $(uname -s) == Darwin ]] || fail "the VM proof runs on a macOS host"
@@ -69,7 +83,7 @@ validate() {
   if ((dry_run)); then
     return
   fi
-  [[ -x "$tart" ]] || fail "Tart is required: https://tart.run"
+  ((ci)) || [[ -x "$tart" ]] || fail "Tart is required: https://tart.run"
   local tool
   for tool in curl go hdiutil shasum; do
     command -v "$tool" >/dev/null || fail "$tool is required"
@@ -77,6 +91,7 @@ validate() {
 }
 
 plan() {
+  if ((ci)); then echo "CI mode: steps 5 to 11 run on this runner; step 4 is skipped"; fi
   cat <<EOF
 Plan (image $image, VM $vm):
 host:
@@ -104,11 +119,12 @@ results: $results/summary.log
 EOF
 }
 
-# guest_script prints the steps run inside the VM, as its admin user.
+# guest_script prints the steps run inside the VM as its admin user, or on the
+# CI runner with PORTICO_GUEST_SHARED naming the products' parent.
 guest_script() {
   cat <<'GUEST'
 set -euo pipefail
-shared="/Volumes/My Shared Files"
+shared="${PORTICO_GUEST_SHARED:-/Volumes/My Shared Files}"
 for _ in {1..30}; do [[ -d "$shared/products" ]] && break; sleep 1; done
 w=~/portico-legacy
 rm -rf "$w"
@@ -290,7 +306,7 @@ cleanup() {
     "$tart" stop "$vm" >/dev/null 2>&1 || true
     wait "$vm_pid" 2>/dev/null || true
   fi
-  "$tart" delete "$vm" >/dev/null 2>&1 || true
+  ((ci)) || "$tart" delete "$vm" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -326,6 +342,12 @@ cp "$fixture" "$products/v3.json"
 cp "$plist" "$products/ServiceTest.plist"
 cp "$recovery" "$products/recovery.py"
 
+status=0
+if ((ci)); then
+  PORTICO_GUEST_SHARED="$work" /bin/bash -c "$(guest_script)" 2>&1 | tee "$results/summary.log" || status=$?
+  exit "$status"
+fi
+
 "$tart" clone "$image" "$vm"
 "$tart" run --no-graphics \
   --dir="products:$products:ro" \
@@ -340,6 +362,5 @@ for _ in {1..90}; do
 done
 "$tart" exec "$vm" true >/dev/null || fail "VM guest agent did not become ready"
 
-status=0
 "$tart" exec "$vm" /bin/bash -c "$(guest_script)" 2>&1 | tee "$results/summary.log" || status=$?
 exit "$status"
