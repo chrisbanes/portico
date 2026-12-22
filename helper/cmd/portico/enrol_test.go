@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -83,6 +84,10 @@ func TestDiscover(t *testing.T) {
 	want := `{"version":1,"command":"discover","candidates":[{"localAppPort":3000,"processLabel":"node","suggestedPortalName":"api"}]}` + "\n"
 	if got := cli(f, "discover", "--json"); got.stdout != want {
 		t.Errorf("JSON: %+v", got)
+	}
+	f.candidates = nil
+	if got := cli(f, "discover", "--json"); got.stdout != `{"version":1,"command":"discover","candidates":[]}`+"\n" {
+		t.Errorf("empty JSON: %+v", got)
 	}
 	f.reply = func(call) (any, error) { return nil, &management.Error{Code: "capabilityUnavailable"} }
 	if got := cli(f, "discover"); got.code != exitService || !strings.Contains(got.stderr, "portico create <name> <port>") {
@@ -210,6 +215,59 @@ func TestLoginStops(t *testing.T) {
 		got, opened := browse(context.Background(), f, nil, "login", "web", "--json")
 		if got.code != exitUnsatisfied || !strings.Contains(got.stdout, `"reason":"`+tc.reason+`"`) || len(opened) != 0 || strings.Contains(got.stdout+got.stderr, authURL) {
 			t.Errorf("%s: %+v %v", tc.reason, got, opened)
+		}
+	}
+}
+
+// The cancelled event can arrive before the snapshot that explains it.
+func TestLoginCancelledNamesTheCause(t *testing.T) {
+	rejected, removing := web(), web()
+	rejected.Lifecycle = installation.LifecyclePendingTailnetRejection
+	removing.Lifecycle = installation.LifecyclePendingRemoval
+	for _, tc := range []struct {
+		now    service.Snapshot // what getSnapshot says once cancelled
+		reason string
+	}{
+		{snapshot(9, rejected), "pendingTailnetRejection"},
+		{snapshot(9, removing), "pendingRemoval"},
+		{snapshot(9), "portalRemoved"},
+		{snapshot(9, connection(portal.StateAuthenticating)), "superseded"},
+	} {
+		f := standard()
+		f.script = []any{snapshot(8, connection(portal.StateAuthenticating)), service.EnrolmentEvent{Kind: service.EnrolmentCancelled, PortalID: webID}}
+		f.hang = true
+		f.reply = func(call) (any, error) {
+			f.snap = tc.now
+			return management.Receipt{RequestID: "r"}, nil
+		}
+		got, _ := browse(context.Background(), f, nil, "login", "web", "--json")
+		if got.code != exitUnsatisfied || !strings.Contains(got.stdout, `"reason":"`+tc.reason+`"`) {
+			t.Errorf("%s: %+v", tc.reason, got)
+		}
+	}
+}
+
+// A resume cut off before it was sent is not a refusal.
+func TestResumeEnrolmentCutOff(t *testing.T) {
+	for _, detach := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := standard()
+		f.script, f.hang = []any{snapshot(8, connection(portal.StateAuthenticating))}, true
+		f.reply = func(call) (any, error) {
+			if detach {
+				cancel()
+				return nil, context.Canceled
+			}
+			return nil, net.ErrClosed
+		}
+		code, reason := exitUnsatisfied, "disconnected"
+		if detach {
+			code, reason = exitInterrupted, reasonDetached
+		}
+		got, _ := browse(ctx, f, nil, "login", "web", "--json")
+		if got.code != code || !strings.Contains(got.stdout, `"reason":"`+reason+`"`) {
+			t.Errorf("%s: %+v", reason, got)
 		}
 	}
 }

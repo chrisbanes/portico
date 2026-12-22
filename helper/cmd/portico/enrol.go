@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/chrisbanes/portico/helper/internal/discovery"
 	"github.com/chrisbanes/portico/helper/internal/installation"
 	"github.com/chrisbanes/portico/helper/internal/management"
 	"github.com/chrisbanes/portico/helper/internal/portal"
@@ -48,7 +50,7 @@ func (s *session) discover(ctx context.Context) *failure {
 	}
 	switch {
 	case s.o.json:
-		s.emit(document{Candidates: result.Candidates})
+		s.emit(document{Candidates: append([]discovery.Candidate{}, result.Candidates...)})
 	case len(result.Candidates) == 0:
 		fmt.Fprintln(s.stdout, "No Local Apps found.")
 	default:
@@ -149,7 +151,14 @@ func (s *session) enrol(ctx context.Context, portalID string, minRevision uint64
 				return end(lost(ctx))
 			case event.RequestID != requestID:
 			case event.Kind == service.EnrolmentCancelled:
-				return end(waitResult{Reason: "superseded"})
+				// The same change that ended the attempt may not have been read
+				// yet: ask for it, so it is named.
+				var snap service.Snapshot
+				if err := s.call(ctx, "getSnapshot", nil, nil, &snap); err != nil {
+					return end(lost(ctx))
+				}
+				_, reason := enrolmentState(snap, portalIn(snap, portalID))
+				return end(waitResult{Reason: cmp.Or(reason, "superseded")})
 			case event.Kind == service.EnrolmentFailed:
 				return end(waitResult{Reason: "loginFailed"})
 			case event.Kind == service.EnrolmentAuthenticationURL:
@@ -176,18 +185,20 @@ func (s *session) enrol(ctx context.Context, portalID string, minRevision uint64
 			m := &management.Mutation{RequestID: newRequestID(), IssuedAt: time.Now().UTC(), ExpectedRevision: snap.Revision}
 			var receipt management.Receipt
 			err := s.call(ctx, "resumeEnrolment", m, service.ResumeEnrolmentParams{PortalID: portalID}, &receipt)
+			var refused *management.Error
 			switch {
 			case err == nil:
 				requestID, e.receipt = m.RequestID, &receipt
-			// A lost reply cannot be recovered: a new connection gets no URL.
-			case errors.Is(err, management.ErrUncertain):
+			// Not a refusal: the call was cut off. A lost reply cannot be
+			// recovered, as a new connection gets no URL.
+			case !errors.As(err, &refused):
 				return end(lost(ctx))
 			default:
-				switch code := callFailure(err).wire.Code; service.Code(code) {
+				switch service.Code(refused.Code) {
 				// The state moved; the snapshot that says so is on its way.
 				case service.CodeRevisionConflict, service.CodeNotAvailable:
 				default:
-					return end(waitResult{Reason: code})
+					return end(waitResult{Reason: string(refused.Code)})
 				}
 			}
 		}
