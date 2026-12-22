@@ -1,8 +1,7 @@
 # `portico` command line client
 
-`portico` manages Portals that already exist, through the running
-[`portico-service`](service-lifecycle.md). It does not create Portals, sign in
-to Tailscale or change settings, and it is not packaged yet:
+`portico` creates, signs in and manages Portals through the running
+[`portico-service`](service-lifecycle.md). It is not packaged yet:
 
 ```shell
 cd helper && go build ./cmd/portico
@@ -19,6 +18,10 @@ cd helper && go build ./cmd/portico
 | `start <portal>`, `stop <portal>` | Sets whether the Portal should run |
 | `edit <portal> <port \| http(s)://host:port>` | Changes the destination; a bare port is a Local App |
 | `remove <portal>` | Removes the Portal, or retries a removal that failed |
+| `logging [enabled\|disabled]` | Shows or sets the [logging choice](#logging-choice) |
+| `discover` | Lists Local Apps: port, process and suggested name |
+| `create <name> <port \| http(s)://host:port>` | Creates a private Portal; a bare port is a Local App |
+| `login <portal>` | [Signs the Portal in](#signing-in) to Tailscale |
 
 `<portal>` is a UUID, or a Portal Name that only one Portal has.
 
@@ -26,11 +29,58 @@ cd helper && go build ./cmd/portico
 tailnet. It asks you to type `yes`; without a terminal, or with `--json`, pass
 `--yes`.
 
+## Logging choice
+
+One setting for all Portals: whether Tailscale's standard
+[operational support logging](https://tailscale.com/docs/features/logging) is
+on, so their logs are sent to Tailscale. Changing it restarts active Portals.
+It is `undecided` until you set it, and nothing chooses it for you; `create`
+fails with `loggingChoiceRequired` until then.
+
+## Creating a Portal
+
+```shell
+portico logging disabled      # or enabled, once
+portico discover
+portico create web 3000       # prints the new Portal ID
+portico login web --wait
+```
+
+The service validates the name and destination. `create` returns once the
+Portal is saved; sign it in with `login`, or pass `--wait` to do both.
+
+Where automatic discovery is not available, `discover` says so and `create`
+with an explicit port still works.
+
+If `create` ends uncertain, check `portico list` before running it again: a
+second `create` makes a second Portal.
+
+## Signing in
+
+`login` waits until the Portal can sign in, asks the service for a Tailscale
+sign-in URL, prints it and opens it. Without `--wait` it exits once the URL is
+shown, or at once if the Portal is already online. With `--wait`, and in
+`create --wait`, it continues until the Portal is online.
+
+The URL is shown only by the run that asked for it, and is not saved or logged.
+Run `login` again for a new one; that ends the earlier run's sign-in.
+
+| Run | URL goes to |
+| --- | --- |
+| `login` | stdout |
+| `login --json` | the `authenticationURL` field |
+| with `--wait`, with or without `--json` | stderr |
+
+The browser is opened with `open` on macOS, or `xdg-open` on Linux when
+`DISPLAY` or `WAYLAND_DISPLAY` is set, and only for an `https` URL. It is not
+opened in an SSH session (`SSH_CONNECTION` set) or with `--no-browser`.
+
 ## Flags
 
 - `--json` prints one JSON document.
-- `--wait` (`start`, `stop`, `edit`, `remove`) waits after the change is
-  accepted. See [Waiting](#waiting).
+- `--wait` (`start`, `stop`, `edit`, `remove`, `create`, `login`) waits after
+  the change is accepted. See [Waiting](#waiting).
+- `--no-browser` (`login`, `create --wait`) only prints the sign-in URL.
 - `--variant production|dev|test` selects the service; `production` is the
   default. `test` also needs `--runtime-dir` with an absolute path.
 
@@ -44,8 +94,13 @@ Without `--wait`, success means only that the service saved the change.
 | `stop` | it is set to stopped and reports no connection, or a stopped one | `closeFailed`, `superseded`, `portalRemoved`, `pendingRemoval`, `pendingTailnetRejection`, `unavailable`, `loggingChoiceRequired` |
 | `edit` | the new destination is saved | `superseded`, `portalRemoved` |
 | `remove` | the Portal is gone | `removalFailed`, `unavailable`, `loggingChoiceRequired` |
+| `create`, `login` | the Portal is online | `pendingTailnetRejection`, `pendingRemoval`, `portalRemoved`, `superseded`, `loginFailed`, `awaitingApproval`, `error`, `startFailed`, `unavailable`, `loggingChoiceRequired` |
 
-`superseded` means the setting was changed again before the wait ended.
+`superseded` means the setting was changed again before the wait ended. For
+`create` and `login` it means the Portal was stopped, or its sign-in was ended,
+for example by another `login`. If the service refuses the sign-in request, the
+reason is its error code. `login` without `--wait` stops with the same reasons
+if it cannot show a URL.
 `unavailable` is the service's runtime. Any wait also stops with `disconnected`
 if the service connection is lost. These exit 7. Ctrl-C stops waiting with
 reason `detached` and exit 130; the accepted change stays. There is no timeout.
@@ -58,10 +113,14 @@ is missed.
 ## JSON
 
 Every document has `version` (1) and `command`, plus what applies of
-`portals`, `portal`, `url`, `report`, `receipt`, `wait`
-(`satisfied`, `reason`) and `error` (`code`, `field`, `portalID`, `retryable`,
+`portals`, `portal`, `url`, `report`, `logging`, `candidates`,
+`authenticationURL`, `receipt`, `wait` (`satisfied`, `reason`) and `error` (`code`, `field`, `portalID`, `retryable`,
 `requestID`). Portal objects are the service's snapshot records. Errors are
 also printed to stdout.
+
+For `create`, `receipt.portalID` is the new Portal. For `login`, `receipt` is
+the sign-in request's, absent if none was made; `wait` is absent when a `login`
+without `--wait` delivered a URL.
 
 ## Exit codes
 
