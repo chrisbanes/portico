@@ -502,7 +502,8 @@ evidence holds:
   flags, the identity tree and the root's entries stay unchanged. Without
   the flag, every reader's `save` succeeds, so the check is sensitive.
   `Scripts/test-legacy-exclusion-in-vm.sh` repeats this with the real
-  v0.0.1 and v0.0.2 apps. Every v0.0.2 node start follows a successful save,
+  v0.0.1 and v0.0.2 apps, in CI on GitHub's macOS 26 runner; macOS 27 is
+  untested. Every v0.0.2 node start follows a successful save,
   so a reader that can neither load nor save starts no Portal.
 - **Failure reasons.** A failed or missing guard is reported as
   `unsupportedState`, in `service.startupFailure` and as the reply error, as

@@ -135,7 +135,9 @@ automatically.
 `Scripts/verify-legacy-guard.sh` compiles the reader from every `v*` tag that
 has one, and from `63a15de`, the last commit that had one, and runs `TestLegacyReadersExcludedAtEveryPhase` against them. CI
 runs it in the `Legacy guard` job. `Scripts/test-legacy-exclusion-in-vm.sh`
-repeats the proof with the real released apps in a Tart VM.
+repeats the proof with the real released apps, in a Tart VM or, with `--ci`,
+directly on a disposable GitHub runner. The `Service cutover` workflow runs it
+that way on macOS 26; macOS 27 is untested.
 
 **Uninstalling.** The guards keep the immutable flag after the service is
 removed. Deleting the Portico folder in `~/Library/Application Support`
@@ -215,6 +217,10 @@ confirmation. That unregisters the agent, so every Portal goes offline, and the
 choice survives relaunches until Turn On, which repeats the cutover. It is
 separate from Launch at Login, which only opens the app. Quitting the app
 changes nothing: the service and its Portals keep running.
+
+The `Service cutover` workflow registers and unregisters the Dev service of a
+Debug build with the real `SMAppService`, on GitHub's macOS 26 runner. macOS 27
+is untested.
 
 **Updates.** A service that is already registered keeps running its old
 executable after the app is updated. Turning it off and on starts the new one;
