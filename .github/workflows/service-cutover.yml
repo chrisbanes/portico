@@ -107,8 +107,15 @@ jobs:
           }
           quit_app() {
             exited "$app_pid" && fail "the app exited by itself"
-            kill "$app_pid"
+            # A real quit, not a signal: applicationWillTerminate must run. This is
+            # how the app itself asks an older copy to quit; it needs no Automation consent.
+            osascript -l JavaScript -e 'function run(argv) {
+              ObjC.import("AppKit")
+              const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]))
+              if (app.isNil() || !app.terminate) throw new Error("the quit request was not sent")
+            }' "$app_pid" || fail "the app could not be asked to quit"
             wait_for "the app to quit" exited "$app_pid"
+            wait "$app_pid" || fail "the app did not quit normally"
           }
 
           prove() {

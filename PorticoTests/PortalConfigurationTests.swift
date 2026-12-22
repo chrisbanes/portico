@@ -12,12 +12,12 @@ final class PortalConfigurationTests: XCTestCase {
         }
     }
 
-    func testDestinationRejectsMissingExtraAndCrossKindJSONMembers() throws {
+    func testDestinationDecodingRejectsMissingMembersAndUnknownKindsAndSchemes() throws {
         for json in [
             #"{"kind":"localApp"}"#,
-            #"{"kind":"localApp","port":80,"host":"example.com"}"#,
-            #"{"kind":"remoteApp","scheme":"https","host":"example.com","port":443,"extra":true}"#,
             #"{"kind":"remoteApp","scheme":"https","host":"example.com"}"#,
+            #"{"kind":"socket","port":80}"#,
+            #"{"kind":"remoteApp","scheme":"ftp","host":"example.com","port":443}"#,
         ] {
             XCTAssertThrowsError(try JSONDecoder().decode(PortalDestination.self, from: Data(json.utf8)), json)
         }

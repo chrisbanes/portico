@@ -208,6 +208,12 @@ Items. It keeps watching while it waits: an older Portico launched meanwhile
 makes it withdraw the registration and wait again, and quitting withdraws it
 too, because nobody would be watching when the approval arrives.
 
+The app cannot close two gaps alone. If it crashes or is force quit while
+approval is pending, the registration stays, so an approval given later starts
+the service even if an older Portico is running by then. And while it is
+watching, it looks every 2 seconds, so an older Portico launched just before
+the approval can overlap with the service for up to that long.
+
 **Status.** A registered agent is only eligible to run. The app shows it as
 connected only after its first snapshot, and as "Service not running" after 15
 seconds without one.

@@ -30,8 +30,6 @@ final class PorticoUITests: XCTestCase {
         let overview = app.descendants(matching: .any)["management-overview"]
         XCTAssertTrue(overview.waitForExistence(timeout: 3), app.debugDescription)
         assertOneFocusedManagementWindow(app)
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        assertOneFocusedManagementWindow(app)
         app.descendants(matching: .any)["management-sidebar-settings"].click()
         XCTAssertTrue(app.staticTexts["settings-heading"].waitForExistence(timeout: 3))
         app.descendants(matching: .any)["management-sidebar-overview"].click()
@@ -47,6 +45,10 @@ final class PorticoUITests: XCTestCase {
         assertOneFocusedManagementWindow(app)
         app.typeKey("d", modifierFlags: [.command, .shift])
         XCTAssertTrue(app.staticTexts["diagnostics-heading"].waitForExistence(timeout: 3))
+        // Diagnostics has the focus now, so the shortcut has something to change.
+        XCTAssertTrue(focusedManagementWindow(app).waitForNonExistence(timeout: 3), app.debugDescription)
+        app.typeKey("o", modifierFlags: [.command, .shift])
+        assertOneFocusedManagementWindow(app)
         app.typeKey("q", modifierFlags: .command)
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 5))
     }
@@ -76,9 +78,15 @@ final class PorticoUITests: XCTestCase {
         replaceText(in: portalName, with: "Invalid Name")
         portalName.typeKey(.return, modifierFlags: [])
         XCTAssertEqual(portalName.value(forKey: "hasKeyboardFocus") as? Bool, true)
-        replaceText(in: portalName, with: "manual-portal")
         replaceText(in: localPort, with: "0")
+        // A valid name moves on, so staying put above was the validator's choice.
+        replaceText(in: portalName, with: "manual-portal")
+        portalName.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(wait(NSPredicate(format: "hasKeyboardFocus == true"), localPort, 3), app.debugDescription)
+        let error = app.descendants(matching: .any)["add-portal-error"]
+        XCTAssertFalse(error.exists)
         localPort.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(error.waitForExistence(timeout: 3), app.debugDescription)
         XCTAssertEqual(localPort.value(forKey: "hasKeyboardFocus") as? Bool, true)
         app.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
@@ -88,6 +96,8 @@ final class PorticoUITests: XCTestCase {
         XCTAssertTrue(waitForValue("", element: portalName, timeout: 3))
         XCTAssertEqual(localPort.value as? String, "")
         app.buttons["add-portal-back"].click()
+        // Escape discarded the candidates with the rest of the draft.
+        app.buttons["refresh-local-apps"].click()
         XCTAssertTrue(candidate.waitForExistence(timeout: 3))
         candidate.click()
         replaceText(in: portalName, with: "manual-portal")
@@ -114,13 +124,15 @@ final class PorticoUITests: XCTestCase {
         let port = app.textFields["selected-edit-local-app-port"]
         replaceText(in: port, with: "8081")
         app.buttons["selected-update-destination"].click()
-        XCTAssertTrue(waitForValue("8081", element: port, timeout: 3), app.debugDescription)
+        let selectedName = app.staticTexts["selected-portal-name"]
         app.buttons["management-sidebar-portal-second-portal"].click()
-        XCTAssertTrue(waitForValue("second-portal", element: app.staticTexts["selected-portal-name"], timeout: 3))
+        XCTAssertTrue(waitForValue("second-portal", element: selectedName, timeout: 3))
         XCTAssertTrue(waitForValue("8080", element: port, timeout: 3), app.debugDescription)
 
+        // Selecting again rebuilds the field from the snapshot, not from what was typed.
         first.click()
-        XCTAssertTrue(waitForValue("Enabled", element: desiredState, timeout: 3))
+        XCTAssertTrue(waitForValue("first-portal", element: selectedName, timeout: 3))
+        XCTAssertTrue(waitForValue("8081", element: port, timeout: 3), app.debugDescription)
         app.buttons["selected-start-stop"].click()
         XCTAssertTrue(waitForValue("Stopped", element: desiredState, timeout: 3))
         openMenuBarExtra(app)
@@ -200,7 +212,6 @@ final class PorticoUITests: XCTestCase {
         for identifier in [
             "launch-at-login-status", "enable-launch-at-login", "disable-launch-at-login",
             "retry-launch-at-login", "launch-at-login-error", "launch-at-login-unavailable",
-            "overview-launch-at-login-offer", "launch-at-login-offer", "login-offer-reminder",
         ] {
             XCTAssertFalse(app.descendants(matching: .any)[identifier].exists, identifier)
         }
@@ -227,11 +238,14 @@ final class PorticoUITests: XCTestCase {
 
     private func assertOneFocusedManagementWindow(_ app: XCUIApplication, line: UInt = #line) {
         let windows = app.windows.matching(NSPredicate(format: "identifier == %@", "management"))
-        let focused = app.windows.matching(
-            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", "management")
-        )
-        XCTAssertTrue(focused.firstMatch.waitForExistence(timeout: 3), app.debugDescription, line: line)
+        XCTAssertTrue(focusedManagementWindow(app).waitForExistence(timeout: 3), app.debugDescription, line: line)
         XCTAssertEqual(windows.count, 1, app.debugDescription, line: line)
+    }
+
+    private func focusedManagementWindow(_ app: XCUIApplication) -> XCUIElement {
+        app.windows.matching(
+            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", "management")
+        ).firstMatch
     }
 
     private func focused(_ app: XCUIApplication, _ identifier: String) -> XCUIElement {

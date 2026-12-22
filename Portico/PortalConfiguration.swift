@@ -43,26 +43,20 @@ enum PortalDestination: Codable, Equatable {
         case host
     }
 
+    /// The service already validated what it sends. Refusing one destination
+    /// here would hide every Portal, so only user input is validated.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let allKeys = try decoder.container(keyedBy: DynamicCodingKey.self)
-        let keys = Set(allKeys.allKeys.map(\.stringValue))
         let kind = try container.decode(String.self, forKey: .kind)
         switch kind {
         case "localApp":
-            guard keys == ["kind", "port"],
-                  let destination = Self(localAppPort: try container.decode(UInt16.self, forKey: .port))
-            else { throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Invalid Local App destination.") }
-            self = destination
+            self = .localApp(port: try container.decode(UInt16.self, forKey: .port))
         case "remoteApp":
-            guard keys == ["kind", "scheme", "host", "port"],
-                  let destination = Self(
-                    remoteAppScheme: try container.decode(RemoteAppScheme.self, forKey: .scheme),
-                    host: try container.decode(String.self, forKey: .host),
-                    port: try container.decode(UInt16.self, forKey: .port)
-                  )
-            else { throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Invalid Remote App destination.") }
-            self = destination
+            self = .remoteApp(
+                scheme: try container.decode(RemoteAppScheme.self, forKey: .scheme),
+                host: try container.decode(String.self, forKey: .host),
+                port: try container.decode(UInt16.self, forKey: .port)
+            )
         default:
             throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Unknown Portal destination kind.")
         }
@@ -129,13 +123,6 @@ enum PortalDestination: Codable, Equatable {
         return false
     }
 
-}
-
-private struct DynamicCodingKey: CodingKey {
-    let stringValue: String
-    init?(stringValue: String) { self.stringValue = stringValue }
-    let intValue: Int? = nil
-    init?(intValue: Int) { return nil }
 }
 
 private func isValidDNSLabel<Bytes: BidirectionalCollection>(_ bytes: Bytes) -> Bool where Bytes.Element == UInt8 {

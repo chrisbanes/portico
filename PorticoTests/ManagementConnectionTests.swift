@@ -48,6 +48,23 @@ final class ManagementConnectionTests: XCTestCase {
         XCTAssertEqual(snapshots[0].alerts.first?.createdAt, Date(timeIntervalSince1970: 1_767_225_600))
     }
 
+    func testADestinationTheServiceAcceptedIsShownEvenIfTheUserCouldNotTypeIt() async {
+        let portal = portalJSON("one").replacingOccurrences(
+            of: #"{"kind":"localApp","port":3000}"#,
+            with: #"{"kind":"remoteApp","scheme":"https","host":"127.example.com","port":443,"later":true}"#
+        )
+        server.onCall = { _, peer in
+            peer.send(#"{"type":"snapshot","snapshot":\#(snapshotJSON(sequence: 1, portals: [portal]))}"#)
+        }
+        connection.start()
+        await wait { !self.snapshots.isEmpty || self.events.last == .disconnected(.incompatible) }
+        XCTAssertEqual(
+            snapshots.first?.portals.map(\.destination),
+            [.remoteApp(scheme: .https, host: "127.example.com", port: 443)]
+        )
+        XCTAssertNil(PortalDestination(remoteAppScheme: .https, host: "127.example.com", port: 443))
+    }
+
     func testIncompatibleVersionStopsUntilStartedAgain() async {
         server.hello = #"{"type":"error","error":{"code":"incompatibleVersion","retryable":false},"supportedVersions":[2]}"#
         connection.start()
@@ -87,6 +104,20 @@ final class ManagementConnectionTests: XCTestCase {
         connection.start()
         await wait { self.snapshots.first?.service.startupFailure == .unsupportedState }
         XCTAssertEqual(server.calls.map(\.method), ["subscribe", "getSnapshot"])
+    }
+
+    func testAnyOtherSubscriptionErrorReconnectsInsteadOfLookingLive() async {
+        server.onCall = { call, peer in
+            let refused = call.method == "subscribe" && self.server.accepted == 1
+            let body = refused
+                ? #""error":{"code":"capacityExceeded","retryable":true}"#
+                : #""result":\#(call.method == "subscribe" ? "{}" : snapshotJSON(sequence: 0))"#
+            peer.send(#"{"type":"reply","callID":"\#(call.id)",\#(body)}"#)
+        }
+        connection.start()
+        await wait { self.server.calls.count == 2 }
+        XCTAssertEqual(server.calls.map(\.method), ["subscribe", "subscribe"])
+        XCTAssertEqual(events, [.connected, .disconnected(.lost), .connected])
     }
 
     // MARK: Framing

@@ -140,7 +140,6 @@ final class PortalController: ObservableObject {
 
     var isLoaded: Bool { snapshot != nil }
     var canResetTailnet: Bool { snapshot?.availability["resetTailnet"]?.available == true }
-    var isLaunchAtLoginOfferCapable: Bool { snapshot?.service.launchAtLoginOfferCapable == true }
     var pendingPortals: [ServicePortal] { portals.filter { $0.lifecycle == .pendingTailnetRejection } }
     var pendingRemovalPortals: [ServicePortal] { portals.filter { $0.lifecycle == .pendingRemoval } }
     /// Whether the overview has something to recover, retry or acknowledge.
@@ -197,7 +196,8 @@ final class PortalController: ObservableObject {
     private var position: (epoch: String, sequence: UInt64)?
     private var connectionDeadline: ScheduledTask?
     private var recoveryTask: ScheduledTask?
-    /// Effects of accepted requests, run once their revision is visible.
+    /// Effects of accepted requests, run once their revision is visible or the
+    /// connection that would show it ends.
     private var acceptedEffects: [(revision: UInt64, run: () -> Void)] = []
     /// The request behind each Portal's one sign-in this app may open.
     private var authenticationRequests: [UUID: UUID] = [:]
@@ -290,6 +290,14 @@ final class PortalController: ObservableObject {
         // The client has already settled every call, so nothing is dispatched.
         recoveryTask?.cancel()
         recoveryTask = nil
+        // A receipt is final, so its effects need no snapshot that may never come.
+        runAcceptedEffects { _ in true }
+    }
+
+    private func runAcceptedEffects(where isDue: (UInt64) -> Bool) {
+        let effects = acceptedEffects.filter { isDue($0.revision) }
+        acceptedEffects.removeAll { isDue($0.revision) }
+        effects.forEach { $0.run() }
     }
 
     private func setLink(_ new: Link) {
@@ -376,9 +384,7 @@ final class PortalController: ObservableObject {
         noteRemovals(since: previous)
         updateMessage()
 
-        let effects = acceptedEffects.filter { isFirstOfConnection || $0.revision <= new.revision }
-        acceptedEffects.removeAll { isFirstOfConnection || $0.revision <= new.revision }
-        effects.forEach { $0.run() }
+        runAcceptedEffects { $0 <= new.revision }
 
         if previous == nil { onFirstSnapshot?(new) }
         onLaunchAtLoginOfferChange?()

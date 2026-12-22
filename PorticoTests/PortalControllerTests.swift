@@ -46,7 +46,6 @@ final class PortalControllerTests: XCTestCase {
     // MARK: Overview and creation
 
     func testFirstRunGuidanceAndEntryPoints() {
-        _ = controller
         XCTAssertFalse(controller.isLoaded)
         XCTAssertFalse(controller.invitesFirstPortal)
         start(.fixture(logging: .undecided, offer: .notOffered, suffix: nil))
@@ -57,15 +56,23 @@ final class PortalControllerTests: XCTestCase {
         XCTAssertEqual(controller.message, "Choose an operational-support logging setting before adding a Portal.")
         XCTAssertFalse(controller.actionAvailability().addPortal)
 
-        controller.setOperationalLogging(.disabled)
-        XCTAssertEqual(client.mutations, [.setOperationalLogging(.disabled)])
-        push(.fixture(sequence: 2, revision: 2, logging: .disabled, offer: .notOffered, suffix: nil))
-        client.accept(revision: 2)
-        XCTAssertTrue(controller.invitesFirstPortal)
-        XCTAssertTrue(controller.actionAvailability().addPortal)
+        for choice in [OperationalLoggingPreference.enabled, .disabled] {
+            let client = FakeManagementClient()
+            let controller = makeController(client)
+            client.connect(.fixture(logging: .undecided, offer: .notOffered, suffix: nil))
+            XCTAssertFalse(controller.invitesFirstPortal)
+            controller.setOperationalLogging(choice)
+            XCTAssertEqual(client.mutations, [.setOperationalLogging(choice)])
+            client.onEvent?(.snapshot(.fixture(sequence: 2, revision: 2, logging: choice, offer: .notOffered, suffix: nil)))
+            client.accept(revision: 2)
+            XCTAssertTrue(controller.invitesFirstPortal)
+            controller.portalName = "demo"
+            controller.localAppPort = "3000"
+            XCTAssertTrue(controller.actionAvailability().addPortal)
 
-        push(.fixture(sequence: 3, revision: 3, portals: [first]))
-        XCTAssertFalse(controller.invitesFirstPortal)
+            client.onEvent?(.snapshot(.fixture(sequence: 3, revision: 3, logging: choice, portals: [first])))
+            XCTAssertFalse(controller.invitesFirstPortal)
+        }
     }
 
     func testCreationDraftLifecycle() {
@@ -103,6 +110,42 @@ final class PortalControllerTests: XCTestCase {
         XCTAssertEqual(controller.creationResult, .created(created.id))
         XCTAssertFalse(controller.isCreatingPortal)
         XCTAssertEqual(controller.portalName, "")
+    }
+
+    func testRemoteAppCreation() {
+        start(.fixture())
+        controller.creationKind = .remoteApp
+        controller.portalName = "wiki"
+        controller.remoteAppHost = "App.example.com"
+        controller.remoteAppPort = "443"
+        XCTAssertNil(controller.addPortal())
+        let destination = PortalDestination.remoteApp(scheme: .https, host: "app.example.com", port: 443)
+        XCTAssertEqual(client.mutations, [.createPortal(name: "wiki", destination: destination, publicAccess: .private)])
+
+        let created = ServicePortal.fixture(name: "wiki", destination: destination, state: .authenticating)
+        push(.fixture(sequence: 2, revision: 2, portals: [created]))
+        client.accept(revision: 2, portalID: created.id)
+        XCTAssertEqual(controller.creationResult, .created(created.id), "the sheet opens the new Portal")
+        XCTAssertEqual(portal(created.id).destination, destination)
+        XCTAssertEqual(controller.creationKind, .localApp)
+        XCTAssertEqual(controller.remoteAppHost + controller.remoteAppPort, "")
+    }
+
+    func testLosingTheServiceAfterTheReceiptFinishesTheCreation() {
+        start(.fixture())
+        fillDraft()
+        controller.addPortal()
+        client.accept(revision: 2, portalID: first.id)
+        XCTAssertTrue(controller.isCreatingPortal)
+        client.drop()
+        XCTAssertFalse(controller.isCreatingPortal)
+        XCTAssertEqual(controller.creationResult, .created(first.id))
+        XCTAssertEqual(controller.pendingRequestNotices, [])
+
+        client.connect(.fixture(epoch: "b", revision: 2, portals: [first]))
+        XCTAssertEqual(controller.creationResult, .created(first.id))
+        XCTAssertEqual(client.sent.count, 1)
+        XCTAssertTrue(controller.actionAvailability(for: first).stop)
     }
 
     func testDiscoveryDraftBackCancelAndCommit() {
@@ -393,6 +436,7 @@ final class PortalControllerTests: XCTestCase {
             (.fixture(freshness: .lastKnown), nil, "Online — Last Known • Enabled • Reachable"),
             (.fixture(state: .awaitingApproval), nil, "Awaiting approval • Enabled • Reachable"),
             (.fixture(lifecycle: .pendingRemoval, state: nil), nil, "Removing"),
+            (.fixture(lifecycle: .pendingRemoval, state: nil, problem: .removalFailed), nil, "Removing"),
             (.fixture(lifecycle: .pendingTailnetRejection, state: nil), nil, "Cleanup in progress"),
         ]
         start(.fixture(portals: cases.map(\.0)))
@@ -411,6 +455,7 @@ final class PortalControllerTests: XCTestCase {
             .fixture(sequence: 2, runtime: .unavailable, portals: [first]),
             .fixture(sequence: 4, portals: [.fixture(lifecycle: .pendingRemoval)]),
             .fixture(sequence: 6, portals: [.fixture(lifecycle: .pendingTailnetRejection)]),
+            .fixture(sequence: 8, portals: [.fixture(lifecycle: .pendingRemoval, problem: .removalFailed)]),
         ]
         for snapshot in attention {
             push(snapshot)
@@ -518,6 +563,25 @@ final class PortalControllerTests: XCTestCase {
         unhealthy.service.persistenceHealthy = false
         push(unhealthy)
         XCTAssertEqual(controller.serviceStatus, .persistenceUnavailable)
+    }
+
+    func testAFailedLoggingRestartIsAnnouncedOnceAndCanBeRetried() {
+        start(.fixture())
+        controller.setOperationalLogging(.disabled)
+        push(.fixture(sequence: 2, revision: 2, runtime: .starting, logging: .disabled))
+        client.accept(revision: 2)
+        XCTAssertEqual(controller.serviceStatus, .restarting)
+        push(.fixture(sequence: 3, revision: 2, runtime: .unavailable, logging: .disabled))
+        XCTAssertEqual(controller.serviceStatus, .runtimeUnavailable)
+        XCTAssertEqual(announced.last, "Logging preference restart failed.")
+        XCTAssertTrue(controller.requiresAttention)
+        XCTAssertEqual(controller.operationalLogging, .disabled, "the choice is saved even so")
+
+        controller.retryService()
+        XCTAssertEqual(client.mutations.last, .retryRuntime)
+        client.accept(revision: 2)
+        push(.fixture(sequence: 4, revision: 2, logging: .disabled))
+        XCTAssertEqual(announced.last, "Service connected.", "a later start is not this restart")
     }
 
     func testRejectedLoggingChangeKeepsThePreference() {

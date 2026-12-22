@@ -453,7 +453,11 @@ final class ManagementConnection: ManagementClient {
         read("subscribe", NoParams()) { [weak self] (result: Result<Subscribed, ManagementCallError>) in
             // A service whose state could not load refuses the stream but still
             // explains itself in its only snapshot.
-            guard let self, case .failure(.service) = result else { return }
+            guard let self, case let .failure(.service(error)) = result else { return }
+            guard error.code == .unsupportedState || error.code == .persistenceUnavailable else {
+                // Without the stream this connection would only look live.
+                return self.end(.lost)
+            }
             self.read("getSnapshot", NoParams()) { [weak self] (result: Result<ServiceSnapshot, ManagementCallError>) in
                 guard let self else { return }
                 switch result {
