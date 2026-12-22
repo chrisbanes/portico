@@ -42,6 +42,8 @@ final class ManagementRouting: ObservableObject {
 
     @Published private(set) var destination = Destination.overview
     @Published private(set) var requestRevision = 0
+    /// Set to open the management window without a user action.
+    @Published var presentsWindow = false
 
     func requestOverview() {
         destination = .overview
@@ -61,12 +63,10 @@ final class ManagementRouting: ObservableObject {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let appVariant: AppVariant
-    let supervisor: HelperSupervisor
     let portalController: PortalController
     let launchAtLoginController: LaunchAtLoginController?
     let managementRouting = ManagementRouting()
     let windowActivation = AppWindowActivation()
-    private var requestsInitialManagementWindow = false
 
     override init() {
         let appVariant: AppVariant
@@ -75,112 +75,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             fatalError("Portico app variant metadata is invalid.")
         }
-        let foundationSupportDirectory = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        )[0]
-        let selectedRoot = foundationSupportDirectory.appendingPathComponent(
-            appVariant.supportDirectoryName,
-            isDirectory: true
-        )
-        let scheduler = MainQueueScheduler()
-
+        var client: ManagementClient = ManagementConnection(endpoint: .user(variant: appVariant.endpointName))
+        var requestStore = PendingRequestStore.user(bundleIdentifier: appVariant.bundleIdentifier)
+        var copyText: (String) -> Void = Self.copyToPasteboard
+        var openURL: (URL) -> Void = Self.openWorkspaceURL
 #if DEBUG
-        let testConfiguration = UITestLaunchConfiguration.current
-        let smokeConfiguration: SmokeLaunchConfiguration?
-        do {
-            smokeConfiguration = testConfiguration == nil
-                ? try SmokeLaunchConfiguration.current(variant: appVariant)
-                : nil
-        } catch {
-            fatalError("The real-helper smoke configuration is invalid.")
-        }
-        let reportsInitialPersistenceFailure = testConfiguration?.reportsInitialPersistenceFailure ?? false
-        if let testConfiguration {
-            do {
-                try testConfiguration.prepareInstallationIfNeeded()
-            } catch {
-                fatalError("The UI test installation fixture could not be prepared.")
-            }
-        }
-        let applicationRoot = testConfiguration?.rootURL ?? selectedRoot
-        let supervisorScheduler: PorticoScheduling
-        if let scale = testConfiguration?.supervisorSchedulerScale, scale != 1 {
-            supervisorScheduler = UITestScaledScheduler(scale: scale)
-        } else {
-            supervisorScheduler = scheduler
-        }
-        let launcher: HelperLaunching = testConfiguration.map {
-            UITestHelperLauncher(configuration: $0)
-        } ?? ProcessHelperLauncher()
-        let reachabilityProbe: LocalAppProbing = testConfiguration.map {
-            UITestLocalAppProbe(result: $0.reachabilityResult)
-        } ?? LoopbackTCPProbe()
-        let copyText: (String) -> Void
-        let openURL: (URL) -> Void
-        if testConfiguration == nil {
-            copyText = Self.copyToPasteboard
-            openURL = Self.openWorkspaceURL
-        } else {
+        if let test = UITestLaunchConfiguration.current {
+            client = UITestManagementClient(scenario: test.scenario)
+            requestStore = PendingRequestStore(directory: test.rootURL)
             copyText = { _ in }
             openURL = { _ in }
         }
-#else
-        let reportsInitialPersistenceFailure = false
-        let applicationRoot = selectedRoot
-        let supervisorScheduler: PorticoScheduling = scheduler
-        let launcher: HelperLaunching = ProcessHelperLauncher()
-        let reachabilityProbe: LocalAppProbing = LoopbackTCPProbe()
-        let copyText: (String) -> Void = Self.copyToPasteboard
-        let openURL: (URL) -> Void = Self.openWorkspaceURL
 #endif
-
-        var admittedStore: PortalStore?
-#if DEBUG
-        if let smokeConfiguration {
-            guard SmokeRootAdmission.run(
-                configuration: smokeConfiguration,
-                resolvedRootURL: selectedRoot,
-                prepareStore: { admittedStore = PortalStore(rootURL: applicationRoot) }
-            ) else {
-                fatalError("The real-helper smoke root does not match Foundation resolution.")
-            }
-        }
-#endif
-        let store = admittedStore ?? PortalStore(rootURL: applicationRoot)
-        var startupResult: PortalStoreStartupResult?
-        do {
-            startupResult = try store.prepareForStartup()
-        } catch {
-            startupResult = nil
-        }
-#if DEBUG
-        if let smokeConfiguration, startupResult != nil {
-            do {
-                var installation = try store.loadInstallation()
-                installation.operationalLogging = .enabled
-                try store.save(installation)
-            } catch {
-                startupResult = nil
-            }
-        }
-#endif
-
-        let helperURL = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/portico-helper", isDirectory: false)
-        let history = DiagnosticHistory()
-        let supervisor = HelperSupervisor(
-            helperURL: helperURL,
-            stateRootURL: applicationRoot.appendingPathComponent("tsnet", isDirectory: true),
-            launcher: launcher,
-            scheduler: supervisorScheduler,
-            history: history
-        )
         let portalController = PortalController(
-            store: store,
-            helper: supervisor,
-            reachability: LocalAppReachability(probe: reachabilityProbe, scheduler: scheduler),
-            history: history,
+            client: client,
+            requestStore: requestStore,
+            scheduler: MainQueueScheduler(),
             diagnosticVersions: .current(appName: appVariant.displayName),
             copyText: copyText,
             announce: { message in
@@ -195,46 +105,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             openURL: openURL
         )
-        let launchAtLoginController: LaunchAtLoginController?
         let launchAtLoginComposition: LaunchAtLoginComposition = appVariant.isLaunchAtLoginAvailable
             ? .available
             : .unavailable
-        if let controller = launchAtLoginComposition.makeController(
+        launchAtLoginController = launchAtLoginComposition.makeController(
             service: ServiceManagementLaunchAtLoginService(),
-            offerState: { portalController.launchAtLoginOffer },
-            saveOfferState: { portalController.commitLaunchAtLoginOffer($0) }
-        ) {
-            controller.restorePresentedOffer()
-            portalController.onFreshPortalOnline = {
-                controller.considerOfferAfterFreshOnline()
-            }
-            launchAtLoginController = controller
-        } else {
-            launchAtLoginController = nil
-        }
+            portalController: portalController
+        )
         self.appVariant = appVariant
-        self.supervisor = supervisor
         self.portalController = portalController
-        self.launchAtLoginController = launchAtLoginController
-#if DEBUG
-        if let smokeConfiguration {
-            let existingOnConnected = supervisor.onConnected
-            supervisor.onConnected = {
-                existingOnConnected?()
-                try? smokeConfiguration.recordAcceptedHandshake()
-            }
-        }
-#endif
-        self.requestsInitialManagementWindow = startupResult == .freshInstallation
-        if startupResult == nil {
-            portalController.reportInitialPersistenceFailure()
-        }
-        if reportsInitialPersistenceFailure {
-            DispatchQueue.main.async {
-                portalController.reportInitialPersistenceFailure()
-            }
-        }
         super.init()
+        portalController.onFirstSnapshot = { [managementRouting] snapshot in
+            managementRouting.presentsWindow = StartupPresentation.opensManagementWindow(for: snapshot)
+        }
     }
 
     private static func copyToPasteboard(_ text: String) {
@@ -253,24 +136,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.willCloseNotification,
             object: nil
         )
-        guard portalController.isInstallationAvailable else { return }
-        supervisor.start(loggingPreference: portalController.operationalLogging)
-    }
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        supervisor.shutdown {
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
+        portalController.connect()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         launchAtLoginController?.refreshStatusAfterApplicationActivation()
-    }
-
-    func takeInitialManagementWindowRequest() -> Bool {
-        defer { requestsInitialManagementWindow = false }
-        return requestsInitialManagementWindow
     }
 
     @objc private func applicationWindowDidClose(_ notification: Notification) {

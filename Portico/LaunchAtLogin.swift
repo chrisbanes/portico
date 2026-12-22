@@ -21,17 +21,22 @@ enum LaunchAtLoginComposition {
     case unavailable
     case available
 
+    /// Wires the offer to the service's durable record of it.
     func makeController(
         service: @autoclosure () -> LaunchAtLoginServicing,
-        offerState: @escaping () -> LaunchAtLoginOfferState,
-        saveOfferState: @escaping (LaunchAtLoginOfferState) -> Bool
+        portalController: PortalController
     ) -> LaunchAtLoginController? {
         guard self == .available else { return nil }
-        return LaunchAtLoginController(
+        let controller = LaunchAtLoginController(
             service: service(),
-            offerState: offerState,
-            saveOfferState: saveOfferState
+            offerState: { portalController.launchAtLoginOffer },
+            requestOfferState: { portalController.commitLaunchAtLoginOffer($0) }
         )
+        portalController.onFreshPortalOnline = { controller.considerOfferAfterFreshOnline() }
+        portalController.onLaunchAtLoginOfferChange = { controller.offerStateChanged() }
+        portalController.onLaunchAtLoginOfferCommitted = { controller.offerCommitted($0) }
+        portalController.onLaunchAtLoginOfferFailed = { controller.offerFailed() }
+        return controller
     }
 }
 
@@ -73,49 +78,64 @@ final class LaunchAtLoginController: ObservableObject {
 
     private let service: LaunchAtLoginServicing
     private let offerState: () -> LaunchAtLoginOfferState
-    private let saveOfferState: (LaunchAtLoginOfferState) -> Bool
+    /// Asks the service to save the offer; false when nothing was sent. Native
+    /// registration waits for `offerCommitted`.
+    private let requestOfferState: (LaunchAtLoginOfferState) -> Bool
+    private var wantsOffer = false
 
     init(
         service: LaunchAtLoginServicing,
         offerState: @escaping () -> LaunchAtLoginOfferState,
-        saveOfferState: @escaping (LaunchAtLoginOfferState) -> Bool
+        requestOfferState: @escaping (LaunchAtLoginOfferState) -> Bool
     ) {
         self.service = service
         self.offerState = offerState
-        self.saveOfferState = saveOfferState
+        self.requestOfferState = requestOfferState
         status = service.status
     }
 
     func considerOfferAfterFreshOnline() {
         guard offerState() == .notOffered else { return }
-        refreshStatus()
-        if acceptOfferIfAlreadyEnabled() { return }
-        guard commit(.presented) else { return }
-        isOffering = true
+        wantsOffer = true
+        offerStateChanged()
     }
 
-    func restorePresentedOffer() {
-        guard offerState() == .presented else { return }
-        refreshStatus()
-        if acceptOfferIfAlreadyEnabled() { return }
-        isOffering = true
+    /// Call after each snapshot, so a change that had to wait is sent once it can be.
+    func offerStateChanged() {
+        switch offerState() {
+        case .notOffered:
+            isOffering = false
+            guard wantsOffer else { return }
+            refreshStatus()
+            if requestOfferState(status == .enabled ? .accepted : .presented) { wantsOffer = false }
+        case .presented:
+            let status = service.status
+            isOffering = status != .enabled
+            if status == .enabled { _ = requestOfferState(.accepted) }
+        case .accepted, .declined:
+            isOffering = false
+        }
     }
 
     func acceptOffer() {
-        guard isOffering, commit(.accepted) else { return }
-        isOffering = false
-        register()
+        guard isOffering else { return }
+        request(.accepted)
     }
 
     func declineOffer() {
-        guard isOffering, commit(.declined) else { return }
-        isOffering = false
+        guard isOffering else { return }
+        request(.declined)
     }
 
-    private func acceptOfferIfAlreadyEnabled() -> Bool {
-        guard status == .enabled else { return false }
-        _ = commit(.accepted)
-        return true
+    /// The service holds the choice durably, so registration may follow it.
+    func offerCommitted(_ state: LaunchAtLoginOfferState) {
+        refreshStatus()
+        guard state == .accepted, status == .notRegistered || status == .notFound else { return }
+        register()
+    }
+
+    func offerFailed() {
+        errorMessage = "The launch at login choice could not be saved."
     }
 
     func retryRegistration() {
@@ -128,7 +148,10 @@ final class LaunchAtLoginController: ObservableObject {
         refreshStatus()
         if enabled {
             guard status == .notRegistered else { return }
-            if offerState() != .accepted, !commit(.accepted) { return }
+            guard offerState() == .accepted else {
+                request(.accepted)
+                return
+            }
             register()
         } else {
             guard status == .enabled || status == .requiresApproval else { return }
@@ -170,13 +193,9 @@ final class LaunchAtLoginController: ObservableObject {
         refreshStatus(preservingError: true)
     }
 
-    private func commit(_ state: LaunchAtLoginOfferState) -> Bool {
-        guard saveOfferState(state) else {
-            errorMessage = "The launch at login choice could not be saved."
-            return false
-        }
+    private func request(_ state: LaunchAtLoginOfferState) {
         errorMessage = nil
-        return true
+        if !requestOfferState(state) { offerFailed() }
     }
 
     private func refreshStatus(preservingError: Bool) {

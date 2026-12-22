@@ -22,6 +22,9 @@ struct AppVariant: Equatable {
         self.bundleIdentifier = bundleIdentifier
     }
 
+    /// The service's directory in the user's OS runtime directory.
+    var endpointName: String { self == .dev ? "portico-dev" : "portico" }
+
     static let dev = AppVariant(
         displayName: "Portico Dev",
         supportDirectoryName: "Portico Dev",

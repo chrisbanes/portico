@@ -1,1871 +1,866 @@
-import Foundation
 import XCTest
 @testable import PorticoApplication
 
+/// The C rows of `docs/ui-coverage-migration.md`: what the app shows for each
+/// snapshot, and exactly what it sends.
 @MainActor
 final class PortalControllerTests: XCTestCase {
-    private let portalID = UUID(uuidString: "9f55ca93-d7b3-4eab-a871-310ea576005a")!
+    private let client = FakeManagementClient()
+    private let store = FakePendingRequestStore()
+    private let scheduler = FakePorticoScheduler()
+    private var opened: [URL] = []
+    private var copied: [String] = []
+    private var announced: [String] = []
+    private lazy var controller = makeController()
 
-    func testUndecidedLoggingPreventsFirstPortalCreation() {
-        let controller = PortalController(
-            store: PortalStore(rootURL: temporaryRoot()),
-            helper: FakePortalHelperClient(),
-            openURL: { _ in }
-        )
-        controller.portalName = "hermes"
-        controller.localAppPort = "8787"
+    private let first = ServicePortal.fixture(name: "first")
+    private let second = ServicePortal.fixture(name: "second", state: .connecting)
 
-        controller.addPortal()
-
-        XCTAssertTrue(controller.portals.isEmpty)
-        XCTAssertEqual(controller.message, "Choose an operational-support logging setting before adding a Portal.")
-    }
-
-    func testUnavailableInstallationDoesNotPublishStartHelperWorkOrPersistSettings() throws {
-        let root = temporaryRoot()
-        let store = PortalStore(rootURL: root)
-        let authoritative = Data("not-json".utf8)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try authoritative.write(to: store.installationURL)
-        let client = FakePortalHelperClient()
-
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        XCTAssertFalse(controller.isInstallationAvailable)
-        XCTAssertTrue(controller.portals.isEmpty)
-        XCTAssertTrue(controller.alerts.isEmpty)
-        XCTAssertEqual(controller.operationalLogging, .undecided)
-        XCTAssertEqual(controller.launchAtLoginOffer, .notOffered)
-        XCTAssertEqual(controller.message, "Saved Portal configuration could not be loaded.")
-        XCTAssertTrue(client.reconciliations.isEmpty)
-        XCTAssertTrue(client.discoveryCompletions.isEmpty)
-
-        controller.setOperationalLogging(.enabled)
-        XCTAssertFalse(controller.commitLaunchAtLoginOffer(.presented))
-        controller.portalName = "hermes"
-        controller.localAppPort = "8787"
-        XCTAssertNil(controller.addPortal())
-        client.disconnect(as: .failed)
-        client.connect()
-        controller.retryHelper()
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .online,
-            stableNodeId: nil,
-            assignedName: "hermes-1",
-            portalURL: URL(string: "https://hermes-1.example.ts.net/"),
-            addresses: [],
-            publicAccessStatus: .off,
-            magicDNSSuffix: "example.ts.net"
-        ), generation: client.generation))
-
-        XCTAssertEqual(controller.message, "Saved Portal configuration could not be loaded.")
-        XCTAssertEqual(try Data(contentsOf: store.installationURL), authoritative)
-        XCTAssertTrue(client.restartedWith.isEmpty)
-        XCTAssertTrue(client.reconciliations.isEmpty)
-        XCTAssertTrue(client.discoveryCompletions.isEmpty)
-        XCTAssertEqual(client.retryCount, 0)
-    }
-
-    func testPendingTailnetRejectionWithoutBindingFailsClosedBeforeHelperCleanup() throws {
-        let root = temporaryRoot()
-        let store = PortalStore(rootURL: root)
-        let authoritative = Data(
-            #"{"version":4,"portals":[{"id":"9F55CA93-D7B3-4EAB-A871-310EA576005A","name":"hermes","destination":{"kind":"localApp","port":8787},"createdAt":807692800,"desiredState":"enabled","lifecycle":"pendingTailnetRejection"}],"alerts":[],"operationalLogging":"enabled","launchAtLoginOffer":"notOffered"}"#.utf8
-        )
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try authoritative.write(to: store.installationURL)
-
-        XCTAssertThrowsError(try store.loadInstallation())
-        let client = FakePortalHelperClient(availability: .connected)
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        XCTAssertFalse(controller.isInstallationAvailable)
-        XCTAssertTrue(client.cleaned.isEmpty)
-        XCTAssertEqual(try Data(contentsOf: store.installationURL), authoritative)
-    }
-
-    func testUnreadableInstallationFailsClosedWithoutOverwritingSource() throws {
-        let root = temporaryRoot()
-        let store = PortalStore(rootURL: root)
-        try store.save(InstallationRecord(operationalLogging: .enabled))
-        let authoritative = try Data(contentsOf: store.installationURL)
-        defer {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-        }
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: root.path)
-
-        XCTAssertThrowsError(try store.prepareForStartup())
-        XCTAssertThrowsError(try store.loadInstallation())
-
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        XCTAssertFalse(controller.isInstallationAvailable)
-        controller.setOperationalLogging(.disabled)
-        controller.portalName = "hermes"
-        controller.localAppPort = "8787"
-        XCTAssertNil(controller.addPortal())
-        XCTAssertTrue(client.restartedWith.isEmpty)
-        XCTAssertTrue(client.reconciliations.isEmpty)
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-        XCTAssertEqual(try Data(contentsOf: store.installationURL), authoritative)
-    }
-
-    func testUnavailableInstallationDiagnosticReportIsSanitizedAndInert() throws {
-        let root = temporaryRoot()
-        let store = PortalStore(rootURL: root)
-        let authoritative = Data("not-json".utf8)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try authoritative.write(to: store.installationURL)
-        let client = FakePortalHelperClient(availability: .connecting)
-
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        let report = controller.diagnosticReport()
-
-        XCTAssertTrue(report.contains("Helper: saved configuration unavailable"))
-        XCTAssertTrue(report.contains("Portals: unavailable"))
-        for excluded in [root.path, "not-json", "DecodingError", "Helper: connecting"] {
-            XCTAssertFalse(report.contains(excluded), excluded)
-        }
-        XCTAssertEqual(try Data(contentsOf: store.installationURL), authoritative)
-        XCTAssertTrue(client.reconciliations.isEmpty)
-        XCTAssertTrue(client.discoveryCompletions.isEmpty)
-    }
-
-    func testInvalidHistoricalInstallationDoesNotPublishOrStartHelper() throws {
-        let root = temporaryRoot()
-        let store = PortalStore(rootURL: root)
-        let source = Data(
-            #"{"version":2,"portals":[{"id":"9F55CA93-D7B3-4EAB-A871-310EA576005A","name":"hermes","localAppPort":8787,"createdAt":807692800,"lifecycle":"active"},{"id":"9F55CA93-D7B3-4EAB-A871-310EA576005A","name":"atlas","localAppPort":8788,"createdAt":807692801,"lifecycle":"active"}],"alerts":[]}"#.utf8
-        )
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try source.write(to: store.versionTwoInstallationURL)
-        let client = FakePortalHelperClient()
-
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        XCTAssertFalse(controller.isInstallationAvailable)
-        XCTAssertTrue(controller.portals.isEmpty)
-        XCTAssertEqual(controller.message, "Saved Portal configuration could not be loaded.")
-        XCTAssertEqual(try Data(contentsOf: store.versionTwoInstallationURL), source)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: store.installationURL.path))
-        XCTAssertTrue(client.reconciliations.isEmpty)
-        XCTAssertTrue(client.discoveryCompletions.isEmpty)
-    }
-
-    func testLoggingPreferenceCommitsBeforeControlledRestartAndSameValueIsNoOp() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(operationalLogging: .enabled))
-        let client = FakePortalHelperClient()
-        client.onRestart = { preference in
-            XCTAssertEqual(try? store.loadInstallation().operationalLogging, preference)
-        }
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        controller.setOperationalLogging(.enabled)
-        controller.setOperationalLogging(.disabled)
-
-        XCTAssertEqual(controller.operationalLogging, .disabled)
-        XCTAssertEqual(client.restartedWith, [.disabled])
-    }
-
-    func testLoggingPersistenceFailureLeavesPreferenceAndProcessUntouched() throws {
-        struct ExpectedFailure: Error {}
-        let root = temporaryRoot()
-        let initialStore = PortalStore(rootURL: root)
-        try initialStore.save(InstallationRecord(operationalLogging: .enabled))
-        let failingStore = PortalStore(rootURL: root, writeData: { _, _ in throw ExpectedFailure() })
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: failingStore, helper: client, openURL: { _ in })
-
-        controller.setOperationalLogging(.disabled)
-
-        XCTAssertEqual(controller.operationalLogging, .enabled)
-        XCTAssertTrue(client.restartedWith.isEmpty)
-        XCTAssertEqual(controller.message, "The operational-support logging setting could not be saved.")
-        XCTAssertEqual(
-            controller.operationalLoggingError,
-            "The operational-support logging setting could not be saved."
-        )
-    }
-
-    func testOwnershipFailurePreventsLoggingChangeAndPreservesNormalConnectionAnnouncement() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(operationalLogging: .enabled))
-        let client = FakePortalHelperClient(availability: .ownershipFailure)
-        var announcements: [String] = []
-        let controller = PortalController(
+    private func makeController(_ client: FakeManagementClient? = nil) -> PortalController {
+        let controller = makePortalController(
+            client ?? self.client,
             store: store,
-            helper: client,
-            announce: { announcements.append($0) },
-            openURL: { _ in }
-        )
-        announcements.removeAll()
-
-        controller.setOperationalLogging(.disabled)
-
-        XCTAssertEqual(controller.operationalLogging, .enabled)
-        XCTAssertEqual(try store.loadInstallation().operationalLogging, .enabled)
-        XCTAssertTrue(client.restartedWith.isEmpty)
-        XCTAssertEqual(
-            controller.operationalLoggingError,
-            "The logging setting cannot be changed while the helper’s exit is unconfirmed."
-        )
-        XCTAssertEqual(
-            controller.message,
-            "The logging setting cannot be changed while the helper’s exit is unconfirmed."
-        )
-
-        client.connect()
-
-        XCTAssertEqual(announcements, ["Helper connected."])
-    }
-
-    func testProtocolMismatchPreventsLoggingChangeAndPreservesNormalConnectionAnnouncement() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(operationalLogging: .enabled))
-        let client = FakePortalHelperClient(availability: .protocolMismatch)
-        var announcements: [String] = []
-        let controller = PortalController(
-            store: store,
-            helper: client,
-            announce: { announcements.append($0) },
-            openURL: { _ in }
-        )
-        announcements.removeAll()
-
-        controller.setOperationalLogging(.disabled)
-
-        XCTAssertEqual(controller.operationalLogging, .enabled)
-        XCTAssertEqual(try store.loadInstallation().operationalLogging, .enabled)
-        XCTAssertTrue(client.restartedWith.isEmpty)
-        XCTAssertEqual(
-            controller.operationalLoggingError,
-            "The logging setting cannot be changed while the helper protocol versions do not match."
-        )
-        XCTAssertEqual(
-            controller.message,
-            "The logging setting cannot be changed while the helper protocol versions do not match."
-        )
-
-        client.connect()
-
-        XCTAssertEqual(announcements, ["Helper connected."])
-    }
-
-    func testLoggingRestartRejectsOldAuthenticationURL() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let portal = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(portals: [portal], operationalLogging: .enabled))
-        let client = FakePortalHelperClient()
-        var opened: [URL] = []
-        let controller = PortalController(store: store, helper: client, openURL: { opened.append($0) })
-        controller.authenticate(id: portalID)
-
-        controller.setOperationalLogging(.disabled)
-        client.send(.authenticationURL(portalID, URL(string: "https://login.example/secret")!, generation: client.generation))
-
-        XCTAssertTrue(opened.isEmpty)
-    }
-
-    func testPermanentHelperFailureAnnouncesAndClearsPendingLoggingRestart() throws {
-        for availability in [HelperAvailability.protocolMismatch, .ownershipFailure] {
-            let store = PortalStore(rootURL: temporaryRoot())
-            try store.save(InstallationRecord(operationalLogging: .enabled))
-            let client = FakePortalHelperClient()
-            var announcements: [String] = []
-            let controller = PortalController(
-                store: store,
-                helper: client,
-                announce: { announcements.append($0) },
-                openURL: { _ in }
-            )
-            announcements.removeAll()
-
-            controller.setOperationalLogging(.disabled)
-            client.disconnect(as: availability)
-            client.connect()
-
-            XCTAssertEqual(
-                announcements,
-                ["Logging preference restart failed.", "Helper connected."],
-                "\(availability)"
-            )
-        }
-    }
-
-    func testCurrentPortalURLCanCopyAndOpenButStaleURLCanOnlyCopy() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let portal = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(portals: [portal], operationalLogging: .enabled))
-        let client = FakePortalHelperClient()
-        var copied: [String] = []
-        var opened: [URL] = []
-        let controller = PortalController(
-            store: store,
-            helper: client,
-            copyText: { copied.append($0) },
-            openURL: { opened.append($0) }
-        )
-        let url = URL(string: "https://hermes.example.ts.net/")!
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .online,
-            stableNodeId: nil,
-            assignedName: "hermes",
-            portalURL: url,
-            addresses: [],
-            publicAccessStatus: .off,
-            magicDNSSuffix: "example.ts.net"
-        ), generation: client.generation))
-
-        controller.copyPortalURL(id: portalID)
-        controller.openPortalURL(id: portalID)
-        client.disconnect(as: .retrying(attempt: 1, delay: 1))
-        controller.copyPortalURL(id: portalID)
-        controller.openPortalURL(id: portalID)
-
-        XCTAssertEqual(copied, [url.absoluteString, url.absoluteString])
-        XCTAssertEqual(opened, [url])
-    }
-
-    func testAddValidatesBeforeCreatingOnePortalUUID() throws {
-        let client = FakePortalHelperClient()
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(operationalLogging: .enabled))
-        var UUIDCreationCount = 0
-        let controller = PortalController(
-            store: store,
-            helper: client,
-            uuidProvider: { UUIDCreationCount += 1; return self.portalID },
-            dateProvider: { Date(timeIntervalSince1970: 1_786_000_000) },
-            openURL: { _ in XCTFail("unexpected URL") }
-        )
-
-        controller.portalName = "Invalid Name"
-        controller.localAppPort = "8787"
-        XCTAssertEqual(controller.addPortal(), .validationError(.invalidName))
-        XCTAssertNil(controller.portal)
-        XCTAssertEqual(UUIDCreationCount, 0)
-        XCTAssertTrue(client.started.isEmpty)
-
-        controller.portalName = "hermes"
-        controller.localAppPort = "0"
-        XCTAssertEqual(controller.addPortal(), .validationError(.invalidPort))
-        XCTAssertNil(controller.portal)
-        XCTAssertEqual(UUIDCreationCount, 0)
-
-        controller.localAppPort = "8787"
-        XCTAssertNotNil(controller.addPortal())
-        let portal = try XCTUnwrap(controller.portal)
-        XCTAssertEqual(portal.id, portalID)
-        XCTAssertEqual(UUIDCreationCount, 1)
-        XCTAssertEqual(client.started, [portal])
-        XCTAssertEqual(try store.load(), portal)
-
-        controller.addPortal()
-        XCTAssertEqual(UUIDCreationCount, 1)
-        XCTAssertEqual(client.started.count, 1)
-    }
-
-    func testCreationOutcomesAndDiscardedDraftKeepPersistenceAndHelperWorkSeparate() throws {
-        let client = FakePortalHelperClient()
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(operationalLogging: .enabled))
-        let controller = PortalController(
-            store: store,
-            helper: client,
-            uuidProvider: { self.portalID },
-            dateProvider: { Date(timeIntervalSince1970: 1_786_000_000) },
-            openURL: { _ in }
-        )
-        let candidate = LocalAppCandidatePayload(
-            localAppPort: 3000,
-            processLabel: "node",
-            suggestedPortalName: "detected"
-        )
-
-        controller.portalName = "Invalid Name"
-        controller.localAppPort = "3000"
-        XCTAssertEqual(controller.addPortal(), .validationError(.invalidName))
-        XCTAssertEqual(controller.portalCreationError, "Enter a lower-case DNS label and valid destination details.")
-
-        client.completeDiscovery(.success([candidate]))
-        controller.selectLocalApp(candidate)
-        controller.remoteAppHost = "draft.example.com"
-        controller.remoteAppPort = "443"
-        controller.reportInitialPersistenceFailure()
-        controller.discardPortalDraft()
-
-        XCTAssertEqual(controller.portalName, "")
-        XCTAssertEqual(controller.localAppPort, "")
-        XCTAssertEqual(controller.remoteAppHost, "")
-        XCTAssertEqual(controller.remoteAppPort, "")
-        XCTAssertTrue(controller.localApps.isEmpty)
-        XCTAssertNil(controller.localAppsMessage)
-        XCTAssertNil(controller.portalCreationError)
-        XCTAssertEqual(controller.message, "Saved Portal configuration could not be loaded.")
-        XCTAssertNil(try store.load())
-        XCTAssertTrue(client.started.isEmpty)
-
-        controller.portalName = "hermes"
-        controller.localAppPort = "8787"
-        let portal = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date(timeIntervalSince1970: 1_786_000_000)
-        )
-        XCTAssertEqual(controller.addPortal(), .persisted(portal))
-        XCTAssertEqual(try store.load(), portal)
-        XCTAssertEqual(client.started, [portal])
-    }
-
-    func testCreationReportsPersistenceFailureWithoutDiscardingDraft() throws {
-        struct ExpectedFailure: Error {}
-        let root = temporaryRoot()
-        try PortalStore(rootURL: root).save(InstallationRecord(operationalLogging: .enabled))
-        let store = PortalStore(rootURL: root, writeData: { _, _ in throw ExpectedFailure() })
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        controller.portalName = "hermes"
-        controller.localAppPort = "8787"
-
-        XCTAssertEqual(controller.addPortal(), .persistenceFailure)
-        XCTAssertEqual(controller.portalCreationError, "The Portal could not be saved.")
-        XCTAssertEqual(controller.portalName, "hermes")
-        XCTAssertEqual(controller.localAppPort, "8787")
-        XCTAssertNil(try store.load())
-        XCTAssertTrue(client.started.isEmpty)
-    }
-
-    func testRemoteAppCreationValidatesBeforePersistenceAndDoesNotStartLocalDiscovery() throws {
-        let client = FakePortalHelperClient()
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(operationalLogging: .enabled))
-        var ids = 0
-        let controller = PortalController(
-            store: store,
-            helper: client,
-            uuidProvider: { ids += 1; return self.portalID },
-            openURL: { _ in }
-        )
-        controller.creationKind = .remoteApp
-        controller.portalName = "hermes"
-        controller.remoteAppHost = "127.0.0.1"
-        controller.remoteAppPort = "443"
-
-        XCTAssertEqual(controller.addPortal(), .validationError(.invalidRemoteHost))
-        XCTAssertEqual(ids, 0)
-        XCTAssertTrue(client.started.isEmpty)
-
-        controller.remoteAppHost = "App.Example.COM"
-        XCTAssertNotNil(controller.addPortal())
-        XCTAssertEqual(ids, 1)
-        XCTAssertEqual(controller.portal?.destination, .remoteApp(scheme: .https, host: "app.example.com", port: 443))
-    }
-
-    func testInitialDiscoveryAfterConnectionDoesNotChangeManualFields() {
-        let client = FakePortalHelperClient(availability: .connecting)
-        let controller = PortalController(store: PortalStore(rootURL: temporaryRoot()), helper: client, openURL: { _ in })
-        controller.portalName = "manual-name"
-        controller.localAppPort = "4321"
-
-        XCTAssertTrue(client.discoveryCompletions.isEmpty)
-        client.connect()
-        XCTAssertEqual(client.discoveryCompletions.count, 1)
-        XCTAssertTrue(controller.isRefreshingLocalApps)
-        let candidates = [
-            LocalAppCandidatePayload(localAppPort: 3000, processLabel: "node", suggestedPortalName: "detected")
-        ]
-        client.completeDiscovery(.success(candidates))
-
-        XCTAssertEqual(controller.localApps, candidates)
-        XCTAssertFalse(controller.isRefreshingLocalApps)
-        XCTAssertEqual(controller.portalName, "manual-name")
-        XCTAssertEqual(controller.localAppPort, "4321")
-    }
-
-    func testSelectingLocalAppUpdatesPortAndOnlyFillsBlankName() {
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: PortalStore(rootURL: temporaryRoot()), helper: client, openURL: { _ in })
-        let hinted = LocalAppCandidatePayload(localAppPort: 3000, processLabel: "node", suggestedPortalName: "hermes")
-        let generic = LocalAppCandidatePayload(localAppPort: 8787, processLabel: "Port 8787", suggestedPortalName: nil)
-        client.completeDiscovery(.success([hinted, generic]))
-
-        controller.selectLocalApp(hinted)
-        XCTAssertEqual(controller.localAppPort, "3000")
-        XCTAssertEqual(controller.portalName, "hermes")
-
-        controller.portalName = "manual-name"
-        controller.selectLocalApp(generic)
-        XCTAssertEqual(controller.localAppPort, "8787")
-        XCTAssertEqual(controller.portalName, "manual-name")
-
-        controller.selectLocalApp(hinted)
-        XCTAssertEqual(controller.portalName, "manual-name")
-    }
-
-    func testExplicitRefreshReplacesCandidatesAndPresentsOnlyFixedFailure() {
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: PortalStore(rootURL: temporaryRoot()), helper: client, openURL: { _ in })
-        let first = LocalAppCandidatePayload(localAppPort: 3000, processLabel: "node", suggestedPortalName: "first")
-        let replacement = LocalAppCandidatePayload(localAppPort: 8787, processLabel: "python3", suggestedPortalName: "replacement")
-        client.completeDiscovery(.success([first]))
-        controller.portalName = "manual-name"
-        controller.localAppPort = "4321"
-
-        controller.refreshLocalApps()
-        XCTAssertTrue(controller.isRefreshingLocalApps)
-        XCTAssertEqual(controller.localApps, [first])
-        client.completeDiscovery(.success([replacement]), at: 1)
-        XCTAssertEqual(controller.localApps, [replacement])
-        XCTAssertNil(controller.localAppsMessage)
-
-        controller.refreshLocalApps()
-        client.completeDiscovery(.failure(NSError(domain: "secret=do-not-copy", code: 1)), at: 2)
-        XCTAssertEqual(controller.localApps, [replacement])
-        XCTAssertEqual(controller.localAppsMessage, "Local Apps could not be refreshed.")
-        XCTAssertFalse(controller.localAppsMessage?.contains("do-not-copy") ?? true)
-        XCTAssertEqual(controller.portalName, "manual-name")
-        XCTAssertEqual(controller.localAppPort, "4321")
-    }
-
-    func testAddPersistsFinalEditableFieldsAndIgnoresStaleDiscovery() throws {
-        let client = FakePortalHelperClient()
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(operationalLogging: .enabled))
-        let controller = PortalController(
-            store: store,
-            helper: client,
-            uuidProvider: { self.portalID },
-            dateProvider: { Date(timeIntervalSince1970: 1_786_000_000) },
-            openURL: { _ in }
-        )
-        let candidate = LocalAppCandidatePayload(localAppPort: 3000, processLabel: "node", suggestedPortalName: "hint")
-        client.completeDiscovery(.success([candidate]))
-        controller.selectLocalApp(candidate)
-        controller.portalName = "final-name"
-        controller.localAppPort = "4321"
-        controller.refreshLocalApps()
-
-        controller.addPortal()
-
-        let portal = try XCTUnwrap(controller.portal)
-        XCTAssertEqual(portal.name, "final-name")
-        XCTAssertEqual(portal.localAppPort, 4321)
-        XCTAssertEqual(try store.load(), portal)
-        XCTAssertTrue(controller.localApps.isEmpty)
-        XCTAssertFalse(controller.isRefreshingLocalApps)
-        XCTAssertNil(controller.localAppsMessage)
-
-        client.completeDiscovery(.success([
-            LocalAppCandidatePayload(localAppPort: 9999, processLabel: "stale", suggestedPortalName: "stale")
-        ]), at: 1)
-        XCTAssertTrue(controller.localApps.isEmpty)
-        XCTAssertNil(controller.localAppsMessage)
-    }
-
-    func testStartsSavedPortalAfterHandshakeWithSameDefinition() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date(timeIntervalSince1970: 1_786_000_000))
-        try store.save(InstallationRecord(portals: [saved], operationalLogging: .enabled))
-        let client = FakePortalHelperClient(availability: .connecting)
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        XCTAssertEqual(controller.portal, saved)
-        XCTAssertTrue(client.started.isEmpty)
-
-        client.connect()
-        XCTAssertEqual(client.started, [saved])
-        XCTAssertEqual(client.discoveryCompletions.count, 1)
-    }
-
-    func testConnectionReconcilesOneFullActiveSnapshotAndOmitsPendingCleanup() throws {
-        let stoppedID = UUID(uuidString: "5ea74329-3144-4ba2-925f-138d14d61fcc")!
-        let pendingID = UUID(uuidString: "1f93e456-69ec-445a-8374-d7fc5558d0c7")!
-        let enabled = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date(),
-            desiredState: .enabled
-        )
-        let stopped = PortalConfiguration(
-            id: stoppedID,
-            name: "atlas",
-            localAppPort: 8788,
-            createdAt: Date(),
-            desiredState: .stopped
-        )
-        let pending = PortalConfiguration(
-            id: pendingID,
-            name: "rejected",
-            localAppPort: 8789,
-            createdAt: Date(),
-            lifecycle: .pendingTailnetRejection
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-tailnet-id", magicDNSSuffix: "example.ts.net"),
-            portals: [enabled, pending, stopped]
-        ))
-        let client = FakePortalHelperClient(availability: .connecting)
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        client.connect()
-
-        _ = controller
-        XCTAssertEqual(client.reconciliations, [[enabled, stopped]])
-        XCTAssertEqual(client.cleaned, [pendingID])
-    }
-
-    func testDesiredStateAndDestinationPersistBeforeReconciliation() throws {
-        let saved = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date()
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        client.onReconcile = { snapshot in
-            XCTAssertEqual(try? store.loadInstallation().portals, snapshot)
-        }
-
-        controller.stopPortal(id: portalID)
-        controller.updateDestination(id: portalID, edit: PortalDestinationEdit(
-            kind: .remoteApp,
-            remoteAppScheme: .https,
-            remoteAppHost: "app.example.com",
-            remoteAppPort: "443"
-        ))
-
-        XCTAssertEqual(client.reconciliations.last?.first?.desiredState, .stopped)
-        XCTAssertEqual(client.reconciliations.last?.first?.destination, .remoteApp(
-            scheme: .https, host: "app.example.com", port: 443
-        ))
-        XCTAssertEqual(try store.loadInstallation().portals.first?.desiredState, .stopped)
-        XCTAssertEqual(try store.loadInstallation().portals.first?.destination, .remoteApp(
-            scheme: .https, host: "app.example.com", port: 443
-        ))
-    }
-
-    func testSingleFlightCoalescesLatestSnapshotAndIgnoresStaleFailure() throws {
-        let saved = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date()
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        client.completeReconciliationImmediately = false
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        controller.stopPortal(id: portalID)
-        controller.startPortal(id: portalID)
-        XCTAssertEqual(client.reconciliations.count, 1)
-
-        client.completeReconciliation(.success(ReconcilePortalsResult(entries: [
-            ReconcilePortalEntry(portalId: portalID, outcome: .startFailed)
-        ])))
-
-        XCTAssertNil(controller.message)
-        XCTAssertEqual(client.reconciliations.count, 2)
-        XCTAssertEqual(client.reconciliations.last?.first?.desiredState, .enabled)
-        client.completeReconciliation(.success(ReconcilePortalsResult(entries: [
-            ReconcilePortalEntry(portalId: portalID, outcome: .converged)
-        ])), at: 1)
-        XCTAssertNil(controller.message)
-    }
-
-    func testDestinationEditsValidateAndPreserveIdentityBeforeReconciliation() throws {
-        let saved = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date(),
-            desiredState: .stopped
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        let originalReconciliationCount = client.reconciliations.count
-
-        controller.updateDestination(id: portalID, edit: PortalDestinationEdit(
-            kind: .remoteApp,
-            remoteAppScheme: .https,
-            remoteAppHost: "127.0.0.1",
-            remoteAppPort: "443"
-        ))
-
-        XCTAssertEqual(try store.loadInstallation().portals, [saved])
-        XCTAssertEqual(client.reconciliations.count, originalReconciliationCount)
-        XCTAssertEqual(controller.message, "Enter valid destination details.")
-
-        controller.updateDestination(id: portalID, edit: PortalDestinationEdit(
-            kind: .remoteApp,
-            remoteAppScheme: .http,
-            remoteAppHost: "app.example.com",
-            remoteAppPort: "8080"
-        ))
-
-        let changed = try XCTUnwrap(store.loadInstallation().portals.first)
-        XCTAssertEqual(changed.id, saved.id)
-        XCTAssertEqual(changed.name, saved.name)
-        XCTAssertEqual(changed.createdAt, saved.createdAt)
-        XCTAssertEqual(changed.desiredState, saved.desiredState)
-        XCTAssertEqual(changed.destination, .remoteApp(scheme: .http, host: "app.example.com", port: 8080))
-        XCTAssertEqual(client.reconciliations.count, originalReconciliationCount + 1)
-        XCTAssertEqual(client.reconciliations.last, [changed])
-
-        controller.updateDestination(id: portalID, edit: PortalDestinationEdit(
-            kind: .remoteApp,
-            remoteAppScheme: .http,
-            remoteAppHost: "app.example.com",
-            remoteAppPort: "8080"
-        ))
-        XCTAssertEqual(client.reconciliations.count, originalReconciliationCount + 1)
-
-        controller.updateDestination(id: portalID, edit: PortalDestinationEdit(
-            kind: .localApp,
-            localAppPort: "4321"
-        ))
-        XCTAssertEqual(try store.loadInstallation().portals.first?.destination, .localApp(port: 4321))
-    }
-
-    func testPublicPortalRejectsRemoteDestinationBeforeWriteAndReconciliation() throws {
-        let saved = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date(),
-            publicAccess: .public
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        let original = try Data(contentsOf: store.installationURL)
-        let originalReconciliationCount = client.reconciliations.count
-
-        controller.updateDestination(id: portalID, edit: PortalDestinationEdit(
-            kind: .remoteApp,
-            remoteAppScheme: .https,
-            remoteAppHost: "app.example.com",
-            remoteAppPort: "443"
-        ))
-
-        XCTAssertEqual(controller.message, "Make this Portal private before choosing a Remote App.")
-        XCTAssertEqual(try Data(contentsOf: store.installationURL), original)
-        XCTAssertEqual(try store.loadInstallation().portals, [saved])
-        XCTAssertEqual(client.reconciliations.count, originalReconciliationCount)
-
-        controller.updateDestination(id: portalID, edit: PortalDestinationEdit(
-            kind: .localApp,
-            localAppPort: "8788"
-        ))
-
-        let changed = try XCTUnwrap(store.loadInstallation().portals.first)
-        XCTAssertEqual(changed.destination, .localApp(port: 8788))
-        XCTAssertEqual(changed.publicAccess, .public)
-        XCTAssertEqual(client.reconciliations.count, originalReconciliationCount + 1)
-    }
-
-    func testAlreadySatisfiedStartAndStopAreHarmless() throws {
-        let saved = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date()
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        controller.startPortal(id: portalID)
-        XCTAssertEqual(client.reconciliations.count, 1)
-        controller.stopPortal(id: portalID)
-        XCTAssertEqual(client.reconciliations.count, 2)
-        controller.stopPortal(id: portalID)
-
-        XCTAssertEqual(client.reconciliations.count, 2)
-        XCTAssertEqual(try store.loadInstallation().portals.first?.desiredState, .stopped)
-    }
-
-    func testCommittedStartAndStopRecordDesiredStateWithoutReachabilityProbe() throws {
-        let saved = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date()
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(saved)
-        let history = DiagnosticHistory()
-        let probe = FakeLocalAppProbe()
-        let reachability = LocalAppReachability(
-            probe: probe,
-            scheduler: FakePorticoScheduler()
-        )
-        let controller = PortalController(
-            store: store,
-            helper: FakePortalHelperClient(),
-            reachability: reachability,
-            history: history,
-            openURL: { _ in }
-        )
-
-        controller.stopPortal(id: portalID)
-        controller.startPortal(id: portalID)
-
-        XCTAssertEqual(history.entries.map(\.event), [
-            .portal(
-                name: "hermes",
-                desired: .enabled,
-                tailscale: nil,
-                reachability: .unknown,
-                stale: false
-            ),
-            .portal(
-                name: "hermes",
-                desired: .stopped,
-                tailscale: nil,
-                reachability: .unknown,
-                stale: false
-            ),
-            .portal(
-                name: "hermes",
-                desired: .enabled,
-                tailscale: nil,
-                reachability: .unknown,
-                stale: false
-            ),
-        ])
-        XCTAssertEqual(probe.requests.count, 1)
-    }
-
-    func testCurrentPartialFailureKeepsCommittedDesiredState() throws {
-        let saved = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date()
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(saved)
-        let client = FakePortalHelperClient(availability: .connecting)
-        client.completeReconciliationImmediately = false
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        controller.stopPortal(id: portalID)
-        client.connect()
-        client.completeReconciliation(.success(ReconcilePortalsResult(entries: [
-            ReconcilePortalEntry(portalId: portalID, outcome: .closeFailed)
-        ])))
-
-        XCTAssertEqual(controller.portals.first?.desiredState, .stopped)
-        XCTAssertEqual(try store.loadInstallation().portals.first?.desiredState, .stopped)
-        XCTAssertEqual(controller.message, "Some Portals could not be reconciled.")
-    }
-
-    func testRemovalCommitsBeforePublishingAndOmitsPortalBeforeDeletingState() throws {
-        let otherID = UUID(uuidString: "5ea74329-3144-4ba2-925f-138d14d61fcc")!
-        let removedPortal = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date()
-        )
-        let otherPortal = PortalConfiguration(
-            id: otherID,
-            name: "atlas",
-            localAppPort: 8788,
-            createdAt: Date()
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(portals: [removedPortal, otherPortal]))
-        let client = FakePortalHelperClient(availability: .connecting)
-        client.completeReconciliationImmediately = false
-        client.completeRemovalImmediately = false
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .connecting,
-            stableNodeId: "secret-node",
-            assignedName: "hermes-1",
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-
-        XCTAssertEqual(
-            controller.removalWarningText(for: removedPortal),
-            "Remove Portal “hermes” from this Mac? This permanently deletes its local configuration and local Tailscale identity state. The Tailscale device “hermes-1” may remain in the tailnet and may require manual removal."
-        )
-        controller.removePortal(id: portalID)
-
-        let persisted = try XCTUnwrap(store.loadInstallation().portals.first(where: { $0.id == portalID }))
-        XCTAssertEqual(persisted.lifecycle, .pendingRemoval)
-        XCTAssertEqual(persisted.removalAssignedName, "hermes-1")
-        XCTAssertEqual(controller.pendingRemovalPortals.map(\.id), [portalID])
-        XCTAssertEqual(
-            controller.pendingRemovalWarningText(for: persisted),
-            "Removing Portal “hermes” from this Mac permanently deletes its local configuration and local Tailscale identity state. The Tailscale device “hermes-1” may remain in the tailnet and may require manual removal."
-        )
-        XCTAssertNil(controller.statuses[portalID])
-        XCTAssertTrue(client.removed.isEmpty)
-
-        client.connect()
-
-        XCTAssertEqual(client.reconciliations, [[otherPortal]])
-        XCTAssertTrue(client.removed.isEmpty)
-        client.completeReconciliation(.success(ReconcilePortalsResult(entries: [])))
-        XCTAssertEqual(client.removed, [portalID])
-        XCTAssertEqual(controller.removalStates[portalID], .removing)
-
-        controller.startPortal(id: portalID)
-        controller.updateDestination(id: portalID, edit: PortalDestinationEdit(
-            kind: .localApp,
-            localAppPort: "9999"
-        ))
-        controller.authenticate(id: portalID)
-        XCTAssertEqual(client.authenticated, [])
-        XCTAssertEqual(try store.loadInstallation().portals.first(where: { $0.id == portalID }), persisted)
-    }
-
-    func testPendingRemovalGetsOneAutomaticCycleAcrossReconnectsAndExplicitRetryAddsOne() throws {
-        let pending = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date(),
-            lifecycle: .pendingRemoval,
-            removalAssignedName: "hermes-1"
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(portals: [pending]))
-        let client = FakePortalHelperClient(availability: .connecting)
-        client.completeRemovalImmediately = false
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        client.connect()
-        XCTAssertEqual(client.reconciliations, [[]])
-        XCTAssertEqual(client.removed, [portalID])
-        client.completeRemoval(.failure(NSError(domain: "secret", code: 1)))
-        XCTAssertEqual(controller.removalStates[portalID], .failed)
-
-        client.disconnect(as: .retrying(attempt: 1, delay: 1))
-        client.connect()
-        XCTAssertEqual(client.reconciliations, [[], []])
-        XCTAssertEqual(client.removed, [portalID])
-
-        controller.retryRemoval(id: portalID)
-        XCTAssertEqual(client.reconciliations, [[], [], []])
-        XCTAssertEqual(client.removed, [portalID, portalID])
-    }
-
-    func testRemovalWaitsForNewestActiveOnlyReconciliationAndSuppressesStaleEvents() throws {
-        let pending = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date(),
-            lifecycle: .pendingRemoval,
-            removalAssignedName: "hermes-1"
-        )
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(portals: [pending]))
-        let client = FakePortalHelperClient(availability: .connecting)
-        client.completeReconciliationImmediately = false
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        client.connect()
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .online,
-            stableNodeId: "stale-node",
-            assignedName: "stale-name",
-            portalURL: URL(string: "https://stale.example.ts.net/"),
-            addresses: ["100.64.0.1"],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-        client.send(.authenticationURL(portalID, URL(string: "https://login.tailscale.com/a/stale")!, generation: client.generation))
-
-        XCTAssertNil(controller.statuses[portalID])
-        client.completeReconciliation(.success(ReconcilePortalsResult(entries: [
-            ReconcilePortalEntry(portalId: portalID, outcome: .closeFailed)
-        ])))
-        XCTAssertTrue(client.removed.isEmpty)
-        XCTAssertEqual(controller.removalStates[portalID], .failed)
-
-        controller.retryRemoval(id: portalID)
-        client.completeReconciliation(.success(ReconcilePortalsResult(entries: [])), at: 1)
-        XCTAssertEqual(client.removed, [portalID])
-    }
-
-    func testRemovalCompletionRetainsPendingRecordUntilAtomicSaveSucceeds() throws {
-        let root = temporaryRoot()
-        let seedStore = PortalStore(rootURL: root)
-        let pending = PortalConfiguration(
-            id: portalID,
-            name: "hermes",
-            localAppPort: 8787,
-            createdAt: Date(),
-            lifecycle: .pendingRemoval,
-            removalAssignedName: "hermes-1"
-        )
-        try seedStore.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-tailnet", magicDNSSuffix: "example.ts.net"),
-            portals: [pending]
-        ))
-        var failNextWrite = true
-        let store = PortalStore(rootURL: root, writeData: { data, url in
-            if failNextWrite {
-                failNextWrite = false
-                throw NSError(domain: "secret", code: 1)
-            }
-            try data.write(to: url, options: .atomic)
-        })
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        XCTAssertEqual(client.removed, [portalID])
-        XCTAssertEqual(try store.loadInstallation().portals, [pending])
-        XCTAssertEqual(controller.pendingRemovalPortals, [pending])
-        XCTAssertEqual(controller.removalStates[portalID], .failed)
-        XCTAssertTrue(controller.removalNotices.isEmpty)
-
-        controller.retryRemoval(id: portalID)
-
-        XCTAssertEqual(client.removed, [portalID, portalID])
-        XCTAssertTrue(try store.loadInstallation().portals.isEmpty)
-        XCTAssertTrue(controller.portals.isEmpty)
-        XCTAssertEqual(controller.tailnetDisplaySuffix, "example.ts.net")
-        XCTAssertEqual(
-            controller.removalNotices,
-            [PortalRemovalNotice(id: portalID, portalName: "hermes", assignedName: "hermes-1")]
-        )
-        XCTAssertEqual(
-            controller.removalNoticeText(for: controller.removalNotices[0]),
-            "Removed Portal “hermes” from this Mac. The Tailscale device “hermes-1” may remain in the tailnet and may require manual removal."
-        )
-    }
-
-    func testPresentsOnlyMatchingStructuredStatus() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        let status = PortalStatusPayload(
-            state: .online,
-            stableNodeId: "node-1",
-            assignedName: "hermes-1",
-            portalURL: URL(string: "https://hermes-1.example.ts.net/"),
-            addresses: ["100.64.0.1"],
-            publicAccessStatus: .off,
-            magicDNSSuffix: "example.ts.net"
-        )
-        let displayStatus = PortalStatusPayload(
-            state: .online,
-            stableNodeId: nil,
-            assignedName: "hermes-1",
-            portalURL: URL(string: "https://hermes-1.example.ts.net/"),
-            addresses: ["100.64.0.1"],
-            publicAccessStatus: .off,
-            magicDNSSuffix: "example.ts.net"
-        )
-
-        client.send(.status(UUID(), status, generation: client.generation))
-        XCTAssertNil(controller.status)
-        client.send(.status(portalID, status, generation: client.generation))
-        XCTAssertEqual(controller.status, displayStatus)
-    }
-
-    func testOpensAuthenticationURLOnlyForPendingExplicitAction() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        var opened: [URL] = []
-        let controller = PortalController(store: store, helper: client, openURL: { opened.append($0) })
-        let transient = URL(string: "https://login.tailscale.com/a/transient")!
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-
-        client.send(.authenticationURL(portalID, transient, generation: client.generation))
-        XCTAssertTrue(opened.isEmpty)
-
-        controller.authenticate()
-        XCTAssertEqual(client.authenticated, [portalID])
-        client.send(.authenticationURL(UUID(), transient, generation: client.generation))
-        XCTAssertTrue(opened.isEmpty)
-        client.send(.authenticationURL(portalID, transient, generation: client.generation))
-        XCTAssertEqual(opened, [transient])
-
-        client.send(.authenticationURL(portalID, URL(string: "https://login.tailscale.com/a/stale")!, generation: client.generation))
-        XCTAssertEqual(opened, [transient])
-    }
-
-    func testAuthenticationPendingClearsOnGenerationLossAndRejectsNonHTTPSURLs() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        var opened: [URL] = []
-        let controller = PortalController(store: store, helper: client, openURL: { opened.append($0) })
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-
-        controller.authenticate()
-        client.disconnect(as: .connecting)
-        client.send(.authenticationURL(portalID, URL(string: "https://login.tailscale.com/a/stale")!, generation: client.generation))
-        XCTAssertTrue(opened.isEmpty)
-
-        client.connect()
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-        controller.authenticate()
-        XCTAssertEqual(client.authenticated, [portalID, portalID])
-        let emptyHostURL = try XCTUnwrap(URLComponents(string: "https://:443/a/empty-host")?.url)
-        XCTAssertEqual(emptyHostURL.host, "")
-        client.send(.authenticationURL(portalID, emptyHostURL, generation: client.generation))
-        XCTAssertTrue(opened.isEmpty)
-
-        controller.authenticate()
-        XCTAssertEqual(client.authenticated, [portalID, portalID, portalID])
-        client.send(.authenticationURL(portalID, URL(string: "file:///Users/chris/private/auth")!, generation: client.generation))
-        XCTAssertTrue(opened.isEmpty)
-
-        controller.authenticate()
-        XCTAssertEqual(client.authenticated, [portalID, portalID, portalID, portalID])
-        client.send(.authenticationURL(portalID, URL(string: "https://login.tailscale.com/a/current")!, generation: client.generation))
-
-        XCTAssertEqual(opened, [URL(string: "https://login.tailscale.com/a/current")!])
-    }
-
-    func testInvalidCurrentAuthenticationURLAllowsRetryWithoutLettingStaleEventsConsumeIt() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        client.completeAuthenticationImmediately = false
-        client.generation = 1
-        var opened: [URL] = []
-        let controller = PortalController(store: store, helper: client, openURL: { opened.append($0) })
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-
-        controller.authenticate()
-        client.send(.authenticationURL(
-            portalID,
-            URL(string: "file:///Users/chris/private/auth")!,
-            generation: client.generation
-        ))
-        XCTAssertTrue(opened.isEmpty)
-
-        controller.authenticate()
-        XCTAssertEqual(client.authenticated, [portalID, portalID])
-
-        client.completeAuthentication(.failure(HelperClientError.deadline), at: 0)
-        client.send(.authenticationURL(
-            portalID,
-            URL(string: "https://login.tailscale.com/a/stale-generation")!,
-            generation: 0
-        ))
-        let retryURL = URL(string: "https://login.tailscale.com/a/retry")!
-        client.send(.authenticationURL(portalID, retryURL, generation: client.generation))
-
-        XCTAssertEqual(opened, [retryURL])
-    }
-
-    func testAuthenticationRejectsEventAfterHelperGenerationChanges() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        client.generation = 1
-        var opened: [URL] = []
-        let controller = PortalController(store: store, helper: client, openURL: { opened.append($0) })
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-
-        controller.authenticate()
-        XCTAssertEqual(client.authenticated, [portalID])
-        client.generation = 2
-        client.send(.authenticationURL(portalID, URL(string: "https://login.tailscale.com/a/stale-generation")!, generation: client.generation))
-
-        XCTAssertTrue(opened.isEmpty)
-    }
-
-    func testAuthenticationRejectsOldProcessURLAfterNewRequestAndOpensCurrentGenerationOnce() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        client.generation = 1
-        var opened: [URL] = []
-        let controller = PortalController(store: store, helper: client, openURL: { opened.append($0) })
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-        controller.authenticate()
-        client.disconnect(as: .connecting)
-        client.generation = 2
-        client.connect()
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-        controller.authenticate()
-
-        let oldURL = URL(string: "https://login.tailscale.com/a/old-process")!
-        let currentURL = URL(string: "https://login.tailscale.com/a/current-process")!
-        client.send(.authenticationURL(portalID, oldURL, generation: 1))
-        client.send(.authenticationURL(portalID, currentURL, generation: 2))
-        client.send(.authenticationURL(portalID, currentURL, generation: 2))
-
-        XCTAssertEqual(opened, [currentURL])
-    }
-
-    func testOldAuthenticationFailureCannotClearNewGenerationRequest() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        client.completeAuthenticationImmediately = false
-        client.generation = 1
-        var opened: [URL] = []
-        let controller = PortalController(store: store, helper: client, openURL: { opened.append($0) })
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-        controller.authenticate()
-        client.disconnect(as: .connecting)
-        client.generation = 2
-        client.connect()
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-        controller.authenticate()
-
-        client.completeAuthentication(.failure(HelperClientError.deadline), at: 0)
-        let currentURL = URL(string: "https://login.tailscale.com/a/current-after-old-failure")!
-        client.send(.authenticationURL(portalID, currentURL, generation: 2))
-
-        XCTAssertEqual(opened, [currentURL])
-    }
-
-    func testConsumedAuthenticationFailureCannotClearNextRequestInSameGeneration() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(saved)
-        let client = FakePortalHelperClient()
-        client.completeAuthenticationImmediately = false
-        client.generation = 1
-        var opened: [URL] = []
-        let controller = PortalController(store: store, helper: client, openURL: { opened.append($0) })
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .authenticating,
-            stableNodeId: nil,
-            assignedName: nil,
-            portalURL: nil,
-            addresses: [],
-            publicAccessStatus: .off,
-        ), generation: client.generation))
-
-        let firstURL = URL(string: "https://login.tailscale.com/a/first")!
-        let secondURL = URL(string: "https://login.tailscale.com/a/second")!
-        controller.authenticate()
-        client.send(.authenticationURL(portalID, firstURL, generation: client.generation))
-        controller.authenticate()
-        client.completeAuthentication(.failure(HelperClientError.deadline), at: 0)
-        client.send(.authenticationURL(portalID, secondURL, generation: client.generation))
-
-        XCTAssertEqual(opened, [firstURL, secondURL])
-    }
-
-    func testAddsAndStartsSecondPortalWhileFirstRemainsEnabled() throws {
-        let firstID = portalID
-        let secondID = UUID(uuidString: "5ea74329-3144-4ba2-925f-138d14d61fcc")!
-        let first = PortalConfiguration(id: firstID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(portals: [first], operationalLogging: .enabled))
-        let client = FakePortalHelperClient()
-        let controller = PortalController(
-            store: store,
-            helper: client,
-            uuidProvider: { secondID },
-            dateProvider: { Date(timeIntervalSince1970: 1_786_000_100) },
-            openURL: { _ in }
-        )
-
-        controller.portalName = "atlas"
-        controller.localAppPort = "8788"
-        controller.addPortal()
-
-        XCTAssertEqual(controller.portals.map(\.id), [firstID, secondID])
-        XCTAssertEqual(client.reconciliations, [[first], try store.loadInstallation().portals])
-        XCTAssertEqual(try store.loadInstallation().portals.map(\.id), [firstID, secondID])
-    }
-
-    func testFirstSuccessfulOnlineSaveWinsAndExactMatchRefreshesSuffix() throws {
-        let secondID = UUID(uuidString: "5ea74329-3144-4ba2-925f-138d14d61fcc")!
-        let root = temporaryRoot()
-        let seed = PortalStore(rootURL: root)
-        try seed.save(InstallationRecord(portals: [
-            PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date()),
-            PortalConfiguration(id: secondID, name: "atlas", localAppPort: 8788, createdAt: Date()),
-        ]))
-        var failNextWrite = true
-        let store = PortalStore(rootURL: root, writeData: { data, url in
-            if failNextWrite {
-                failNextWrite = false
-                throw NSError(domain: "expected", code: 1)
-            }
-            try data.write(to: url, options: .atomic)
-        })
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        client.send(.status(portalID, onlineStatus(tailnetName: "opaque-first", suffix: "first.ts.net"), generation: client.generation))
-        XCTAssertNil(try store.loadInstallation().tailnetBinding)
-        client.send(.status(secondID, onlineStatus(tailnetName: "opaque-winner", suffix: "winner.ts.net"), generation: client.generation))
-        XCTAssertEqual(
-            try store.loadInstallation().tailnetBinding,
-            TailnetBinding(name: "opaque-winner", magicDNSSuffix: "winner.ts.net")
-        )
-        XCTAssertNil(controller.statuses[secondID]?.tailnetName)
-        client.send(.status(portalID, onlineStatus(tailnetName: "opaque-winner", suffix: "refreshed.ts.net"), generation: client.generation))
-        XCTAssertEqual(controller.tailnetDisplaySuffix, "refreshed.ts.net")
-        XCTAssertEqual(try store.loadInstallation().tailnetBinding?.magicDNSSuffix, "refreshed.ts.net")
-        XCTAssertFalse(controller.message?.contains("opaque") ?? false)
-    }
-
-    func testEmptyTailnetNameDoesNotBindInstallation() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(portals: [
-            PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        ]))
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        client.send(.status(portalID, onlineStatus(tailnetName: "", suffix: "example.ts.net"), generation: client.generation))
-
-        XCTAssertNil(try store.loadInstallation().tailnetBinding)
-        XCTAssertNil(controller.statuses[portalID]?.tailnetName)
-    }
-
-    func testDifferentTailnetNameWithSameSuffixRejectsOnlyAddressedPortal() throws {
-        let secondID = UUID(uuidString: "5ea74329-3144-4ba2-925f-138d14d61fcc")!
-        let first = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        let second = PortalConfiguration(id: secondID, name: "atlas", localAppPort: 8788, createdAt: Date())
-        let store = PortalStore(rootURL: temporaryRoot())
-        try store.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-expected", magicDNSSuffix: "shared.ts.net"),
-            portals: [first, second]
-        ))
-        let client = FakePortalHelperClient()
-        client.completeCleanupImmediately = false
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        client.send(.status(portalID, onlineStatus(
-            tailnetName: "opaque-different",
-            suffix: "shared.ts.net"
-        ), generation: client.generation))
-        client.send(.status(secondID, onlineStatus(
-            tailnetName: "opaque-expected",
-            suffix: "shared.ts.net",
-            assignedName: "atlas-1"
-        ), generation: client.generation))
-        client.completeCleanup(.failure(NSError(domain: "expected", code: 1)))
-
-        XCTAssertEqual(client.cleaned, [portalID])
-        XCTAssertEqual(controller.pendingPortals.map(\.id), [portalID])
-        XCTAssertEqual(controller.portals.first(where: { $0.id == secondID })?.lifecycle, .active)
-        XCTAssertEqual(controller.statuses[secondID]?.state, .online)
-        XCTAssertEqual(client.reconciliations.first?.map(\.id), [portalID, secondID])
-        XCTAssertEqual(client.reconciliations.last?.map(\.id), [secondID])
-    }
-
-    func testCompletedCleanupPersistenceFailureKeepsPendingAndUnrelatedPortalEnabled() throws {
-        struct ExpectedFailure: Error {}
-        let secondID = UUID(uuidString: "5ea74329-3144-4ba2-925f-138d14d61fcc")!
-        let root = temporaryRoot()
-        let seed = PortalStore(rootURL: root)
-        try seed.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-expected", magicDNSSuffix: "expected.ts.net"),
-            portals: [
-                PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date()),
-                PortalConfiguration(id: secondID, name: "atlas", localAppPort: 8788, createdAt: Date()),
-            ]
-        ))
-        var writeCount = 0
-        let store = PortalStore(rootURL: root, writeData: { data, url in
-            writeCount += 1
-            if writeCount == 2 { throw ExpectedFailure() }
-            try data.write(to: url, options: .atomic)
-        })
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        client.send(.status(portalID, onlineStatus(
-            tailnetName: "opaque-different",
-            suffix: "rejected.ts.net"
-        ), generation: client.generation))
-
-        let persisted = try store.loadInstallation()
-        XCTAssertEqual(persisted.portals.first(where: { $0.id == portalID })?.lifecycle, .pendingTailnetRejection)
-        XCTAssertEqual(persisted.portals.first(where: { $0.id == secondID })?.lifecycle, .active)
-        XCTAssertEqual(controller.pendingPortals.map(\.id), [portalID])
-        XCTAssertEqual(controller.portals.first(where: { $0.id == secondID })?.lifecycle, .active)
-        XCTAssertEqual(client.reconciliations.first?.map(\.id), [portalID, secondID])
-        XCTAssertEqual(client.reconciliations.last?.map(\.id), [secondID])
-    }
-
-    func testMismatchPersistsTombstoneBeforeCleanupAndRelaunchNeverRestartsIt() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-expected", magicDNSSuffix: "expected.ts.net"),
-            portals: [saved]
-        ))
-        let client = FakePortalHelperClient()
-        client.completeCleanupImmediately = false
-        client.onCleanup = { id in
-            XCTAssertEqual(id, self.portalID)
-            XCTAssertEqual(try? store.loadInstallation().portals.first?.lifecycle, .pendingTailnetRejection)
-        }
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-
-        client.send(.status(portalID, onlineStatus(
-            tailnetName: "opaque-rejected",
-            suffix: "rejected.ts.net",
-            assignedName: "hermes-rejected"
-        ), generation: client.generation))
-
-        XCTAssertEqual(controller.pendingPortals.map(\.id), [portalID])
-        XCTAssertEqual(client.cleaned, [portalID])
-        XCTAssertFalse(controller.pendingWarningText(for: controller.pendingPortals[0]).contains("opaque"))
-
-        let relaunchedClient = FakePortalHelperClient()
-        relaunchedClient.completeCleanupImmediately = false
-        _ = PortalController(store: store, helper: relaunchedClient, openURL: { _ in })
-        XCTAssertTrue(relaunchedClient.started.isEmpty)
-        XCTAssertEqual(relaunchedClient.cleaned, [portalID])
-    }
-
-    func testCompletedCleanupRemovesPortalPersistsSafeAlertAndCanBeDismissed() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-expected", magicDNSSuffix: "expected.ts.net"),
-            portals: [saved]
-        ))
-        let alertID = UUID(uuidString: "1f93e456-69ec-445a-8374-d7fc5558d0c7")!
-        let client = FakePortalHelperClient()
-        client.completeCleanupImmediately = false
-        let controller = PortalController(
-            store: store,
-            helper: client,
-            uuidProvider: { alertID },
-            dateProvider: { Date(timeIntervalSince1970: 1_786_000_100) },
-            openURL: { _ in }
-        )
-        client.send(.status(portalID, onlineStatus(
-            tailnetName: "opaque-rejected",
-            suffix: "rejected.ts.net",
-            assignedName: "hermes-rejected"
-        ), generation: client.generation))
-
-        client.completeCleanup(.success(()))
-
-        XCTAssertTrue(controller.portals.isEmpty)
-        let alert = try XCTUnwrap(controller.alerts.first)
-        XCTAssertEqual(alert.id, alertID)
-        XCTAssertEqual(alert.assignedName, "hermes-rejected")
-        XCTAssertEqual(alert.expectedMagicDNSSuffix, "expected.ts.net")
-        XCTAssertEqual(alert.rejectedMagicDNSSuffix, "rejected.ts.net")
-        XCTAssertFalse(controller.completedWarningText(for: alert).contains("opaque"))
-        XCTAssertEqual(PortalController.manualRemovalURL.host, "tailscale.com")
-
-        controller.dismissAlert(id: alertID)
-        XCTAssertTrue(controller.alerts.isEmpty)
-        XCTAssertEqual(try store.loadInstallation().tailnetBinding?.name, "opaque-expected")
-    }
-
-    func testResetRequiresEmptyInstallationAndExplicitConfirmation() throws {
-        let root = temporaryRoot()
-        let store = PortalStore(rootURL: root)
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-expected", magicDNSSuffix: "expected.ts.net"),
-            portals: [saved]
-        ))
-        var controller = PortalController(store: store, helper: FakePortalHelperClient(), openURL: { _ in })
-        controller.resetTailnet(confirmed: true)
-        XCTAssertEqual(try store.loadInstallation().tailnetBinding?.name, "opaque-expected")
-
-        try store.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-expected", magicDNSSuffix: "expected.ts.net"),
-            operationalLogging: .disabled,
-            launchAtLoginOffer: .declined
-        ))
-        controller = PortalController(store: store, helper: FakePortalHelperClient(), openURL: { _ in })
-        XCTAssertTrue(controller.canResetTailnet)
-        controller.resetTailnet(confirmed: false)
-        XCTAssertNotNil(try store.loadInstallation().tailnetBinding)
-        controller.resetTailnet(confirmed: true)
-        let reset = try store.loadInstallation()
-        XCTAssertNil(reset.tailnetBinding)
-        XCTAssertEqual(reset.operationalLogging, .disabled)
-        XCTAssertEqual(reset.launchAtLoginOffer, .declined)
-    }
-
-    func testRecoveryMarksFactsStaleAndReconcilesNewestCommittedSnapshot() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(portals: [saved]))
-        let client = FakePortalHelperClient(availability: .connecting)
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        client.connect()
-        client.send(.status(portalID, onlineStatus(tailnetName: "opaque", suffix: "example.ts.net"), generation: client.generation))
-
-        XCTAssertEqual(client.reconciliations, [[saved]])
-        XCTAssertFalse(controller.staleStatusIDs.contains(portalID))
-
-        client.disconnect(as: .retrying(attempt: 1, delay: 1))
-        controller.stopPortal(id: portalID)
-        XCTAssertTrue(controller.staleStatusIDs.contains(portalID))
-        XCTAssertEqual(client.reconciliations.count, 1)
-
-        client.connect()
-
-        XCTAssertEqual(client.reconciliations.count, 2)
-        XCTAssertEqual(client.reconciliations.last?.first?.desiredState, .stopped)
-        XCTAssertTrue(controller.staleStatusIDs.contains(portalID))
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .stopped,
-            stableNodeId: nil,
-            assignedName: "hermes-1",
-            portalURL: URL(string: "https://hermes-1.example.ts.net/"),
-            addresses: ["100.64.0.1"],
-            publicAccessStatus: .off,
-            magicDNSSuffix: "example.ts.net"
-        ), generation: client.generation))
-        XCTAssertFalse(controller.staleStatusIDs.contains(portalID))
-
-        controller.retryHelper()
-        XCTAssertEqual(client.retryCount, 1)
-    }
-
-    func testConnectionLossCannotStrandPendingNewestReconciliation() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(portals: [saved]))
-        let launcher = FakeHelperLauncher()
-        let scheduler = FakePorticoScheduler()
-        var requestIDs = [
-            "handshake-1", "discover-1", "reconcile-1",
-            "handshake-2", "discover-2", "reconcile-2",
-        ]
-        let supervisor = HelperSupervisor(
-            helperURL: URL(fileURLWithPath: "/unused/portico-helper"),
-            launcher: launcher,
-            requestIDProvider: { requestIDs.removeFirst() },
             scheduler: scheduler,
-            handshakeTimeout: 60
+            copyText: { [weak self] in self?.copied.append($0) },
+            announce: { [weak self] in self?.announced.append($0) },
+            openURL: { [weak self] in self?.opened.append($0) }
         )
-        let controller = PortalController(store: store, helper: supervisor, openURL: { _ in })
-        supervisor.start(loggingPreference: .enabled)
-        launcher.receive(line: #"{"version":7,"requestId":"handshake-1","result":{"protocolVersion":7}}"#)
-        controller.stopPortal(id: portalID)
-
-        launcher.exit(status: 1)
-        scheduler.run(delay: 1)
-        launcher.receive(line: #"{"version":7,"requestId":"handshake-2","result":{"protocolVersion":7}}"#)
-
-        let discovery = try JSONDecoder().decode(
-            HelperRequest<EmptyPayload>.self,
-            from: XCTUnwrap(launcher.process.sent.last)
-        )
-        XCTAssertEqual(discovery.command, .discoverLocalApps)
-        launcher.receive(line: #"{"version":7,"requestId":"discover-2","result":{"candidates":[]}}"#)
-
-        let request = try JSONDecoder().decode(
-            HelperRequest<ReconcilePortalsPayload>.self,
-            from: XCTUnwrap(launcher.process.sent.last)
-        )
-        XCTAssertEqual(request.command, .reconcilePortals)
-        XCTAssertEqual(request.payload.portals.first?.desiredState, .stopped)
+        controller.connect()
+        return controller
     }
 
-    func testHostileHelperFactsAreExcludedFromDisplayAndReport() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(portals: [saved]))
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
+    private func start(_ snapshot: ServiceSnapshot) {
+        _ = controller
+        client.connect(snapshot)
+    }
 
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .connecting,
-            stableNodeId: "secret-stable-node",
-            assignedName: "login",
-            portalURL: URL(string: "file:///Users/chris/private/auth"),
-            addresses: ["Authorization: Bearer secret"],
-            publicAccessStatus: .off,
-            magicDNSSuffix: "tailscale.com"
-        ), generation: client.generation))
+    private func push(_ snapshot: ServiceSnapshot) { client.onEvent?(.snapshot(snapshot)) }
 
-        XCTAssertNil(controller.statuses[portalID]?.stableNodeId)
-        XCTAssertEqual(controller.statuses[portalID]?.assignedName, "login")
-        XCTAssertNil(controller.statuses[portalID]?.portalURL)
-        XCTAssertTrue(controller.statuses[portalID]?.addresses.isEmpty == true)
-        XCTAssertNil(controller.statuses[portalID]?.magicDNSSuffix)
-        let report = controller.diagnosticReport()
-        for excluded in ["secret-stable-node", "file:///Users/chris/private/auth", "Bearer secret", "tailscale.com"] {
-            XCTAssertFalse(report.contains(excluded), excluded)
+    private func fillDraft(_ name: String = "demo", port: String = "3000") {
+        controller.portalName = name
+        controller.localAppPort = port
+    }
+
+    private func portal(_ id: UUID) -> ServicePortal { controller.portals.first { $0.id == id }! }
+
+    // MARK: Overview and creation
+
+    func testFirstRunGuidanceAndEntryPoints() {
+        _ = controller
+        XCTAssertFalse(controller.isLoaded)
+        XCTAssertFalse(controller.invitesFirstPortal)
+        start(.fixture(logging: .undecided, offer: .notOffered, suffix: nil))
+        XCTAssertEqual(controller.serviceStatus, .awaitingLoggingChoice)
+        fillDraft()
+        XCTAssertNil(controller.addPortal())
+        XCTAssertEqual(client.sent, [])
+        XCTAssertEqual(controller.message, "Choose an operational-support logging setting before adding a Portal.")
+        XCTAssertFalse(controller.actionAvailability().addPortal)
+
+        controller.setOperationalLogging(.disabled)
+        XCTAssertEqual(client.mutations, [.setOperationalLogging(.disabled)])
+        push(.fixture(sequence: 2, revision: 2, logging: .disabled, offer: .notOffered, suffix: nil))
+        client.accept(revision: 2)
+        XCTAssertTrue(controller.invitesFirstPortal)
+        XCTAssertTrue(controller.actionAvailability().addPortal)
+
+        push(.fixture(sequence: 3, revision: 3, portals: [first]))
+        XCTAssertFalse(controller.invitesFirstPortal)
+    }
+
+    func testCreationDraftLifecycle() {
+        start(.fixture())
+        XCTAssertFalse(controller.actionAvailability().addPortal)
+        fillDraft()
+        XCTAssertTrue(controller.actionAvailability().addPortal)
+        controller.discardPortalDraft()
+        XCTAssertEqual(controller.portalName + controller.localAppPort, "")
+        XCTAssertEqual(client.sent, [], "a draft is never sent")
+
+        // Pending: one request, sheet disabled, draft kept.
+        fillDraft()
+        XCTAssertNil(controller.addPortal())
+        XCTAssertTrue(controller.isCreatingPortal)
+        controller.addPortal()
+        XCTAssertEqual(client.mutations, [.createPortal(name: "demo", destination: .localApp(port: 3000), publicAccess: .private)])
+
+        // Rejected: the draft and sheet stay.
+        client.reply(.rejected(ManagementError(code: .invalidRequest, field: "name")))
+        XCTAssertFalse(controller.isCreatingPortal)
+        XCTAssertEqual(controller.portalName, "demo")
+        XCTAssertNotNil(controller.portalCreationError)
+        XCTAssertNil(controller.creationResult)
+        XCTAssertEqual(store.requests, [])
+
+        // Accepted: selection waits for the snapshot that has the Portal.
+        controller.addPortal()
+        let created = ServicePortal.fixture(name: "demo", state: .authenticating)
+        client.accept(revision: 2, portalID: created.id)
+        XCTAssertNil(controller.creationResult)
+        XCTAssertTrue(controller.isCreatingPortal)
+        XCTAssertFalse(controller.actionAvailability().addPortal)
+        push(.fixture(sequence: 2, revision: 2, portals: [created]))
+        XCTAssertEqual(controller.creationResult, .created(created.id))
+        XCTAssertFalse(controller.isCreatingPortal)
+        XCTAssertEqual(controller.portalName, "")
+    }
+
+    func testDiscoveryDraftBackCancelAndCommit() {
+        start(.fixture())
+        let candidate = LocalAppCandidatePayload(localAppPort: 9342, processLabel: "node", suggestedPortalName: "detected")
+        client.discoveries[0](.success([candidate]))
+        XCTAssertEqual(controller.localApps, [candidate])
+        XCTAssertEqual(controller.portalName + controller.localAppPort, "")
+
+        controller.selectLocalApp(candidate)
+        XCTAssertEqual(controller.localAppPort, "9342")
+        XCTAssertEqual(controller.portalName, "detected")
+        controller.portalName = "mine"
+        controller.localAppPort = "4321"
+        controller.refreshLocalApps()
+        XCTAssertTrue(controller.isRefreshingLocalApps)
+        client.discoveries[1](.failure(.service(ManagementError(code: .runtimeUnavailable, retryable: true))))
+        XCTAssertEqual(controller.localAppsMessage, "Local Apps could not be refreshed.")
+        XCTAssertEqual(controller.portalName, "mine")
+
+        controller.addPortal()
+        XCTAssertEqual(client.mutations, [.createPortal(name: "mine", destination: .localApp(port: 4321), publicAccess: .private)])
+
+        // A discarded draft ignores an answer that was still on its way.
+        client.reply(.rejected(ManagementError(code: .capacityExceeded)))
+        controller.refreshLocalApps()
+        controller.discardPortalDraft()
+        client.discoveries[2](.success([candidate]))
+        XCTAssertEqual(controller.localApps, [])
+        XCTAssertEqual(client.sent.count, 1)
+    }
+
+    func testDestinationErrorsAndSubmit() {
+        start(.fixture(portals: [first]))
+        for (name, port, error) in [("Bad Name", "1", PortalValidationError.invalidName), ("ok", "0", .invalidPort)] {
+            fillDraft(name, port: port)
+            XCTAssertEqual(controller.addPortal(), error)
+        }
+        controller.creationKind = .remoteApp
+        controller.remoteAppHost = "localhost"
+        controller.remoteAppPort = "443"
+        XCTAssertEqual(controller.addPortal(), .invalidRemoteHost)
+        XCTAssertNotNil(controller.portalCreationError)
+
+        controller.updateDestination(id: first.id, edit: PortalDestinationEdit(kind: .localApp, localAppPort: "0"))
+        XCTAssertEqual(controller.message, "Enter valid destination details.")
+        XCTAssertEqual(client.sent, [])
+    }
+
+    // MARK: Projection
+
+    func testSidebarOrderingSelectionAndRoutes() {
+        start(.fixture(portals: [first, second]))
+        XCTAssertEqual(controller.portals.map(\.id), [first.id, second.id])
+        let states = controller.portals.map {
+            PortalPresentation(portal: $0, isStale: controller.isStale($0)).sidebarState
+        }
+        XCTAssertEqual(states, ["Online", "Connecting"])
+        push(.fixture(sequence: 2, portals: [second, first]))
+        XCTAssertEqual(controller.portals.map(\.name), ["second", "first"], "the service decides the order")
+    }
+
+    func testDurableRecordProjection() {
+        let removing = ServicePortal.fixture(name: "removing", lifecycle: .pendingRemoval, state: nil, removalAssignedName: "removing-1")
+        let rejected = ServicePortal.fixture(name: "rejected", lifecycle: .pendingTailnetRejection, state: nil)
+        start(.fixture(portals: [first, removing, rejected]))
+        XCTAssertEqual(controller.portals.map(\.name), ["first", "removing", "rejected"])
+        XCTAssertEqual(controller.pendingRemovalPortals, [removing])
+        XCTAssertEqual(controller.pendingPortals, [rejected])
+        XCTAssertEqual(
+            controller.portals.map { PortalPresentation(portal: $0, isStale: false).sidebarState },
+            ["Online", "Removing", "Cleanup in progress"]
+        )
+        XCTAssertTrue(controller.pendingRemovalWarningText(for: removing).contains("“removing-1”"))
+        XCTAssertTrue(controller.pendingWarningText(for: rejected).contains("rejected"))
+        XCTAssertTrue(controller.requiresAttention)
+    }
+
+    func testPortalFactsFreshnessAndEffects() {
+        let stale = ServicePortal.fixture(name: "stale", freshness: .lastKnown)
+        let authenticating = ServicePortal.fixture(name: "auth", state: .authenticating)
+        let staleAuthenticating = ServicePortal.fixture(name: "stale-auth", state: .authenticating, freshness: .lastKnown)
+        let approval = ServicePortal.fixture(name: "approval", state: .awaitingApproval)
+        let failed = ServicePortal.fixture(name: "failed", state: nil, problem: .startFailed)
+        let all = [first, stale, authenticating, staleAuthenticating, approval, failed]
+        start(.fixture(portals: all))
+
+        XCTAssertEqual(all.map(controller.isStale), [false, true, false, true, false, false])
+        XCTAssertEqual(all.map { controller.actionAvailability(for: $0).authenticate }, [false, false, true, false, false, false])
+        XCTAssertEqual(all.map { controller.actionAvailability(for: $0).openPortalURL }, [true, false, false, false, false, false])
+        XCTAssertEqual(controller.message, "Some Portals could not be reconciled.")
+
+        all.forEach { controller.copyPortalURL(id: $0.id) }
+        XCTAssertEqual(copied.count, 5)
+        all.forEach { controller.openPortalURL(id: $0.id) }
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://first-1.example.ts.net"])
+        controller.authenticate(id: staleAuthenticating.id)
+        controller.authenticate(id: approval.id)
+        XCTAssertEqual(client.sent, [])
+    }
+
+    func testDisconnectionKeepsFactsAsStaleAndSendsNothing() {
+        let removing = ServicePortal.fixture(name: "removing", lifecycle: .pendingRemoval, state: nil, problem: .removalFailed)
+        start(.fixture(portals: [first, removing]))
+        client.drop()
+
+        XCTAssertEqual(controller.serviceStatus, .connecting)
+        XCTAssertEqual(controller.portals, [first, removing])
+        XCTAssertTrue(controller.isStale(first))
+        controller.stopPortal(id: first.id)
+        controller.startPortal(id: first.id)
+        controller.removePortal(id: first.id)
+        controller.retryRemoval(id: removing.id)
+        controller.updateDestination(id: first.id, edit: PortalDestinationEdit(kind: .localApp, localAppPort: "9"))
+        controller.setOperationalLogging(.disabled)
+        controller.resetTailnet(confirmed: true)
+        controller.openPortalURL(id: first.id)
+        fillDraft()
+        controller.addPortal()
+        XCTAssertFalse(controller.isCreatingPortal)
+        XCTAssertFalse(controller.commitLaunchAtLoginOffer(.accepted))
+        XCTAssertEqual(client.sent, [])
+        XCTAssertEqual(opened, [])
+        controller.copyPortalURL(id: first.id)
+        XCTAssertEqual(copied, ["https://first-1.example.ts.net"])
+    }
+
+    func testOnlyNewerSnapshotsOfThisConnectionAreShown() {
+        start(.fixture(epoch: "a", sequence: 5, portals: [first]))
+        push(.fixture(epoch: "a", sequence: 5))
+        push(.fixture(epoch: "a", sequence: 4))
+        push(.fixture(epoch: "b", sequence: 9))
+        XCTAssertEqual(controller.portals, [first])
+        push(.fixture(epoch: "a", sequence: 6, portals: [second]))
+        XCTAssertEqual(controller.portals, [second])
+
+        client.drop()
+        client.connect(.fixture(epoch: "b", sequence: 1, portals: [first]))
+        XCTAssertEqual(controller.portals, [first], "a restarted service counts from the beginning")
+    }
+
+    // MARK: Portal commands
+
+    func testSelectionDraftIsolationAndDiagnosticsDispatch() {
+        let stopped = ServicePortal.fixture(name: "stopped", desiredState: .stopped, state: .stopped)
+        start(.fixture(revision: 7, portals: [first, stopped]))
+        controller.stopPortal(id: first.id)
+        XCTAssertEqual(client.mutations, [.setDesiredState(portalID: first.id, state: .stopped)])
+        XCTAssertEqual(client.sent[0].expectedRevision, 7)
+
+        // Nothing else goes out until the outcome is known and visible.
+        XCTAssertFalse(controller.actionAvailability(for: first).stop)
+        controller.stopPortal(id: first.id)
+        controller.startPortal(id: stopped.id)
+        XCTAssertEqual(client.sent.count, 1)
+        client.accept(revision: 8)
+        controller.startPortal(id: stopped.id)
+        XCTAssertEqual(client.sent.count, 1)
+        push(.fixture(sequence: 2, revision: 8, portals: [first, stopped]))
+        controller.startPortal(id: stopped.id)
+        XCTAssertEqual(client.mutations.last, .setDesiredState(portalID: stopped.id, state: .enabled))
+        XCTAssertEqual(client.sent[1].expectedRevision, 8)
+        XCTAssertNotEqual(client.sent[0].requestID, client.sent[1].requestID)
+
+        controller.refreshDiagnostics()
+        client.diagnosticsReplies[0](.success("From the service"))
+        XCTAssertTrue(controller.diagnosticReport().contains("From the service"))
+        controller.copyDiagnosticReport()
+        XCTAssertEqual(copied, [controller.diagnosticReport()])
+        client.drop()
+        XCTAssertFalse(controller.diagnosticReport().contains("From the service"))
+    }
+
+    func testDestinationDraftRebasesOnSnapshot() {
+        start(.fixture(portals: [first]))
+        let edit = PortalDestinationEdit(kind: .localApp, localAppPort: "8081")
+        XCTAssertTrue(controller.actionAvailability(for: first, editedDestination: edit).editDestination)
+        controller.updateDestination(id: first.id, edit: edit)
+        XCTAssertEqual(client.mutations, [.setDestination(portalID: first.id, destination: .localApp(port: 8081))])
+        XCTAssertEqual(portal(first.id).destination, .localApp(port: 8080), "an accepted change shows only once a snapshot has it")
+
+        client.accept(revision: 2)
+        var moved = first
+        moved.destination = .localApp(port: 8081)
+        push(.fixture(sequence: 2, revision: 2, portals: [moved]))
+        XCTAssertEqual(PortalDestinationEdit(destination: portal(first.id).destination), edit)
+        XCTAssertFalse(controller.actionAvailability(for: moved, editedDestination: edit).editDestination)
+        controller.updateDestination(id: first.id, edit: edit)
+        XCTAssertEqual(client.sent.count, 1, "an unchanged destination is not sent")
+    }
+
+    func testDestinationEditorKinds() {
+        let remote = PortalDestination.remoteApp(scheme: .https, host: "app.example.com", port: 443)
+        let remotePortal = ServicePortal.fixture(name: "remote", destination: remote)
+        let published = ServicePortal.fixture(name: "public", publicAccess: .public)
+        start(.fixture(portals: [first, remotePortal, published]))
+        let remoteEdit = PortalDestinationEdit(kind: .remoteApp, remoteAppHost: "APP.example.com", remoteAppPort: "443")
+
+        controller.updateDestination(id: published.id, edit: remoteEdit)
+        XCTAssertEqual(controller.message, "Make this Portal private before choosing a Remote App.")
+        XCTAssertEqual(client.sent, [])
+
+        controller.updateDestination(id: first.id, edit: remoteEdit)
+        client.accept(revision: 1, outcome: .noOp)
+        controller.updateDestination(id: remotePortal.id, edit: PortalDestinationEdit(kind: .localApp, localAppPort: "80"))
+        XCTAssertEqual(client.mutations, [
+            .setDestination(portalID: first.id, destination: remote),
+            .setDestination(portalID: remotePortal.id, destination: .localApp(port: 80)),
+        ])
+        XCTAssertTrue(PortalDestinationEdit(destination: remote).kind == .remoteApp)
+    }
+
+    func testRemovalPresentationAndDispatch() {
+        start(.fixture(portals: [first, second]))
+        XCTAssertTrue(controller.removalWarningText(for: first).contains("“first-1”"))
+        XCTAssertEqual(client.sent, [], "showing or cancelling the warning sends nothing")
+
+        controller.removePortal(id: first.id)
+        XCTAssertEqual(client.mutations, [.removePortal(portalID: first.id)])
+        var removing = ServicePortal.fixture(id: first.id, name: "first", lifecycle: .pendingRemoval, state: nil, removalAssignedName: "first-1")
+        push(.fixture(sequence: 2, revision: 2, portals: [removing, second]))
+        client.accept(revision: 2)
+        XCTAssertFalse(controller.actionAvailability(for: removing).retryRemoval)
+        XCTAssertEqual(controller.removalNotices, [])
+
+        removing = .fixture(id: first.id, name: "first", lifecycle: .pendingRemoval, state: nil, problem: .removalFailed, removalAssignedName: "first-1")
+        push(.fixture(sequence: 3, revision: 2, portals: [removing, second]))
+        XCTAssertEqual(controller.message, "Portal removal could not be completed. Retry when ready.")
+        XCTAssertEqual(announced.last, "Portal removal failed.")
+        controller.retryRemoval(id: first.id)
+        XCTAssertEqual(client.mutations.last, .retryRemoval(portalID: first.id))
+        client.accept(revision: 2)
+
+        push(.fixture(sequence: 4, revision: 3, portals: [second]))
+        XCTAssertEqual(controller.removalNotices, [PortalRemovalNotice(id: first.id, portalName: "first", assignedName: "first-1")])
+        XCTAssertEqual(announced.last, "Portal removal completed.")
+        XCTAssertNil(controller.message)
+        XCTAssertTrue(controller.hasRecovery)
+        controller.dismissRemovalNotice(id: first.id)
+        XCTAssertEqual(controller.removalNotices, [])
+        XCTAssertEqual(client.sent.count, 2)
+
+        // A rejected Portal has its own durable alert, not a removal notice.
+        push(.fixture(sequence: 5, revision: 4))
+        XCTAssertEqual(controller.removalNotices, [])
+    }
+
+    func testRemovalFinishedWhileDisconnectedStillShowsItsNotice() {
+        start(.fixture(portals: [first]))
+        controller.removePortal(id: first.id)
+        client.drop()
+        client.connect(.fixture(epoch: "b", revision: 3))
+        XCTAssertEqual(controller.removalNotices.map(\.assignedName), ["first-1"])
+    }
+
+    func testOverviewRecoveryAndResetDispatch() {
+        let alert = InstallationAlert(
+            id: UUID(), kind: .crossTailnetRejection, portalName: "old", assignedName: "old-1",
+            expectedMagicDNSSuffix: "a.ts.net", rejectedMagicDNSSuffix: "b.ts.net", createdAt: Date()
+        )
+        start(.fixture(alerts: [alert]))
+        XCTAssertTrue(controller.canResetTailnet && controller.hasRecovery)
+        let warning = controller.completedWarningText(for: alert)
+        for fact in ["old-1", "a.ts.net", "b.ts.net"] { XCTAssertTrue(warning.contains(fact)) }
+
+        controller.dismissAlert(id: UUID())
+        controller.resetTailnet(confirmed: false)
+        XCTAssertEqual(client.sent, [])
+        controller.dismissAlert(id: alert.id)
+        client.accept(revision: 1)
+        controller.resetTailnet(confirmed: true)
+        XCTAssertEqual(client.mutations, [.dismissAlert(alertID: alert.id), .resetTailnet])
+        client.accept(revision: 1)
+
+        push(.fixture(sequence: 2, portals: [first]))
+        XCTAssertFalse(controller.canResetTailnet)
+        controller.resetTailnet(confirmed: true)
+        XCTAssertEqual(client.sent.count, 2)
+    }
+
+    // MARK: Compact menu
+
+    func testCompactMenuProjection() {
+        let cases: [(ServicePortal, PortalActionAvailability.CompactAction?, String)] = [
+            (.fixture(), .openPortalURL, "Online • Enabled • Reachable"),
+            (.fixture(desiredState: .stopped, state: .stopped), .start, "Stopped • Stopped • Reachable"),
+            (.fixture(state: .authenticating), .authenticate, "Authentication required • Enabled • Reachable"),
+            (.fixture(freshness: .lastKnown), nil, "Online — Last Known • Enabled • Reachable"),
+            (.fixture(state: .awaitingApproval), nil, "Awaiting approval • Enabled • Reachable"),
+            (.fixture(lifecycle: .pendingRemoval, state: nil), nil, "Removing"),
+            (.fixture(lifecycle: .pendingTailnetRejection, state: nil), nil, "Cleanup in progress"),
+        ]
+        start(.fixture(portals: cases.map(\.0)))
+        for (portal, action, state) in cases {
+            XCTAssertEqual(controller.actionAvailability(for: portal).compactAction, action, state)
+            XCTAssertEqual(PortalPresentation(portal: portal, isStale: controller.isStale(portal)).compactState, state)
+        }
+        controller.startPortal(id: cases[1].0.id)
+        XCTAssertEqual(client.mutations, [.setDesiredState(portalID: cases[1].0.id, state: .enabled)])
+    }
+
+    func testCompactCommandsAndAttention() {
+        start(.fixture(portals: [first]))
+        XCTAssertFalse(controller.requiresAttention)
+        let attention: [ServiceSnapshot] = [
+            .fixture(sequence: 2, runtime: .unavailable, portals: [first]),
+            .fixture(sequence: 4, portals: [.fixture(lifecycle: .pendingRemoval)]),
+            .fixture(sequence: 6, portals: [.fixture(lifecycle: .pendingTailnetRejection)]),
+        ]
+        for snapshot in attention {
+            push(snapshot)
+            XCTAssertTrue(controller.requiresAttention)
+            var calm = snapshot
+            calm.sequence += 1
+            calm.portals = [first]
+            calm.service.runtime = .running
+            push(calm)
+            controller.removalNotices.forEach { controller.dismissRemovalNotice(id: $0.id) }
+            XCTAssertFalse(controller.requiresAttention)
         }
     }
 
-    func testOnlineHostileFactsCannotBindOrPersistRejectionEvidence() throws {
-        let store = PortalStore(rootURL: temporaryRoot())
-        let saved = PortalConfiguration(id: portalID, name: "hermes", localAppPort: 8787, createdAt: Date())
-        try store.save(InstallationRecord(portals: [saved]))
-        let client = FakePortalHelperClient()
-        let controller = PortalController(store: store, helper: client, openURL: { _ in })
-        let unsafeSuffix = "file:///Users/chris/private"
+    // MARK: Startup and service state
 
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .online,
-            stableNodeId: "secret-node",
-            assignedName: "bad\nname",
-            portalURL: URL(string: "file:///Users/chris/private/auth"),
-            addresses: ["Authorization: Bearer secret"],
-            publicAccessStatus: .off,
-            tailnetName: "opaque-first",
-            magicDNSSuffix: unsafeSuffix
-        ), generation: client.generation))
+    func testStartupPresentationDecisions() {
+        XCTAssertTrue(StartupPresentation.opensManagementWindow(for: .fixture(logging: .undecided)))
+        XCTAssertFalse(StartupPresentation.opensManagementWindow(for: .fixture()))
+        XCTAssertFalse(StartupPresentation.opensManagementWindow(for: .fixture(portals: [first])))
+        XCTAssertFalse(StartupPresentation.opensManagementWindow(for: .fixture(logging: .undecided, portals: [first])))
 
-        XCTAssertNil(try store.loadInstallation().tailnetBinding)
-        XCTAssertNil(controller.tailnetDisplaySuffix)
-
-        try store.save(InstallationRecord(
-            tailnetBinding: TailnetBinding(name: "opaque-expected", magicDNSSuffix: "expected.ts.net"),
-            portals: [saved]
-        ))
-        let rebound = PortalController(store: store, helper: client, openURL: { _ in })
-        client.send(.status(portalID, PortalStatusPayload(
-            state: .online,
-            stableNodeId: "secret-node",
-            assignedName: "bad\nname",
-            portalURL: URL(string: "file:///Users/chris/private/auth"),
-            addresses: ["Authorization: Bearer secret"],
-            publicAccessStatus: .off,
-            tailnetName: "opaque-different",
-            magicDNSSuffix: unsafeSuffix
-        ), generation: client.generation))
-
-        let alert = try XCTUnwrap(rebound.alerts.first)
-        XCTAssertNil(alert.assignedName)
-        XCTAssertNil(alert.rejectedMagicDNSSuffix)
-        XCTAssertFalse(rebound.completedWarningText(for: alert).contains(unsafeSuffix))
+        var firstSnapshots = 0
+        controller.onFirstSnapshot = { _ in firstSnapshots += 1 }
+        client.connect(.fixture(logging: .undecided))
+        push(.fixture(sequence: 2, logging: .undecided))
+        client.drop()
+        client.connect(.fixture(epoch: "b", logging: .undecided))
+        XCTAssertEqual(firstSnapshots, 1)
     }
 
-    private func onlineStatus(
-        tailnetName: String,
-        suffix: String,
-        assignedName: String = "hermes-1"
-    ) -> PortalStatusPayload {
-        PortalStatusPayload(
-            state: .online,
-            stableNodeId: "node-1",
-            assignedName: assignedName,
-            portalURL: URL(string: "https://\(assignedName).\(suffix)/"),
-            addresses: ["100.64.0.1"],
-            publicAccessStatus: .off,
-            tailnetName: tailnetName,
-            magicDNSSuffix: suffix
-        )
+    func testPersistenceFailureRouting() {
+        for code in [ManagementErrorCode.unsupportedState, .persistenceUnavailable] {
+            let client = FakeManagementClient()
+            let controller = makeController(client)
+            var failure = ServiceSnapshot.fixture(sequence: 0, runtime: .unavailable, logging: .undecided)
+            failure.service.startupFailure = code
+            failure.availability = [:]
+            client.connect(failure)
+
+            XCTAssertEqual(controller.serviceStatus, .startupFailed)
+            XCTAssertEqual(controller.serviceStatus.title, "Saved configuration unavailable")
+            XCTAssertEqual(controller.serviceStatus.guidance, "Saved Portal configuration could not be loaded.")
+            XCTAssertFalse(controller.isLoaded)
+            XCTAssertTrue(controller.requiresAttention)
+            XCTAssertFalse(controller.serviceStatus.isRetryable)
+            controller.retryService()
+            controller.setOperationalLogging(.enabled)
+            XCTAssertEqual(client.sent, [])
+        }
     }
 
-    private func temporaryRoot() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("PorticoControllerTests-\(UUID().uuidString)", isDirectory: true)
-    }
-}
+    func testStartupFailureAfterALoadedStateRemovesNothing() {
+        start(.fixture(portals: [first, .fixture(name: "removing", lifecycle: .pendingRemoval)]))
+        client.drop()
+        var failure = ServiceSnapshot.fixture(epoch: "b", sequence: 0)
+        failure.service.startupFailure = .unsupportedState
+        client.connect(failure)
+        XCTAssertEqual(controller.portals.map(\.name), ["first", "removing"])
+        XCTAssertTrue(controller.isStale(first))
+        XCTAssertEqual(controller.removalNotices, [])
 
-@MainActor
-final class FakePortalHelperClient: PortalHelperClient {
-    var availability: HelperAvailability
-    var generation: Int
-    var onConnected: (() -> Void)?
-    var onAvailabilityChange: ((HelperAvailability) -> Void)?
-    var onEvent: ((PortalHelperEvent) -> Void)?
-    private(set) var reconciliations: [[PortalConfiguration]] = []
-    var started: [PortalConfiguration] { reconciliations.flatMap { $0 } }
-    private(set) var authenticated: [UUID] = []
-    private var authenticationCompletions: [(Result<Void, Error>) -> Void] = []
-    private(set) var cleaned: [UUID] = []
-    private(set) var removed: [UUID] = []
-    private(set) var discoveryCompletions: [(Result<[LocalAppCandidatePayload], Error>) -> Void] = []
-    private(set) var cleanupCompletions: [(Result<Void, Error>) -> Void] = []
-    private(set) var removalCompletions: [(Result<Void, Error>) -> Void] = []
-    private(set) var reconciliationCompletions: [(Result<ReconcilePortalsResult, Error>) -> Void] = []
-    var completeCleanupImmediately = true
-    var completeAuthenticationImmediately = true
-    var completeRemovalImmediately = true
-    var completeReconciliationImmediately = true
-    var onCleanup: ((UUID) -> Void)?
-    var onReconcile: (([PortalConfiguration]) -> Void)?
-    private(set) var retryCount = 0
-    private(set) var restartedWith: [OperationalLoggingPreference] = []
-    var onRestart: ((OperationalLoggingPreference) -> Void)?
-
-    init(availability: HelperAvailability = .connected) {
-        self.availability = availability
-        generation = 0
+        client.drop()
+        client.connect(.fixture(epoch: "c", portals: [first]))
+        XCTAssertEqual(controller.serviceStatus, .connected)
+        XCTAssertFalse(controller.isStale(first))
     }
 
-    func reconcilePortals(
-        _ portals: [PortalConfiguration],
-        completion: @escaping (Result<ReconcilePortalsResult, Error>) -> Void
+    func testConfiguredFailureRouting() {
+        start(.fixture(portals: [first]))
+        controller.stopPortal(id: first.id)
+        client.reply(.rejected(ManagementError(code: .notAvailable)))
+        XCTAssertEqual(controller.message, "The Portal could not be saved.")
+        XCTAssertTrue(controller.requiresAttention)
+        XCTAssertFalse(controller.invitesFirstPortal)
+        controller.stopPortal(id: first.id)
+        XCTAssertNil(controller.message, "a new action replaces the old message")
+    }
+
+    func testRuntimeRecoveryProjection() {
+        start(.fixture(portals: [first]))
+        XCTAssertEqual(controller.serviceStatus, .connected)
+        controller.setOperationalLogging(.enabled)
+        XCTAssertEqual(client.sent, [], "the current choice is not sent again")
+
+        controller.setOperationalLogging(.disabled)
+        push(.fixture(sequence: 2, revision: 2, runtime: .starting, logging: .disabled, portals: [first]))
+        client.accept(revision: 2)
+        XCTAssertEqual(controller.serviceStatus, .restarting)
+        push(.fixture(sequence: 3, revision: 2, logging: .disabled, portals: [first]))
+        XCTAssertEqual(controller.serviceStatus, .connected)
+        XCTAssertEqual(announced.last, "Logging preference restart completed.")
+
+        push(.fixture(sequence: 4, revision: 2, runtime: .unavailable, logging: .disabled, portals: [first]))
+        XCTAssertEqual(controller.serviceStatus, .runtimeUnavailable)
+        XCTAssertTrue(controller.serviceStatus.isRetryable)
+        XCTAssertEqual(announced.last, "Service unavailable.")
+        controller.retryService()
+        XCTAssertEqual(client.mutations.last, .retryRuntime)
+        client.accept(revision: 2)
+
+        push(.fixture(sequence: 5, revision: 2, runtime: .starting, logging: .disabled))
+        XCTAssertEqual(controller.serviceStatus, .starting)
+        var unhealthy = ServiceSnapshot.fixture(sequence: 6, revision: 2, logging: .disabled)
+        unhealthy.service.persistenceHealthy = false
+        push(unhealthy)
+        XCTAssertEqual(controller.serviceStatus, .persistenceUnavailable)
+    }
+
+    func testRejectedLoggingChangeKeepsThePreference() {
+        start(.fixture())
+        controller.setOperationalLogging(.disabled)
+        client.reply(.rejected(ManagementError(code: .revisionConflict)))
+        XCTAssertEqual(controller.operationalLogging, .enabled)
+        XCTAssertNotNil(controller.operationalLoggingError)
+        push(.fixture(sequence: 2, runtime: .starting))
+        XCTAssertEqual(controller.serviceStatus, .starting)
+    }
+
+    func testUnreachableServiceBecomesVisibleAfterABoundedWait() {
+        _ = controller
+        XCTAssertEqual(client.startCount, 1)
+        client.drop(.unreachable)
+        client.drop(.unreachable)
+        XCTAssertEqual(controller.serviceStatus, .connecting)
+        XCTAssertEqual(scheduler.pendingDelays, [PortalController.connectionWait])
+        scheduler.run(delay: PortalController.connectionWait)
+        XCTAssertEqual(controller.serviceStatus, .notRunning)
+        client.drop(.unreachable)
+        XCTAssertEqual(controller.serviceStatus, .notRunning)
+
+        controller.retryService()
+        XCTAssertEqual(client.startCount, 2)
+        XCTAssertEqual(controller.serviceStatus, .connecting)
+        client.connect(.fixture())
+        XCTAssertEqual(controller.serviceStatus, .connected)
+        XCTAssertEqual(scheduler.pendingDelays, [])
+
+        for (reason, status) in [(ManagementDisconnection.incompatible, ServiceStatus.incompatible), (.unsafeEndpoint, .unsafeEndpoint)] {
+            client.drop(reason)
+            XCTAssertEqual(controller.serviceStatus, status)
+            XCTAssertTrue(status.isRetryable && status.isTerminalFailure && status.guidance != nil)
+        }
+    }
+
+    func testPortalOnlineIsAnnouncedOncePerArrival() {
+        start(.fixture(portals: [first, second]))
+        XCTAssertFalse(announced.contains("Portal online."), "already online before launch")
+        var online = second
+        online.connection?.state = .online
+        push(.fixture(sequence: 2, portals: [first, online]))
+        push(.fixture(sequence: 3, portals: [first, online]))
+        client.drop()
+        client.connect(.fixture(epoch: "b", portals: [first, online]))
+        XCTAssertEqual(announced.filter { $0 == "Portal online." }.count, 1)
+    }
+
+    // MARK: Request identity
+
+    func testRequestIsDurableBeforeItIsSent() {
+        start(.fixture(portals: [first]))
+        var savedAtSend: [PendingRequest] = []
+        client.onSend = { [store] _ in savedAtSend = store.requests }
+        controller.stopPortal(id: first.id)
+        XCTAssertEqual(savedAtSend, client.sent)
+        XCTAssertEqual(savedAtSend.count, 1)
+        client.accept(revision: 1)
+        XCTAssertEqual(store.requests, [])
+
+        store.failsToSave = true
+        controller.stopPortal(id: first.id)
+        XCTAssertEqual(client.sent.count, 1, "an unsaved request is never sent")
+        XCTAssertEqual(controller.message, "The Portal could not be saved.")
+        fillDraft()
+        controller.addPortal()
+        XCTAssertEqual(client.sent.count, 1)
+        XCTAssertFalse(controller.isCreatingPortal)
+        XCTAssertEqual(controller.portalCreationError, "The Portal could not be saved.")
+        XCTAssertEqual(controller.portalName, "demo")
+    }
+
+    func testLostReplyIsRecoveredWithTheSameRequestAcrossRelaunch() {
+        start(.fixture(revision: 4))
+        fillDraft()
+        controller.addPortal()
+        let original = client.sent[0]
+        client.drop()
+        XCTAssertEqual(controller.creationResult, .uncertain)
+        XCTAssertEqual(controller.pendingRequestNotices.map(\.isDismissable), [false])
+        XCTAssertTrue(controller.pendingRequestNotices[0].text.contains("creating Portal “demo”"))
+        XCTAssertEqual(store.requests, [original])
+
+        // A new app process, and a service that never saw the request.
+        let relaunched = FakeManagementClient()
+        let controller = makeController(relaunched)
+        XCTAssertEqual(controller.pendingRequestNotices.count, 1)
+        relaunched.connect(.fixture(epoch: "b", revision: 4))
+        XCTAssertEqual(relaunched.asked, [original])
+        XCTAssertEqual(relaunched.sent, [], "ask before resending")
+        controller.portalName = "demo"
+        controller.localAppPort = "3000"
+        controller.addPortal()
+        XCTAssertEqual(relaunched.sent, [], "an unknown Create blocks another one")
+        relaunched.answer(.success(.notAccepted))
+        XCTAssertEqual(relaunched.sent, [original])
+        relaunched.accept(revision: 5, portalID: first.id)
+        XCTAssertEqual(store.requests, [])
+        XCTAssertEqual(controller.pendingRequestNotices, [])
+    }
+
+    func testRecoveredReceiptSettlesWithoutResending() {
+        start(.fixture(portals: [first]))
+        controller.stopPortal(id: first.id)
+        client.drop()
+        client.connect(.fixture(epoch: "b", revision: 2, portals: [first]))
+        client.answer(.success(.receipt(client.receipt(revision: 2))))
+        XCTAssertEqual(client.sent.count, 1)
+        XCTAssertEqual(store.requests, [])
+        XCTAssertTrue(controller.actionAvailability(for: first).stop)
+    }
+
+    func testUncertainReplyIsRecoveredOnTheSameConnection() {
+        start(.fixture(portals: [first]))
+        controller.stopPortal(id: first.id)
+        client.reply(.uncertain)
+        XCTAssertEqual(client.asked, [])
+        XCTAssertFalse(controller.actionAvailability(for: first).stop)
+        scheduler.run(delay: 2)
+        XCTAssertEqual(client.asked, client.sent)
+
+        // A failed commit may still be on disk, so it is not a refusal.
+        client.answer(.failure(.service(ManagementError(code: .persistenceUnavailable, retryable: true))))
+        XCTAssertEqual(store.requests, client.sent)
+        scheduler.run(delay: 5)
+        XCTAssertEqual(client.asked.count, 2)
+        client.answer(.success(.receipt(client.receipt(revision: 1))))
+        XCTAssertEqual(store.requests, [])
+    }
+
+    func testExpiredResultNeverCreatesAgain() {
+        start(.fixture())
+        fillDraft()
+        controller.addPortal()
+        client.drop()
+        client.connect(.fixture(epoch: "b"))
+        client.answer(.failure(.service(ManagementError(code: .resultExpired))))
+        XCTAssertEqual(client.sent.count, 1)
+        let notice = controller.pendingRequestNotices[0]
+        XCTAssertTrue(notice.isDismissable)
+        XCTAssertTrue(notice.text.contains("Check your Portals"))
+        XCTAssertEqual(store.requests, [client.sent[0]], "the uncertainty outlives a relaunch")
+
+        client.drop()
+        client.connect(.fixture(epoch: "c"))
+        XCTAssertEqual(client.asked.count, 1)
+        XCTAssertEqual(client.sent.count, 1)
+        controller.dismissPendingRequestNotice(id: notice.id)
+        XCTAssertEqual(store.requests, [])
+        XCTAssertEqual(controller.pendingRequestNotices, [])
+    }
+
+    func testRequestNotYetValidWaitsAndIsShown() {
+        start(.fixture(portals: [first]))
+        controller.stopPortal(id: first.id)
+        client.reply(.rejected(ManagementError(code: .requestNotYetValid)))
+        XCTAssertTrue(controller.pendingRequestNotices[0].text.contains("clock"))
+        XCTAssertFalse(controller.pendingRequestNotices[0].isDismissable)
+        scheduler.run(delay: 30)
+        XCTAssertEqual(client.asked, client.sent)
+        client.answer(.success(.notAccepted))
+        XCTAssertEqual(client.sent[0], client.sent[1])
+    }
+
+    func testRevisionConflictClearsTheRequestAndAsksForANewAction() {
+        start(.fixture(portals: [first]))
+        controller.stopPortal(id: first.id)
+        client.reply(.rejected(ManagementError(code: .revisionConflict)))
+        XCTAssertEqual(store.requests, [])
+        XCTAssertEqual(client.sent.count, 1)
+        XCTAssertTrue(controller.message?.contains("Review the current state and try again") == true)
+        push(.fixture(sequence: 2, revision: 9, portals: [first]))
+        controller.stopPortal(id: first.id)
+        XCTAssertEqual(client.sent[1].expectedRevision, 9)
+        XCTAssertNotEqual(client.sent[0].requestID, client.sent[1].requestID)
+    }
+
+    func testUnreadableRequestFileIsShownAsUncertainty() {
+        store.hasUnreadableRequests = true
+        start(.fixture())
+        XCTAssertEqual(controller.pendingRequestNotices.map(\.id), [nil])
+        XCTAssertTrue(controller.hasRecovery)
+        controller.dismissPendingRequestNotice(id: nil)
+        XCTAssertEqual(controller.pendingRequestNotices, [])
+    }
+
+    // MARK: Enrolment
+
+    private func enrolment(
+        _ kind: EnrolmentEvent.Kind = .authenticationURL,
+        request: UUID,
+        portal: UUID,
+        url: String? = "https://login.tailscale.com/a/secret"
     ) {
-        reconciliations.append(portals)
-        onReconcile?(portals)
-        if completeReconciliationImmediately {
-            completion(.success(ReconcilePortalsResult(entries: portals.map {
-                ReconcilePortalEntry(portalId: $0.id, outcome: .converged)
-            })))
-        } else {
-            reconciliationCompletions.append(completion)
+        client.onEvent?(.enrolment(EnrolmentEvent(event: kind, requestID: request, portalID: portal, url: url)))
+    }
+
+    func testBrowserOpensOnceForTheMatchingRequestOnly() {
+        let one = ServicePortal.fixture(name: "one", state: .authenticating)
+        let two = ServicePortal.fixture(name: "two", state: .authenticating)
+        start(.fixture(portals: [one, two]))
+        controller.authenticate(id: one.id)
+        let request = client.sent[0].requestID.uuid
+        XCTAssertEqual(client.mutations, [.resumeEnrolment(portalID: one.id)])
+        client.accept(revision: 1)
+
+        enrolment(request: UUID(), portal: one.id)
+        enrolment(request: request, portal: two.id)
+        XCTAssertEqual(opened, [])
+        enrolment(request: request, portal: one.id)
+        enrolment(request: request, portal: one.id)
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://login.tailscale.com/a/secret"])
+        controller.refreshDiagnostics()
+        client.diagnosticsReplies[0](.success(""))
+        XCTAssertFalse(controller.diagnosticReport().contains("secret"))
+        XCTAssertFalse("\(announced) \(controller.message ?? "")".contains("secret"))
+    }
+
+    func testUnsafeOrFailedSignInOpensNothingAndCanBeRetried() {
+        let portal = ServicePortal.fixture(state: .authenticating)
+        start(.fixture(portals: [portal]))
+        for url in ["http://login.tailscale.com/a", "https:///a", "file:///etc/passwd", "", nil] {
+            controller.authenticate(id: portal.id)
+            client.accept(revision: 1)
+            enrolment(request: client.sent.last!.requestID.uuid, portal: portal.id, url: url)
         }
+        controller.authenticate(id: portal.id)
+        client.accept(revision: 1)
+        enrolment(.failed, request: client.sent.last!.requestID.uuid, portal: portal.id, url: nil)
+        XCTAssertEqual(controller.message, "Authentication could not be started.")
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(client.sent.count, 6)
+        XCTAssertTrue(controller.actionAvailability(for: portal).authenticate)
     }
 
-    func retry() { retryCount += 1 }
+    func testReconnectionSupersessionAndStopNeverOpenABrowser() {
+        let portal = ServicePortal.fixture(state: .authenticating)
+        start(.fixture(portals: [portal]))
+        controller.authenticate(id: portal.id)
+        client.accept(revision: 1)
+        let superseded = client.sent[0].requestID.uuid
+        controller.authenticate(id: portal.id)
+        client.accept(revision: 1)
+        enrolment(request: superseded, portal: portal.id)
+        XCTAssertEqual(opened, [])
 
-    func restart(loggingPreference: OperationalLoggingPreference) {
-        restartedWith.append(loggingPreference)
-        onRestart?(loggingPreference)
+        let interrupted = client.sent[1].requestID.uuid
+        client.drop()
+        client.connect(.fixture(epoch: "b", portals: [portal]))
+        enrolment(request: interrupted, portal: portal.id)
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(client.sent.count, 2, "reconnecting starts no sign-in")
+
+        controller.authenticate(id: portal.id)
+        client.accept(revision: 1)
+        push(.fixture(epoch: "b", sequence: 2, portals: [.fixture(id: portal.id, desiredState: .stopped, state: .stopped)]))
+        enrolment(request: client.sent[2].requestID.uuid, portal: portal.id)
+        XCTAssertEqual(opened, [])
     }
 
-    func authenticatePortal(id: UUID, completion: @escaping (Result<Void, Error>) -> Void) {
-        authenticated.append(id)
-        if completeAuthenticationImmediately {
-            completion(.success(()))
-        } else {
-            authenticationCompletions.append(completion)
-        }
+    func testAPendingSignInIsDroppedInsteadOfResent() {
+        let portal = ServicePortal.fixture(state: .authenticating)
+        start(.fixture(portals: [portal]))
+        controller.authenticate(id: portal.id)
+        XCTAssertEqual(store.requests, client.sent)
+        let saved = store.requests
+        client.drop()
+        XCTAssertEqual(store.requests, [])
+        client.connect(.fixture(epoch: "b", portals: [portal]))
+        XCTAssertEqual(client.asked, [])
+        XCTAssertEqual(client.sent.count, 1)
+
+        store.requests = saved
+        let relaunched = FakeManagementClient()
+        _ = makeController(relaunched)
+        relaunched.connect(.fixture(epoch: "c", portals: [portal]))
+        XCTAssertEqual(store.requests, [])
+        XCTAssertEqual(relaunched.asked + relaunched.sent, [])
     }
 
-    func cleanupRejectedPortal(id: UUID, completion: @escaping (Result<Void, Error>) -> Void) {
-        cleaned.append(id)
-        onCleanup?(id)
-        if completeCleanupImmediately {
-            completion(.success(()))
-        } else {
-            cleanupCompletions.append(completion)
-        }
+    // MARK: Launch at login and variants
+
+    func testLoginOfferCommitsBeforeRegistration() throws {
+        let native = FakeLaunchAtLoginService(status: .notRegistered)
+        let login = try XCTUnwrap(LaunchAtLoginComposition.available.makeController(service: native, portalController: controller))
+        client.connect(.fixture(offer: .notOffered, offerCapable: true, portals: [first]))
+        XCTAssertEqual(client.mutations, [.setLaunchAtLoginOffer(.presented)])
+        XCTAssertFalse(login.isOffering)
+        push(.fixture(sequence: 2, revision: 2, offer: .presented, offerCapable: true, portals: [first]))
+        client.accept(revision: 2)
+        XCTAssertTrue(login.isOffering)
+
+        // The reply is lost: registration waits for the recovered receipt.
+        login.acceptOffer()
+        XCTAssertEqual(native.registerCount, 0)
+        client.drop()
+        XCTAssertEqual(native.registerCount, 0)
+        client.connect(.fixture(epoch: "b", revision: 3, offer: .accepted, offerCapable: true, portals: [first]))
+        XCTAssertEqual(native.registerCount, 0)
+        client.answer(.success(.receipt(client.receipt(revision: 3))))
+        XCTAssertEqual(native.registerCount, 1)
+        XCTAssertEqual(login.status, .enabled)
+        XCTAssertFalse(login.isOffering)
+        XCTAssertEqual(client.sent.count, 2)
     }
 
-    func removePortal(id: UUID, completion: @escaping (Result<Void, Error>) -> Void) {
-        removed.append(id)
-        if completeRemovalImmediately {
-            completion(.success(()))
-        } else {
-            removalCompletions.append(completion)
-        }
+    func testRefusedLoginOfferPreventsRegistration() throws {
+        let native = FakeLaunchAtLoginService(status: .notRegistered)
+        let login = try XCTUnwrap(LaunchAtLoginComposition.available.makeController(service: native, portalController: controller))
+        client.connect(.fixture(offer: .presented, offerCapable: true))
+        login.acceptOffer()
+        client.reply(.rejected(ManagementError(code: .notAvailable)))
+        XCTAssertEqual(native.registerCount, 0)
+        XCTAssertEqual(login.errorMessage, "The launch at login choice could not be saved.")
+
+        store.failsToSave = true
+        login.acceptOffer()
+        XCTAssertEqual(client.sent.count, 1)
+        XCTAssertEqual(native.registerCount, 0)
     }
 
-    func discoverLocalApps(completion: @escaping (Result<[LocalAppCandidatePayload], Error>) -> Void) {
-        discoveryCompletions.append(completion)
+    func testVariantStartupPresentation() {
+        XCTAssertFalse(AppVariant.dev.isLaunchAtLoginAvailable)
+        XCTAssertEqual(AppVariant.dev.endpointName, "portico-dev")
+        XCTAssertEqual(AppVariant.production.endpointName, "portico")
+        start(.fixture(offer: .notOffered, portals: [first]))
+        XCTAssertFalse(controller.commitLaunchAtLoginOffer(.presented), "a service without the capability is never asked")
+        XCTAssertEqual(client.sent, [])
     }
 
-    func connect() {
-        availability = .connected
-        onAvailabilityChange?(.connected)
-        onConnected?()
-    }
-
-    func disconnect(as availability: HelperAvailability) {
-        self.availability = availability
-        onAvailabilityChange?(availability)
-    }
-
-    func send(_ event: PortalHelperEvent) { onEvent?(event) }
-
-    func completeDiscovery(_ result: Result<[LocalAppCandidatePayload], Error>, at index: Int = 0) {
-        discoveryCompletions[index](result)
-    }
-
-    func completeAuthentication(_ result: Result<Void, Error>, at index: Int = 0) {
-        authenticationCompletions[index](result)
-    }
-
-    func completeCleanup(_ result: Result<Void, Error>, at index: Int = 0) {
-        cleanupCompletions[index](result)
-    }
-
-    func completeRemoval(_ result: Result<Void, Error>, at index: Int = 0) {
-        removalCompletions[index](result)
-    }
-
-    func completeReconciliation(
-        _ result: Result<ReconcilePortalsResult, Error>,
-        at index: Int = 0
-    ) {
-        reconciliationCompletions[index](result)
+    func testManagementRouteRequestsAndSettingsRoute() {
+        let routing = ManagementRouting()
+        XCTAssertFalse(routing.presentsWindow)
+        routing.requestSettings()
+        XCTAssertEqual(routing.destination, .settings)
+        XCTAssertEqual(routing.requestRevision, 1)
+        routing.requestSettings()
+        XCTAssertEqual(routing.requestRevision, 2, "asking again still raises the window")
+        routing.requestOverview()
+        XCTAssertEqual(routing.destination, .overview)
+        routing.recordVisibleDestination(.settings)
+        XCTAssertEqual(routing.requestRevision, 3)
     }
 }

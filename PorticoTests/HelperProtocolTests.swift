@@ -132,16 +132,6 @@ final class HelperProtocolTests: XCTestCase {
         }
     }
 
-    func testDisplaySanitizationRetainsOnlyTheClosedPublicAccessStatus() throws {
-        let fixture = #"{"state":"online","stableNodeId":"node-1","assignedName":"hermes-1","portalURL":"https:\/\/hermes-1.example.ts.net\/","addresses":["100.64.0.1"],"tailnetName":"opaque-identity-do-not-display","magicDNSSuffix":"example.ts.net","publicAccessStatus":"off"}"#
-        let status = try JSONDecoder().decode(PortalStatusPayload.self, from: Data(fixture.utf8))
-
-        let sanitized = try JSONSerialization.jsonObject(with: JSONEncoder().encode(status.sanitizedForDisplay())) as! [String: Any]
-
-        XCTAssertEqual(sanitized["publicAccessStatus"] as? String, "off")
-        XCTAssertNil(sanitized["tailnetName"])
-    }
-
     private func assertRoundTrip<Value: Codable>(_ fixture: String, as type: Value.Type) throws {
         let decoder = JSONDecoder()
         let value = try decoder.decode(type, from: Data(fixture.utf8))

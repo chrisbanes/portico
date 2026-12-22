@@ -2,140 +2,102 @@ import XCTest
 @testable import PorticoApplication
 
 final class PortalActionAvailabilityTests: XCTestCase {
-    func testAuthoritativeActionMatrix() {
-        let activeEnabled = PortalActionContext(
-            loggingPreference: .enabled,
-            inputsValid: true,
-            helperAvailability: .connected,
-            lifecycle: .active,
-            desiredState: .enabled,
-            tailscaleState: .online,
-            hasPortalURL: true,
-            hasTailnetBinding: true,
-            portalCount: 1,
-            isEditedDestinationValid: true
+    private func availability(
+        _ portal: ServicePortal? = nil,
+        _ change: (inout PortalActionContext) -> Void = { _ in }
+    ) -> PortalActionAvailability {
+        var context = PortalActionContext(
+            isLive: true,
+            canSendInstallation: { _ in true },
+            canSendPortal: true,
+            installationHints: ServiceSnapshot.fixture(offerCapable: true).availability,
+            portal: portal,
+            editedDestination: .localApp(port: 9),
+            isDraftValid: true,
+            isRefreshingLocalApps: false
         )
-        let available = PortalActionAvailability(context: activeEnabled)
-        XCTAssertTrue(available.addPortal)
-        XCTAssertTrue(available.refreshLocalApps)
-        XCTAssertTrue(available.stop)
-        XCTAssertTrue(available.editDestination)
-        XCTAssertTrue(available.copyPortalURL)
-        XCTAssertTrue(available.openPortalURL)
-        XCTAssertTrue(available.diagnostics)
-        XCTAssertTrue(available.remove)
-        XCTAssertTrue(available.settings)
-        XCTAssertFalse(available.start)
-        XCTAssertFalse(available.authenticate)
-        XCTAssertFalse(available.retryRemoval)
-        XCTAssertFalse(available.resetTailnet)
-
-        var stoppedOffline = activeEnabled
-        stoppedOffline.helperAvailability = .failed
-        stoppedOffline.desiredState = .stopped
-        stoppedOffline.isTailscaleFactsStale = true
-        let offline = PortalActionAvailability(context: stoppedOffline)
-        XCTAssertTrue(offline.addPortal)
-        XCTAssertTrue(offline.start)
-        XCTAssertTrue(offline.editDestination)
-        XCTAssertTrue(offline.copyPortalURL)
-        XCTAssertTrue(offline.remove)
-        XCTAssertFalse(offline.refreshLocalApps)
-        XCTAssertFalse(offline.openPortalURL)
-        XCTAssertFalse(offline.authenticate)
-
-        var authenticating = activeEnabled
-        authenticating.tailscaleState = .authenticating
-        authenticating.hasPortalURL = false
-        XCTAssertTrue(PortalActionAvailability(context: authenticating).authenticate)
-        authenticating.isAuthenticationPending = true
-        XCTAssertFalse(PortalActionAvailability(context: authenticating).authenticate)
-        authenticating.isAuthenticationPending = false
-        authenticating.isTailscaleFactsStale = true
-        XCTAssertFalse(PortalActionAvailability(context: authenticating).authenticate)
-
-        var removing = activeEnabled
-        removing.lifecycle = .pendingRemoval
-        removing.removalState = .failed
-        let removal = PortalActionAvailability(context: removing)
-        XCTAssertTrue(removal.retryRemoval)
-        XCTAssertTrue(removal.diagnostics)
-        XCTAssertFalse(removal.remove)
-        XCTAssertFalse(removal.start)
-
-        let reset = PortalActionAvailability(context: PortalActionContext(
-            loggingPreference: .undecided,
-            inputsValid: true,
-            helperAvailability: .awaitingLoggingChoice,
-            hasTailnetBinding: true,
-            portalCount: 0
-        ))
-        XCTAssertFalse(reset.addPortal)
-        XCTAssertTrue(reset.resetTailnet)
-        XCTAssertTrue(reset.settings)
-        XCTAssertTrue(reset.diagnostics)
+        change(&context)
+        return PortalActionAvailability(context: context)
     }
 
-    func testActiveAndStoppedPortalsAllowOnlyValidDestinationEdits() {
-        for desiredState in [PortalDesiredState.enabled, .stopped] {
-            let valid = PortalActionAvailability(context: PortalActionContext(
-                loggingPreference: .enabled,
-                inputsValid: true,
-                helperAvailability: .connected,
-                lifecycle: .active,
-                desiredState: desiredState,
-                isEditedDestinationValid: true
-            ))
-            XCTAssertTrue(valid.editDestination)
+    func testServiceHintsDecideEveryPortalAction() {
+        let online = availability(.fixture())
+        XCTAssertTrue(online.stop && online.remove && online.editDestination && online.selectRemoteApp)
+        XCTAssertTrue(online.copyPortalURL && online.openPortalURL)
+        XCTAssertFalse(online.start || online.authenticate || online.retryRemoval)
 
-            let invalid = PortalActionAvailability(context: PortalActionContext(
-                loggingPreference: .enabled,
-                inputsValid: true,
-                helperAvailability: .connected,
-                lifecycle: .active,
-                desiredState: desiredState,
-                isEditedDestinationValid: false
-            ))
-            XCTAssertFalse(invalid.editDestination)
+        let stopped = availability(.fixture(desiredState: .stopped, state: .stopped))
+        XCTAssertTrue(stopped.start && stopped.remove && stopped.editDestination)
+        XCTAssertFalse(stopped.stop || stopped.openPortalURL)
+
+        XCTAssertTrue(availability(.fixture(state: .authenticating)).authenticate)
+        XCTAssertFalse(availability(.fixture(state: .authenticating, freshness: .lastKnown)).authenticate)
+
+        let failed = availability(.fixture(lifecycle: .pendingRemoval, state: nil, problem: .removalFailed))
+        XCTAssertTrue(failed.retryRemoval)
+        XCTAssertFalse(failed.start || failed.stop || failed.remove || failed.editDestination || failed.copyPortalURL)
+        XCTAssertFalse(availability(.fixture(lifecycle: .pendingRemoval, state: nil)).retryRemoval)
+    }
+
+    func testEveryUnavailableReasonDisablesItsAction() {
+        let reasons: [ManagementErrorCode] = [
+            .notAvailable, .loggingChoiceRequired, .capabilityUnavailable, .persistenceUnavailable, .runtimeUnavailable,
+        ]
+        for reason in reasons {
+            let refused = ServiceAvailability(available: false, reason: reason)
+            var portal = ServicePortal.fixture()
+            portal.availability = portal.availability.mapValues { _ in refused }
+            let none = availability(portal) { $0.installationHints = $0.installationHints.mapValues { _ in refused } }
+            XCTAssertEqual(none, onlyCopying(portal), "\(reason)")
+        }
+        XCTAssertEqual(
+            availability(.fixture()) {
+                $0.installationHints = [:]
+                $0.portal?.availability = [:]
+            },
+            onlyCopying(.fixture()),
+            "a missing hint is a refusal"
+        )
+    }
+
+    func testLosingTheServiceLeavesOnlyCopying() {
+        for portal in [ServicePortal.fixture(), .fixture(desiredState: .stopped), .fixture(state: .authenticating)] {
+            let offline = availability(portal) { $0.isLive = false }
+            XCTAssertEqual(offline, onlyCopying(portal))
+            XCTAssertTrue(offline.copyPortalURL)
+            XCTAssertFalse(offline.start || offline.stop || offline.remove || offline.authenticate || offline.openPortalURL)
+            XCTAssertFalse(offline.addPortal || offline.setOperationalLogging)
         }
     }
 
-    func testPublicPortalAllowsLocalEditsButBlocksRemoteSelectionAndSubmission() {
-        let localEdit = PortalActionAvailability(context: PortalActionContext(
-            loggingPreference: .enabled,
-            inputsValid: true,
-            helperAvailability: .connected,
-            lifecycle: .active,
-            desiredState: .enabled,
-            isEditedDestinationValid: true,
-            isEditedDestinationRemoteApp: false,
-            publicAccess: .public
-        ))
-        XCTAssertTrue(localEdit.editDestination)
-        XCTAssertFalse(localEdit.selectRemoteApp)
+    func testAPendingChangeBlocksChangesButNotEffects() {
+        let pending = availability(.fixture()) {
+            $0.canSendPortal = false
+            $0.canSendInstallation = { _ in false }
+        }
+        XCTAssertFalse(pending.stop || pending.remove || pending.editDestination || pending.addPortal)
+        XCTAssertFalse(pending.setOperationalLogging || pending.setLaunchAtLoginOffer || pending.resetTailnet)
+        XCTAssertTrue(pending.copyPortalURL && pending.openPortalURL && pending.refreshLocalApps && pending.selectRemoteApp)
+    }
 
-        let remoteEdit = PortalActionAvailability(context: PortalActionContext(
-            loggingPreference: .enabled,
-            inputsValid: true,
-            helperAvailability: .connected,
-            lifecycle: .active,
-            desiredState: .enabled,
-            isEditedDestinationValid: true,
-            isEditedDestinationRemoteApp: true,
-            publicAccess: .public
-        ))
-        XCTAssertFalse(remoteEdit.editDestination)
-        XCTAssertFalse(remoteEdit.selectRemoteApp)
+    func testInputsAndPublicAccessLimitEdits() {
+        XCTAssertFalse(availability(.fixture()) { $0.editedDestination = nil }.editDestination)
+        XCTAssertFalse(availability { $0.isDraftValid = false }.addPortal)
+        XCTAssertFalse(availability { $0.isRefreshingLocalApps = true }.refreshLocalApps)
 
-        let privatePortal = PortalActionAvailability(context: PortalActionContext(
-            loggingPreference: .enabled,
-            inputsValid: true,
-            helperAvailability: .connected,
-            lifecycle: .active,
-            desiredState: .enabled,
-            isEditedDestinationValid: true
-        ))
-        XCTAssertTrue(privatePortal.editDestination)
-        XCTAssertTrue(privatePortal.selectRemoteApp)
+        let remote = PortalDestination.remoteApp(scheme: .https, host: "app.example.com", port: 443)
+        XCTAssertTrue(availability(.fixture()) { $0.editedDestination = remote }.editDestination)
+        let published = ServicePortal.fixture(publicAccess: .public)
+        XCTAssertFalse(availability(published).selectRemoteApp)
+        XCTAssertTrue(availability(published).editDestination)
+        XCTAssertFalse(availability(published) { $0.editedDestination = remote }.editDestination)
+    }
+
+    /// What remains when nothing may be sent: the last-known URL can be copied.
+    private func onlyCopying(_ portal: ServicePortal) -> PortalActionAvailability {
+        availability(portal) {
+            $0.isLive = false
+            $0.installationHints = [:]
+        }
     }
 }

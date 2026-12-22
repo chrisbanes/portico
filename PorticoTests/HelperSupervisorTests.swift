@@ -446,55 +446,6 @@ final class HelperSupervisorTests: XCTestCase {
         }
     }
 
-    func testUITestHelperReportsPrivateListenerStatusAsOff() throws {
-        let rootURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PorticoUITestHelper-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        let launcher = UITestHelperLauncher(
-            configuration: UITestLaunchConfiguration(scenario: .online, rootURL: rootURL)
-        )
-        let handshakeReceived = expectation(description: "v7 handshake response")
-        let statusReceived = expectation(description: "synthetic v7 status")
-        let process = try launcher.launch(
-            at: URL(fileURLWithPath: "/unused/portico-helper"),
-            arguments: [],
-            loggingPreference: .enabled,
-            onLine: { line in
-                if let response = try? JSONDecoder().decode(
-                    HelperResponse<HandshakeResult>.self,
-                    from: line
-                ), response.result?.protocolVersion == 7 {
-                    handshakeReceived.fulfill()
-                }
-                if let event = try? JSONDecoder().decode(HelperEvent<PortalStatusPayload>.self, from: line) {
-                    XCTAssertEqual(event.payload.publicAccessStatus, .off)
-                    statusReceived.fulfill()
-                }
-            },
-            onEOF: {},
-            onExit: { _ in }
-        )
-        defer { process.terminate() }
-
-        process.send(
-            Data(#"{"version":7,"requestId":"handshake-1","command":"handshake","payload":{}}"#.utf8)
-        ) { result in
-            if case let .failure(error) = result {
-                XCTFail("Synthetic helper rejected its v7 handshake: \(error)")
-            }
-        }
-        wait(for: [handshakeReceived], timeout: 1)
-        process.send(
-            Data(#"{"version":7,"requestId":"reconcile-1","command":"reconcilePortals","payload":{"portals":[{"portalId":"9F55CA93-D7B3-4EAB-A871-310EA576005A","portalName":"hermes","destination":{"kind":"localApp","port":8787},"desiredState":"enabled","publicAccess":"private"}]}}"#.utf8)
-        ) { result in
-            if case let .failure(error) = result {
-                XCTFail("Synthetic helper rejected its v7 reconciliation: \(error)")
-            }
-        }
-        wait(for: [statusReceived], timeout: 1)
-        try FileManager.default.removeItem(at: rootURL)
-    }
-
     func testExactEnvelopeProtocolMismatchIsTerminalForHandshakeAndLaterResponse() {
         for line in [
             #"{"version":8,"requestId":"request-1","result":{"protocolVersion":7}}"#,
@@ -1326,48 +1277,6 @@ final class HelperSupervisorTests: XCTestCase {
         XCTAssertFalse(scheduler.pendingDelays.contains { $0 == 1 || $0 == 2 || $0 == 4 || $0 == 8 || $0 == 16 })
     }
 
-    func testRestartingUITestHelperWaitsForGateReleaseBeforeExit() throws {
-        defer { UITestRestartGate.shared.release() }
-        let launcher = UITestHelperLauncher(
-            configuration: UITestLaunchConfiguration(
-                scenario: .restarting,
-                rootURL: FileManager.default.temporaryDirectory
-            )
-        )
-        var exitStatuses: [Int32] = []
-        let process = try launcher.launch(
-            at: URL(fileURLWithPath: "/unused/portico-helper"),
-            arguments: [],
-            loggingPreference: .enabled,
-            onLine: { _ in },
-            onEOF: {},
-            onExit: { exitStatuses.append($0) }
-        )
-        let shutdown = HelperRequest(
-            version: helperProtocolVersion,
-            requestId: "shutdown-1",
-            command: .shutdown,
-            payload: EmptyPayload()
-        )
-        var sendResult: Result<Void, Error>?
-
-        process.send(try JSONEncoder().encode(shutdown)) { sendResult = $0 }
-        guard case .success? = sendResult else {
-            return XCTFail("test helper did not accept shutdown")
-        }
-        process.closeInput()
-
-        XCTAssertTrue(process.isRunning)
-        XCTAssertTrue(exitStatuses.isEmpty)
-        XCTAssertTrue(UITestRestartGate.shared.isHolding)
-
-        UITestRestartGate.shared.release()
-
-        XCTAssertFalse(process.isRunning)
-        XCTAssertEqual(exitStatuses, [0])
-        XCTAssertFalse(UITestRestartGate.shared.isHolding)
-    }
-
     func testRealLauncherFailureEntersGenerationLossRecovery() {
         let scheduler = FakePorticoScheduler()
         let supervisor = HelperSupervisor(
@@ -1501,50 +1410,6 @@ final class FakeHelperLauncher: HelperLaunching {
         process.isRunning = false
         onExit?(status)
     }
-}
-
-@MainActor
-final class FakePorticoScheduler: PorticoScheduling {
-    private struct Entry {
-        let delay: TimeInterval
-        let task: FakeScheduledTask
-        let action: () -> Void
-    }
-
-    private var entries: [Entry] = []
-    private(set) var recordedDelays: [TimeInterval] = []
-    var pendingDelays: [TimeInterval] {
-        entries.filter { !$0.task.isCancelled }.map(\.delay)
-    }
-
-    func schedule(after delay: TimeInterval, _ action: @escaping () -> Void) -> ScheduledTask {
-        let task = FakeScheduledTask()
-        recordedDelays.append(delay)
-        entries.append(Entry(delay: delay, task: task, action: action))
-        return task
-    }
-
-    func runNext() {
-        while !entries.isEmpty {
-            let entry = entries.removeFirst()
-            guard !entry.task.isCancelled else { continue }
-            entry.action()
-            return
-        }
-    }
-
-    func run(delay: TimeInterval) {
-        guard let index = entries.firstIndex(where: { $0.delay == delay && !$0.task.isCancelled }) else {
-            return
-        }
-        let entry = entries.remove(at: index)
-        entry.action()
-    }
-}
-
-final class FakeScheduledTask: ScheduledTask {
-    private(set) var isCancelled = false
-    func cancel() { isCancelled = true }
 }
 
 final class FakeHelperProcess: HelperProcess {

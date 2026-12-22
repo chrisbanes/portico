@@ -1,12 +1,5 @@
 import Foundation
 
-enum PortalRemovalState: Equatable {
-    case waitingForHelper
-    case reconciling
-    case removing
-    case failed
-}
-
 enum PortalCreationKind: String, CaseIterable, Identifiable {
     case localApp
     case remoteApp
@@ -14,10 +7,10 @@ enum PortalCreationKind: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-enum PortalCreationOutcome: Equatable {
-    case validationError(PortalValidationError)
-    case persistenceFailure
-    case persisted(PortalConfiguration)
+enum PortalCreationResult: Equatable {
+    case created(UUID)
+    /// The reply was lost; the request stays pending and a notice explains it.
+    case uncertain
 }
 
 struct PortalDestinationEdit: Equatable {
@@ -83,11 +76,26 @@ struct PortalRemovalNotice: Equatable, Identifiable {
     let assignedName: String?
 }
 
+/// A change whose outcome this app does not know.
+struct PendingRequestNotice: Equatable, Identifiable {
+    /// The request's ID, or nil for a request file that could not be read.
+    let id: UUID?
+    let text: String
+    let isDismissable: Bool
+}
+
+/// Projects the service's snapshots and sends it addressed commands. It holds
+/// no Portal state of its own beyond the last snapshot.
 @MainActor
 final class PortalController: ObservableObject {
     static let manualRemovalURL = URL(
         string: "https://tailscale.com/docs/features/access-control/device-management/how-to/remove"
     )!
+    static let recoveryURL = URL(
+        string: "https://github.com/chrisbanes/portico/blob/main/docs/service-lifecycle.md#recovery-and-downgrade-macos"
+    )!
+    /// Longer than launchd's 10-second restart throttle.
+    static let connectionWait: TimeInterval = 15
 
     @Published var portalName = ""
     @Published var localAppPort = ""
@@ -95,228 +103,603 @@ final class PortalController: ObservableObject {
     @Published var remoteAppScheme: RemoteAppScheme = .https
     @Published var remoteAppHost = ""
     @Published var remoteAppPort = ""
-    @Published private(set) var portals: [PortalConfiguration] = []
-    @Published private(set) var statuses: [UUID: PortalStatusPayload] = [:]
+    @Published private(set) var serviceStatus: ServiceStatus = .connecting
+    @Published private(set) var portals: [ServicePortal] = []
     @Published private(set) var alerts: [InstallationAlert] = []
     @Published private(set) var tailnetDisplaySuffix: String?
     @Published private(set) var message: String?
     @Published private(set) var portalCreationError: String?
+    @Published private(set) var isCreatingPortal = false
+    @Published private(set) var creationResult: PortalCreationResult?
     @Published private(set) var localApps: [LocalAppCandidatePayload] = []
     @Published private(set) var isRefreshingLocalApps = false
     @Published private(set) var localAppsMessage: String?
-    @Published private(set) var reachabilityStates: [UUID: LocalAppReachabilityState] = [:]
-    @Published private(set) var staleStatusIDs: Set<UUID> = []
     @Published private(set) var diagnosticEntries: [DiagnosticEntry] = []
-    @Published private(set) var removalStates: [UUID: PortalRemovalState] = [:]
+    @Published private(set) var serviceReport: String?
     @Published private(set) var removalNotices: [PortalRemovalNotice] = []
+    @Published private(set) var pendingRequestNotices: [PendingRequestNotice] = []
     @Published private(set) var operationalLogging: OperationalLoggingPreference = .undecided
     @Published private(set) var operationalLoggingError: String?
     @Published private(set) var launchAtLoginOffer: LaunchAtLoginOfferState = .notOffered
+    @Published private(set) var hasStartupFailure = false
+    /// Changes with every fact that action availability depends on.
+    @Published private var requests: [TrackedRequest] = []
+    @Published private var link = Link.idle
 
     var onFreshPortalOnline: (() -> Void)?
+    /// The first snapshot of this launch, once.
+    var onFirstSnapshot: ((ServiceSnapshot) -> Void)?
+    /// A durable receipt for the offer, whether from the first reply or a later recovery.
+    var onLaunchAtLoginOfferCommitted: ((LaunchAtLoginOfferState) -> Void)?
+    var onLaunchAtLoginOfferFailed: (() -> Void)?
+    var onLaunchAtLoginOfferChange: (() -> Void)?
 
-    var canResetTailnet: Bool {
-        isInstallationAvailable && portals.isEmpty && installation.tailnetBinding != nil
+    var isLoaded: Bool { snapshot != nil }
+    var canResetTailnet: Bool { snapshot?.availability["resetTailnet"]?.available == true }
+    var isLaunchAtLoginOfferCapable: Bool { snapshot?.service.launchAtLoginOfferCapable == true }
+    var pendingPortals: [ServicePortal] { portals.filter { $0.lifecycle == .pendingTailnetRejection } }
+    var pendingRemovalPortals: [ServicePortal] { portals.filter { $0.lifecycle == .pendingRemoval } }
+    /// Whether the overview has something to recover, retry or acknowledge.
+    var hasRecovery: Bool {
+        serviceStatus.isTerminalFailure || !pendingRequestNotices.isEmpty || !pendingPortals.isEmpty
+            || !removalNotices.isEmpty || !alerts.isEmpty || canResetTailnet
     }
-    var pendingPortals: [PortalConfiguration] {
-        portals.filter { $0.lifecycle == .pendingTailnetRejection }
+    var invitesFirstPortal: Bool {
+        isLoaded && portals.isEmpty && operationalLogging != .undecided && !hasRecovery && message == nil
     }
-    var pendingRemovalPortals: [PortalConfiguration] {
-        portals.filter { $0.lifecycle == .pendingRemoval }
+    var requiresAttention: Bool {
+        serviceStatus.isTerminalFailure || !pendingRequestNotices.isEmpty || !pendingPortals.isEmpty
+            || !pendingRemovalPortals.isEmpty || !removalNotices.isEmpty || !alerts.isEmpty || message != nil
     }
 
-    private let store: PortalStore
-    private let helper: PortalHelperClient
+    private enum Link {
+        case idle
+        case connecting
+        case notRunning
+        case live
+        case incompatible
+        case unsafeEndpoint
+    }
+
+    private struct TrackedRequest {
+        enum Phase {
+            /// A call carrying the mutation is unanswered on this connection.
+            case dispatched
+            case uncertain
+            /// getRequestResult is unanswered on this connection.
+            case checking
+            case notYetValid
+            case expired
+        }
+
+        let request: PendingRequest
+        var phase: Phase
+
+        var id: UUID { request.requestID.uuid }
+    }
+
+    private let client: ManagementClient
+    private let requestStore: PendingRequestStoring
+    private let scheduler: PorticoScheduling
     private let uuidProvider: () -> UUID
     private let dateProvider: () -> Date
     private let openURL: (URL) -> Void
     private let copyText: (String) -> Void
     private let announce: (String) -> Void
-    private let reachability: LocalAppReachability?
     private let history: DiagnosticHistory
     private let diagnosticVersions: DiagnosticVersions
-    private var installation = InstallationRecord()
-    private(set) var isInstallationAvailable = false
-    private var authenticationPending: [UUID: AuthenticationRequest] = [:]
-    private var authenticationRequestIdentity = 0
-    private var cleanupInFlight: Set<UUID> = []
-    private var discoveryGeneration = 0
-    private var reconciliationGeneration = 0
-    private var reconciliationInFlight = false
-    private var pendingReconciliation: PortalReconciliation?
-    private var removalAttemptTokens: [UUID: Int] = [:]
-    private var removalsAwaitingReconciliation: [UUID: Int] = [:]
+    private var snapshot: ServiceSnapshot?
+    /// The epoch and sequence last accepted on this connection.
+    private var position: (epoch: String, sequence: UInt64)?
+    private var connectionDeadline: ScheduledTask?
+    private var recoveryTask: ScheduledTask?
+    /// Effects of accepted requests, run once their revision is visible.
+    private var acceptedEffects: [(revision: UInt64, run: () -> Void)] = []
+    /// The request behind each Portal's one sign-in this app may open.
+    private var authenticationRequests: [UUID: UUID] = [:]
+    private var requestedRemovals: Set<UUID> = []
+    private var creationRequestID: UUID?
     private var loggingRestartPending = false
+    private var actionMessage: String?
+    private var discoveryGeneration = 0
 
     init(
-        store: PortalStore,
-        helper: PortalHelperClient,
+        client: ManagementClient,
+        requestStore: PendingRequestStoring,
+        scheduler: PorticoScheduling,
         uuidProvider: @escaping () -> UUID = UUID.init,
         dateProvider: @escaping () -> Date = Date.init,
-        reachability: LocalAppReachability? = nil,
         history: DiagnosticHistory? = nil,
         diagnosticVersions: DiagnosticVersions = .current(),
         copyText: @escaping (String) -> Void = { _ in },
         announce: @escaping (String) -> Void = { _ in },
         openURL: @escaping (URL) -> Void
     ) {
-        self.store = store
-        self.helper = helper
+        self.client = client
+        self.requestStore = requestStore
+        self.scheduler = scheduler
         self.uuidProvider = uuidProvider
         self.dateProvider = dateProvider
-        self.reachability = reachability
         self.history = history ?? DiagnosticHistory(dateProvider: dateProvider)
         self.diagnosticVersions = diagnosticVersions
         self.copyText = copyText
         self.announce = announce
         self.openURL = openURL
         self.history.onChange = { [weak self] entries in self?.diagnosticEntries = entries }
-        self.reachability?.onChange = { [weak self] states in
-            guard let self else { return }
-            guard self.isInstallationAvailable else { return }
-            self.reachabilityStates = states
-            for portal in self.installation.portals where portal.lifecycle == .active {
-                self.recordPortalState(portal)
+        let saved = requestStore.load()
+        // Resending a sign-in could open a browser nobody asked for just now.
+        requests = saved.filter { !$0.mutation.isEnrolment }.map { TrackedRequest(request: $0, phase: .uncertain) }
+        if requests.count != saved.count { persistRequests() }
+        updateRequestNotices()
+        client.onEvent = { [weak self] event in self?.receive(event) }
+    }
+
+    // MARK: Connection
+
+    func connect() {
+        setLink(.connecting)
+        client.start()
+    }
+
+    func disconnect() {
+        client.stop()
+        connectionLost()
+        setLink(.idle)
+    }
+
+    func retryService() {
+        if link == .live {
+            guard actionAvailability().retryRuntime else { return }
+            dispatch(.retryRuntime)
+        } else {
+            connect()
+        }
+    }
+
+    private func receive(_ event: ManagementEvent) {
+        switch event {
+        case .connected:
+            position = nil
+            recoverRequests()
+        case let .snapshot(snapshot):
+            receive(snapshot)
+        case let .enrolment(event):
+            receive(event)
+        case let .disconnected(reason):
+            connectionLost()
+            switch reason {
+            case .incompatible: setLink(.incompatible)
+            case .unsafeEndpoint: setLink(.unsafeEndpoint)
+            case .unreachable, .lost: if link != .notRunning { setLink(.connecting) }
             }
         }
-        do {
-            installation = try store.loadInstallation()
-            isInstallationAvailable = true
-            publishInstallation()
-            for portal in installation.portals where portal.lifecycle == .pendingRemoval {
-                queueRemovalAttempt(portal.id, schedule: false)
-            }
-        } catch {
-            message = "Saved Portal configuration could not be loaded."
-        }
-        helper.onConnected = { [weak self] in self?.helperConnected() }
-        helper.onAvailabilityChange = { [weak self] in self?.helperAvailabilityChanged($0) }
-        helper.onEvent = { [weak self] event in self?.receive(event) }
-        helperAvailabilityChanged(helper.availability)
-        if helper.availability == .connected {
-            helperConnected()
-        }
     }
 
-    func refreshLocalApps() {
-        guard requireInstallation(), actionAvailability().refreshLocalApps else { return }
-        discoveryGeneration += 1
-        let generation = discoveryGeneration
-        isRefreshingLocalApps = true
-        localAppsMessage = nil
-        helper.discoverLocalApps { [weak self] result in
-            guard let self, self.discoveryGeneration == generation else { return }
-            self.isRefreshingLocalApps = false
-            switch result {
-            case let .success(candidates):
-                self.localApps = candidates
-            case .failure:
-                self.localAppsMessage = "Local Apps could not be refreshed."
-            }
-        }
-    }
-
-    func refreshReachability() {
-        reachability?.refresh()
-    }
-
-    func retryHelper() {
-        guard requireInstallation() else { return }
-        helper.retry()
-    }
-
-    func reportInitialPersistenceFailure() {
-        message = "Saved Portal configuration could not be loaded."
-    }
-
-    func setOperationalLogging(_ preference: OperationalLoggingPreference) {
-        guard requireInstallation(),
-              preference != .undecided,
-              preference != installation.operationalLogging
-        else { return }
-        guard helper.availability != .ownershipFailure else {
-            let errorMessage = "The logging setting cannot be changed while the helper’s exit is unconfirmed."
-            operationalLoggingError = errorMessage
-            message = errorMessage
-            return
-        }
-        guard helper.availability != .protocolMismatch else {
-            let errorMessage = "The logging setting cannot be changed while the helper protocol versions do not match."
-            operationalLoggingError = errorMessage
-            message = errorMessage
-            return
-        }
-        var updated = installation
-        updated.operationalLogging = preference
-        do {
-            try store.save(updated)
-        } catch {
-            let errorMessage = "The operational-support logging setting could not be saved."
-            operationalLoggingError = errorMessage
-            message = errorMessage
-            return
-        }
-
-        installation = updated
-        publishInstallation()
-        operationalLoggingError = nil
-        message = nil
+    private func connectionLost() {
+        position = nil
+        authenticationRequests = [:]
         discoveryGeneration += 1
         isRefreshingLocalApps = false
-        authenticationPending.removeAll()
-        reconciliationGeneration += 1
-        pendingReconciliation = nil
-        loggingRestartPending = true
-        helper.restart(loggingPreference: preference)
+        serviceReport = nil
+        // The client has already settled every call, so nothing is dispatched.
+        recoveryTask?.cancel()
+        recoveryTask = nil
     }
 
-    func commitLaunchAtLoginOffer(_ state: LaunchAtLoginOfferState) -> Bool {
-        guard requireInstallation() else { return false }
-        guard state != installation.launchAtLoginOffer else { return true }
-        var updated = installation
-        updated.launchAtLoginOffer = state
-        do {
-            try store.save(updated)
-            installation = updated
-            publishInstallation()
-            return true
-        } catch {
-            return false
+    private func setLink(_ new: Link) {
+        link = new
+        if new != .connecting {
+            connectionDeadline?.cancel()
+            connectionDeadline = nil
+        } else if connectionDeadline == nil {
+            connectionDeadline = scheduler.schedule(after: Self.connectionWait) { [weak self] in
+                self?.connectionDeadline = nil
+                self?.setLink(.notRunning)
+            }
+        }
+        updateServiceStatus()
+        portals.forEach(recordPortalState)
+    }
+
+    private func updateServiceStatus() {
+        let previous = serviceStatus
+        let status = currentServiceStatus
+        guard status != previous else { return }
+        serviceStatus = status
+        history.record(.service(status))
+        if status == .connected {
+            announce(PorticoAnnouncement.text(for: loggingRestartPending ? .preferenceRestartCompleted : .serviceConnected))
+            loggingRestartPending = false
+        } else if status.isTerminalFailure, !previous.isTerminalFailure {
+            announce(PorticoAnnouncement.text(for: loggingRestartPending ? .preferenceRestartFailed : .serviceTerminalFailure))
+            loggingRestartPending = false
         }
     }
 
-    func diagnosticReport() -> String {
-        DiagnosticReportRenderer.render(
-            versions: diagnosticVersions,
-            helper: helper.availability,
-            isInstallationAvailable: isInstallationAvailable,
-            portals: installation.portals
-                .filter { $0.lifecycle == .active }
-                .map {
-                    let status = statuses[$0.id]
-                    return PortalDiagnosticFacts(
-                        portalName: $0.name,
-                        assignedName: status?.assignedName,
-                        portalURL: status?.portalURL,
-                        addresses: status?.addresses ?? [],
-                        magicDNSSuffix: status?.magicDNSSuffix,
-                        desiredState: $0.desiredState,
-                        tailscaleState: status?.state,
-                        reachability: reachabilityStates[$0.id] ?? .unknown,
-                        isStale: staleStatusIDs.contains($0.id)
-                    )
-                },
-            history: history.entries
+    private var currentServiceStatus: ServiceStatus {
+        switch link {
+        case .idle, .connecting: return .connecting
+        case .notRunning: return .notRunning
+        case .incompatible: return .incompatible
+        case .unsafeEndpoint: return .unsafeEndpoint
+        case .live: break
+        }
+        guard !hasStartupFailure, let service = snapshot?.service else { return .startupFailed }
+        guard service.persistenceHealthy else { return .persistenceUnavailable }
+        switch service.runtime {
+        case .loggingChoiceRequired: return .awaitingLoggingChoice
+        case .starting: return loggingRestartPending ? .restarting : .starting
+        case .running: return .connected
+        case .unavailable: return .runtimeUnavailable
+        }
+    }
+
+    // MARK: Snapshots
+
+    private func receive(_ new: ServiceSnapshot) {
+        if let position {
+            guard new.epoch == position.epoch, new.sequence > position.sequence else { return }
+        }
+        let isFirstOfConnection = position == nil
+        position = (new.epoch, new.sequence)
+        guard new.service.startupFailure == nil else {
+            // Nothing loaded, so its empty Portal list says nothing about ours.
+            hasStartupFailure = true
+            setLink(.live)
+            return
+        }
+        hasStartupFailure = false
+        let previous = snapshot
+        snapshot = new
+        portals = new.portals
+        alerts = new.alerts
+        operationalLogging = new.operationalLogging
+        tailnetDisplaySuffix = new.tailnetMagicDNSSuffix
+        launchAtLoginOffer = new.launchAtLoginOffer
+        // An attempt ends with the state that allowed it.
+        authenticationRequests = authenticationRequests.filter { id, _ in
+            portals.contains { $0.id == id && $0.lifecycle == .active && $0.desiredState == .enabled }
+        }
+        if link == .live {
+            updateServiceStatus()
+            portals.forEach(recordPortalState)
+        } else {
+            setLink(.live)
+        }
+        noteRemovals(since: previous)
+        updateMessage()
+
+        let effects = acceptedEffects.filter { isFirstOfConnection || $0.revision <= new.revision }
+        acceptedEffects.removeAll { isFirstOfConnection || $0.revision <= new.revision }
+        effects.forEach { $0.run() }
+
+        if previous == nil { onFirstSnapshot?(new) }
+        onLaunchAtLoginOfferChange?()
+        noteFreshPortals(since: previous, isFirstOfConnection: isFirstOfConnection)
+        if isFirstOfConnection { refreshLocalApps() }
+    }
+
+    private func noteRemovals(since previous: ServiceSnapshot?) {
+        for portal in previous?.portals ?? [] {
+            guard let current = portals.first(where: { $0.id == portal.id }) else {
+                guard portal.lifecycle == .pendingRemoval || requestedRemovals.contains(portal.id) else { continue }
+                requestedRemovals.remove(portal.id)
+                removalNotices.removeAll { $0.id == portal.id }
+                removalNotices.append(PortalRemovalNotice(
+                    id: portal.id,
+                    portalName: portal.name,
+                    assignedName: portal.removalAssignedName ?? portal.connection?.assignedName
+                ))
+                announce(PorticoAnnouncement.text(for: .removalSucceeded))
+                continue
+            }
+            if current.problem == .removalFailed, portal.problem != .removalFailed {
+                announce(PorticoAnnouncement.text(for: .removalFailed))
+            }
+        }
+    }
+
+    private func noteFreshPortals(since previous: ServiceSnapshot?, isFirstOfConnection: Bool) {
+        let wasOnline = Set((previous?.portals ?? []).filter(\.isFreshOnline).map(\.id))
+        let online = portals.filter(\.isFreshOnline)
+        let arrivals = online.filter { !wasOnline.contains($0.id) }
+        // Portals the service already had online before this launch are not news.
+        if previous != nil {
+            arrivals.forEach { _ in announce(PorticoAnnouncement.text(for: .portalOnline)) }
+        }
+        if !arrivals.isEmpty || (isFirstOfConnection && !online.isEmpty) { onFreshPortalOnline?() }
+    }
+
+    /// Facts are stale once this app stops hearing from the service, or when
+    /// the service itself only remembers them.
+    func isStale(_ portal: ServicePortal) -> Bool {
+        !isLive || portal.connection?.freshness == .lastKnown
+    }
+
+    private var isLive: Bool { link == .live && !hasStartupFailure }
+
+    private func updateMessage() {
+        message = actionMessage ?? problemMessage
+    }
+
+    private var problemMessage: String? {
+        guard isLive else { return nil }
+        let problems = Set(portals.compactMap(\.problem))
+        if problems.contains(.removalFailed) {
+            return "Portal removal could not be completed. Retry when ready."
+        }
+        if problems.contains(.cleanupFailed) {
+            return "Local cleanup will be retried the next time the background service starts."
+        }
+        return problems.isEmpty ? nil : "Some Portals could not be reconciled."
+    }
+
+    // MARK: Requests
+
+    /// Whether a mutation may be sent now, apart from the service's own hints.
+    private func canSend(portalID: UUID?, method: String) -> Bool {
+        isLive && acceptedEffects.isEmpty && !requests.contains {
+            // One change at a time keeps the expected revision meaningful, and an
+            // unknown outcome blocks another attempt at the same target.
+            $0.phase == .dispatched
+                || (portalID == nil ? $0.request.mutation.method == method : $0.request.mutation.portalID == portalID)
+        }
+    }
+
+    private func dispatch(_ mutation: ManagementMutation, requestID: UUID? = nil) {
+        guard let snapshot, canSend(portalID: mutation.portalID, method: mutation.method) else { return }
+        let request = PendingRequest(
+            requestID: requestID ?? uuidProvider(),
+            issuedAt: dateProvider(),
+            expectedRevision: snapshot.revision,
+            mutation: mutation
         )
+        requests.append(TrackedRequest(request: request, phase: .dispatched))
+        guard persistRequests() else {
+            requests.removeLast()
+            fail(request, with: nil)
+            return
+        }
+        actionMessage = nil
+        updateMessage()
+        send(request)
     }
 
-    func copyDiagnosticReport() {
-        copyText(diagnosticReport())
+    private func send(_ request: PendingRequest) {
+        client.send(request) { [weak self] outcome in
+            guard let self, self.isTracked(request) else { return }
+            switch outcome {
+            case let .accepted(receipt): self.accept(request, receipt)
+            case let .rejected(error): self.receive(error, for: request)
+            case .uncertain: self.becomeUncertain(request, retryAfter: 2)
+            }
+        }
     }
 
-    func openExternalURL(_ url: URL) {
-        openURL(url)
+    private func receive(_ error: ManagementError, for request: PendingRequest) {
+        switch error.code {
+        case .resultExpired, .requestConflict:
+            setPhase(.expired, for: request)
+            creationBecameUncertain(request)
+        case .requestNotYetValid:
+            setPhase(.notYetValid, for: request)
+            creationBecameUncertain(request)
+            scheduleRecovery(after: 30)
+        case .unsupportedState:
+            // Only a restarted service can answer, and that is a new connection.
+            becomeUncertain(request, retryAfter: nil)
+        default:
+            if error.retryable {
+                // A failed commit may still be durable, so this is not a refusal.
+                becomeUncertain(request, retryAfter: 5)
+            } else {
+                forget(request)
+                fail(request, with: error)
+            }
+        }
     }
+
+    private func accept(_ request: PendingRequest, _ receipt: ManagementReceipt) {
+        let effect: () -> Void = { [weak self] in self?.applyAcceptance(of: request, receipt) }
+        // Queue before forgetting, so no moment allows a second change.
+        if let revision = snapshot?.revision, revision < receipt.acceptedRevision, isLive {
+            acceptedEffects.append((receipt.acceptedRevision, effect))
+            forget(request)
+        } else {
+            forget(request)
+            effect()
+        }
+    }
+
+    private func applyAcceptance(of request: PendingRequest, _ receipt: ManagementReceipt) {
+        switch request.mutation {
+        case .createPortal:
+            guard creationRequestID == receipt.requestID, let portalID = receipt.portalID else { return }
+            finishCreation(.created(portalID))
+        case let .setLaunchAtLoginOffer(state):
+            onLaunchAtLoginOfferCommitted?(state)
+        case .setOperationalLogging where receipt.outcome == .noOp:
+            loggingRestartPending = false
+        default:
+            break
+        }
+    }
+
+    private func fail(_ request: PendingRequest, with error: ManagementError?) {
+        let conflict = error?.code == .revisionConflict
+            ? "Something else changed first, so this was not done. Review the current state and try again."
+            : nil
+        switch request.mutation {
+        case .createPortal:
+            if creationRequestID == request.requestID.uuid {
+                creationRequestID = nil
+                isCreatingPortal = false
+                portalCreationError = conflict ?? (error?.code == .invalidRequest
+                    ? "Enter a lower-case DNS label and valid destination details."
+                    : "The Portal could not be saved.")
+            } else {
+                actionMessage = conflict ?? "The Portal could not be saved."
+            }
+        case .setOperationalLogging:
+            loggingRestartPending = false
+            operationalLoggingError = conflict ?? "The operational-support logging setting could not be saved."
+            actionMessage = operationalLoggingError
+        case .setLaunchAtLoginOffer:
+            onLaunchAtLoginOfferFailed?()
+        case .setDesiredState, .setDestination:
+            actionMessage = conflict ?? "The Portal could not be saved."
+        case let .removePortal(id):
+            requestedRemovals.remove(id)
+            actionMessage = conflict ?? "The Portal could not be saved for removal."
+        case .retryRemoval:
+            actionMessage = conflict ?? "Portal removal could not be completed. Retry when ready."
+        case let .resumeEnrolment(id):
+            authenticationRequests[id] = nil
+            actionMessage = conflict ?? "Authentication could not be started."
+        case .dismissAlert:
+            actionMessage = conflict ?? "The warning could not be dismissed."
+        case .resetTailnet:
+            actionMessage = conflict ?? "The tailnet binding could not be reset."
+        case .retryRuntime:
+            actionMessage = conflict ?? "The background service could not be retried."
+        }
+        updateMessage()
+    }
+
+    private func becomeUncertain(_ request: PendingRequest, retryAfter delay: TimeInterval?) {
+        if case let .resumeEnrolment(id) = request.mutation {
+            forget(request)
+            // The attempt may still deliver its URL while this connection lives.
+            if !isLive { authenticationRequests[id] = nil }
+            actionMessage = "Authentication could not be confirmed. Authenticate again if your browser does not open."
+            updateMessage()
+            return
+        }
+        setPhase(.uncertain, for: request)
+        if case .setOperationalLogging = request.mutation { loggingRestartPending = false }
+        creationBecameUncertain(request)
+        if let delay { scheduleRecovery(after: delay) }
+    }
+
+    private func scheduleRecovery(after delay: TimeInterval) {
+        recoveryTask?.cancel()
+        recoveryTask = scheduler.schedule(after: delay) { [weak self] in
+            self?.recoveryTask = nil
+            self?.recoverRequests()
+        }
+    }
+
+    private func recoverRequests() {
+        for tracked in requests where tracked.phase == .uncertain || tracked.phase == .notYetValid {
+            let request = tracked.request
+            setPhase(.checking, for: request)
+            client.requestResult(for: request) { [weak self] result in
+                guard let self, self.isTracked(request) else { return }
+                switch result {
+                case let .success(.receipt(receipt)):
+                    self.accept(request, receipt)
+                case .success(.notAccepted):
+                    self.setPhase(.dispatched, for: request)
+                    self.send(request)
+                case let .failure(.service(error)) where error.code == .invalidRequest:
+                    // Asking differently cannot help, and nothing was learned.
+                    self.setPhase(.expired, for: request)
+                case let .failure(.service(error)):
+                    self.receive(error, for: request)
+                case .failure(.disconnected):
+                    self.setPhase(.uncertain, for: request)
+                }
+            }
+        }
+    }
+
+    func dismissPendingRequestNotice(id: UUID?) {
+        guard let id else {
+            requestStore.acknowledgeUnreadableRequests()
+            updateRequestNotices()
+            return
+        }
+        guard let tracked = requests.first(where: { $0.id == id && $0.phase == .expired }) else { return }
+        forget(tracked.request)
+    }
+
+    private func isTracked(_ request: PendingRequest) -> Bool {
+        requests.contains { $0.request == request }
+    }
+
+    private func setPhase(_ phase: TrackedRequest.Phase, for request: PendingRequest) {
+        guard let index = requests.firstIndex(where: { $0.request == request }) else { return }
+        requests[index].phase = phase
+        updateRequestNotices()
+    }
+
+    private func forget(_ request: PendingRequest) {
+        requests.removeAll { $0.request == request }
+        // If this save fails, the next launch only recovers a settled request.
+        persistRequests()
+        updateRequestNotices()
+    }
+
+    @discardableResult
+    private func persistRequests() -> Bool {
+        (try? requestStore.save(requests.map(\.request))) != nil
+    }
+
+    private func updateRequestNotices() {
+        var notices = requests.compactMap { tracked -> PendingRequestNotice? in
+            let subject = describe(tracked.request.mutation)
+            switch tracked.phase {
+            case .dispatched:
+                return nil
+            case .uncertain, .checking:
+                return PendingRequestNotice(
+                    id: tracked.id,
+                    text: "Portico does not know yet whether \(subject) took effect. It will check with the background service.",
+                    isDismissable: false
+                )
+            case .notYetValid:
+                return PendingRequestNotice(
+                    id: tracked.id,
+                    text: "The background service cannot confirm \(subject) yet because this Mac’s clock has moved back. Portico will keep checking.",
+                    isDismissable: false
+                )
+            case .expired:
+                return PendingRequestNotice(
+                    id: tracked.id,
+                    text: "Portico cannot find out whether \(subject) took effect. Check your Portals before trying again.",
+                    isDismissable: true
+                )
+            }
+        }
+        if requestStore.hasUnreadableRequests {
+            notices.append(PendingRequestNotice(
+                id: nil,
+                text: "Portico could not read its record of unfinished changes, so a recent change may or may not have taken effect. Check your Portals before trying again.",
+                isDismissable: true
+            ))
+        }
+        if notices != pendingRequestNotices { pendingRequestNotices = notices }
+    }
+
+    private func describe(_ mutation: ManagementMutation) -> String {
+        let portal = mutation.portalID.flatMap { id in portals.first { $0.id == id }?.name }
+        let name = portal.map { "Portal “\($0)”" } ?? "a Portal"
+        switch mutation {
+        case let .createPortal(name, _, _): return "creating Portal “\(name)”"
+        case .setDesiredState(_, .enabled): return "starting \(name)"
+        case .setDesiredState(_, .stopped): return "stopping \(name)"
+        case .setDestination: return "changing the destination of \(name)"
+        case .setLaunchAtLoginOffer: return "saving the launch at login choice"
+        case .setOperationalLogging: return "changing operational-support logging"
+        case .removePortal, .retryRemoval: return "removing \(name)"
+        case .resumeEnrolment: return "authenticating \(name)"
+        case .dismissAlert: return "dismissing a warning"
+        case .resetTailnet: return "resetting the tailnet"
+        case .retryRuntime: return "retrying the background service"
+        }
+    }
+
+    // MARK: Creation
 
     func selectLocalApp(_ candidate: LocalAppCandidatePayload) {
         guard creationKind == .localApp, localApps.contains(candidate) else { return }
@@ -326,42 +709,43 @@ final class PortalController: ObservableObject {
         }
     }
 
+    /// Sends the draft. Returns a validation error for the field to correct; the
+    /// outcome arrives in `creationResult` or `portalCreationError`.
     @discardableResult
-    func addPortal() -> PortalCreationOutcome? {
-        guard requireInstallation() else { return nil }
+    func addPortal() -> PortalValidationError? {
+        guard !isCreatingPortal else { return nil }
         guard operationalLogging != .undecided else {
-            message = "Choose an operational-support logging setting before adding a Portal."
+            actionMessage = "Choose an operational-support logging setting before adding a Portal."
+            updateMessage()
             return nil
         }
         let destination: PortalDestination
         do {
             destination = try newPortalDestination()
-        } catch let error as PortalValidationError {
+        } catch {
             portalCreationError = "Enter a lower-case DNS label and valid destination details."
-            return .validationError(error)
-        } catch {
-            return nil
+            return error as? PortalValidationError
         }
-        let configuration = PortalConfiguration(
-            id: uuidProvider(),
-            name: portalName,
-            destination: destination,
-            createdAt: dateProvider()
-        )
-        var updated = installation
-        updated.portals.append(configuration)
-        do {
-            try store.save(updated)
-            installation = updated
-            publishInstallation()
-            portalCreationError = nil
-            discardPortalDraft()
-            scheduleReconciliation()
-            return .persisted(configuration)
-        } catch {
-            portalCreationError = "The Portal could not be saved."
-            return .persistenceFailure
-        }
+        guard actionAvailability().addPortal else { return nil }
+        creationResult = nil
+        portalCreationError = nil
+        let requestID = uuidProvider()
+        creationRequestID = requestID
+        isCreatingPortal = true
+        dispatch(.createPortal(name: portalName, destination: destination, publicAccess: .private), requestID: requestID)
+        return nil
+    }
+
+    private func creationBecameUncertain(_ request: PendingRequest) {
+        guard creationRequestID == request.requestID.uuid else { return }
+        finishCreation(.uncertain)
+    }
+
+    private func finishCreation(_ result: PortalCreationResult) {
+        creationRequestID = nil
+        isCreatingPortal = false
+        discardPortalDraft()
+        creationResult = result
     }
 
     func discardPortalDraft() {
@@ -376,188 +760,25 @@ final class PortalController: ObservableObject {
         isRefreshingLocalApps = false
         localAppsMessage = nil
         portalCreationError = nil
+        creationResult = nil
     }
 
-    func startPortal(id: UUID) {
-        updateDesiredState(id: id, desiredState: .enabled)
-    }
-
-    func stopPortal(id: UUID) {
-        updateDesiredState(id: id, desiredState: .stopped)
-    }
-
-    func removalWarningText(for portal: PortalConfiguration) -> String {
-        let assignedName = statuses[portal.id]?.assignedName ?? portal.removalAssignedName
-        let device = assignedName.map { " The Tailscale device “\($0)”" }
-            ?? " Its remote Tailscale device"
-        return "Remove Portal “\(portal.name)” from this Mac? This permanently deletes its local configuration and local Tailscale identity state.\(device) may remain in the tailnet and may require manual removal."
-    }
-
-    func removalNoticeText(for notice: PortalRemovalNotice) -> String {
-        let device = notice.assignedName.map { " The Tailscale device “\($0)”" }
-            ?? " Its remote Tailscale device"
-        return "Removed Portal “\(notice.portalName)” from this Mac.\(device) may remain in the tailnet and may require manual removal."
-    }
-
-    func pendingRemovalWarningText(for portal: PortalConfiguration) -> String {
-        let device = portal.removalAssignedName.map { " The Tailscale device “\($0)”" }
-            ?? " Its remote Tailscale device"
-        return "Removing Portal “\(portal.name)” from this Mac permanently deletes its local configuration and local Tailscale identity state.\(device) may remain in the tailnet and may require manual removal."
-    }
-
-    func removePortal(id: UUID) {
-        guard requireInstallation() else { return }
-        guard let index = installation.portals.firstIndex(where: {
-            $0.id == id && $0.lifecycle == .active
-        }) else { return }
-        var updated = installation
-        updated.portals[index].lifecycle = .pendingRemoval
-        updated.portals[index].removalAssignedName = statuses[id]?.assignedName
-        do {
-            try store.save(updated)
-            installation = updated
-            authenticationPending.removeValue(forKey: id)
-            statuses.removeValue(forKey: id)
-            staleStatusIDs.remove(id)
-            reachabilityStates.removeValue(forKey: id)
-            publishInstallation()
-            message = nil
-            queueRemovalAttempt(id)
-        } catch {
-            message = "The Portal could not be saved for removal."
-        }
-    }
-
-    func retryRemoval(id: UUID) {
-        guard requireInstallation() else { return }
-        guard installation.portals.contains(where: {
-            $0.id == id && $0.lifecycle == .pendingRemoval
-        }), actionAvailability(for: installation.portals.first(where: { $0.id == id })).retryRemoval else { return }
-        queueRemovalAttempt(id)
-    }
-
-    func dismissRemovalNotice(id: UUID) {
-        removalNotices.removeAll { $0.id == id }
-    }
-
-    func updateDestination(id: UUID, edit: PortalDestinationEdit) {
-        guard requireInstallation() else { return }
-        guard let index = installation.portals.firstIndex(where: {
-            $0.id == id && $0.lifecycle == .active
-        }) else { return }
-        let destination: PortalDestination
-        do {
-            destination = try edit.validated(name: installation.portals[index].name)
-        } catch {
-            message = "Enter valid destination details."
-            return
-        }
-        guard installation.portals[index].publicAccess != .public || destination.isLocalApp else {
-            message = "Make this Portal private before choosing a Remote App."
-            return
-        }
-        guard installation.portals[index].destination != destination else { return }
-        var updated = installation
-        updated.portals[index].destination = destination
-        _ = savePortalOperation(updated)
-    }
-
-    func authenticate(id: UUID) {
-        guard requireInstallation(),
-              let portal = portals.first(where: { $0.id == id && $0.lifecycle == .active }),
-              actionAvailability(for: portal).authenticate,
-              authenticationPending[id] == nil
-        else { return }
-        authenticationRequestIdentity += 1
-        let request = AuthenticationRequest(
-            generation: helper.generation,
-            identity: authenticationRequestIdentity
-        )
-        authenticationPending[id] = request
-        helper.authenticatePortal(id: id) { [weak self] result in
-            if case .failure = result {
-                guard self?.authenticationPending[id] == request else { return }
-                self?.authenticationPending.removeValue(forKey: id)
-                self?.message = "Authentication could not be started."
+    func refreshLocalApps() {
+        guard actionAvailability().refreshLocalApps else { return }
+        discoveryGeneration += 1
+        let generation = discoveryGeneration
+        isRefreshingLocalApps = true
+        localAppsMessage = nil
+        client.discoverLocalApps { [weak self] result in
+            guard let self, self.discoveryGeneration == generation else { return }
+            self.isRefreshingLocalApps = false
+            switch result {
+            case let .success(candidates):
+                self.localApps = candidates
+            case .failure:
+                self.localAppsMessage = "Local Apps could not be refreshed."
             }
         }
-    }
-
-    func dismissAlert(id: UUID) {
-        guard requireInstallation() else { return }
-        guard installation.alerts.contains(where: { $0.id == id }) else { return }
-        var updated = installation
-        updated.alerts.removeAll { $0.id == id }
-        do {
-            try store.save(updated)
-            installation = updated
-            publishInstallation()
-        } catch {
-            message = "The warning could not be dismissed."
-        }
-    }
-
-    func resetTailnet(confirmed: Bool) {
-        guard requireInstallation() else { return }
-        guard confirmed else { return }
-        guard portals.isEmpty else {
-            message = "Reset Tailnet is available only when no Portals remain."
-            return
-        }
-        guard installation.tailnetBinding != nil else { return }
-        var updated = installation
-        updated.tailnetBinding = nil
-        do {
-            try store.save(updated)
-            installation = updated
-            publishInstallation()
-            message = nil
-        } catch {
-            message = "The tailnet binding could not be reset."
-        }
-    }
-
-    func actionAvailability(
-        for portal: PortalConfiguration? = nil,
-        editedDestination: PortalDestinationEdit? = nil
-    ) -> PortalActionAvailability {
-        guard isInstallationAvailable else {
-            return PortalActionAvailability(context: PortalActionContext(
-                loggingPreference: .undecided,
-                inputsValid: false,
-                helperAvailability: .failed
-            ))
-        }
-        let addInputsValid = portal == nil && (try? newPortalDestination()) != nil
-        let editedDestinationValid: Bool
-        let isEditedDestinationRemoteApp: Bool
-        if let portal, let editedDestination,
-           let destination = try? editedDestination.validated(name: portal.name) {
-            editedDestinationValid = destination != portal.destination
-            isEditedDestinationRemoteApp = !destination.isLocalApp
-        } else {
-            editedDestinationValid = false
-            isEditedDestinationRemoteApp = false
-        }
-        let status = portal.flatMap { statuses[$0.id] }
-        return PortalActionAvailability(context: PortalActionContext(
-            loggingPreference: installation.operationalLogging,
-            inputsValid: addInputsValid,
-            helperAvailability: helper.availability,
-            lifecycle: portal?.lifecycle,
-            desiredState: portal?.desiredState,
-            tailscaleState: status?.state,
-            hasPortalURL: status?.portalURL != nil,
-            isTailscaleFactsStale: portal.map { staleStatusIDs.contains($0.id) } ?? false,
-            isAuthenticationPending: portal.map { authenticationPending[$0.id] != nil } ?? false,
-            removalState: portal.flatMap { removalStates[$0.id] },
-            hasTailnetBinding: installation.tailnetBinding != nil,
-            portalCount: installation.portals.count,
-            isEditedDestinationValid: editedDestinationValid,
-            isRefreshingLocalApps: isRefreshingLocalApps,
-            isEditedDestinationRemoteApp: isEditedDestinationRemoteApp,
-            publicAccess: portal?.publicAccess ?? .private
-        ))
     }
 
     private func newPortalDestination() throws -> PortalDestination {
@@ -570,23 +791,197 @@ final class PortalController: ObservableObject {
         ).validated(name: portalName)
     }
 
-    func copyPortalURL(id: UUID) {
-        guard let portal = installation.portals.first(where: { $0.id == id }),
-              actionAvailability(for: portal).copyPortalURL,
-              let url = statuses[id]?.portalURL
+    // MARK: Commands
+
+    func setOperationalLogging(_ preference: OperationalLoggingPreference) {
+        guard preference != .undecided, preference != operationalLogging,
+              actionAvailability().setOperationalLogging
         else { return }
+        operationalLoggingError = nil
+        loggingRestartPending = true
+        dispatch(.setOperationalLogging(preference))
+    }
+
+    /// False means nothing was sent; otherwise the outcome arrives through
+    /// `onLaunchAtLoginOfferCommitted` or `onLaunchAtLoginOfferFailed`.
+    func commitLaunchAtLoginOffer(_ state: LaunchAtLoginOfferState) -> Bool {
+        guard actionAvailability().setLaunchAtLoginOffer else { return false }
+        dispatch(.setLaunchAtLoginOffer(state))
+        return true
+    }
+
+    func startPortal(id: UUID) {
+        guard availability(id)?.start == true else { return }
+        dispatch(.setDesiredState(portalID: id, state: .enabled))
+    }
+
+    func stopPortal(id: UUID) {
+        guard availability(id)?.stop == true else { return }
+        dispatch(.setDesiredState(portalID: id, state: .stopped))
+    }
+
+    func removePortal(id: UUID) {
+        guard availability(id)?.remove == true else { return }
+        requestedRemovals.insert(id)
+        dispatch(.removePortal(portalID: id))
+    }
+
+    func retryRemoval(id: UUID) {
+        guard availability(id)?.retryRemoval == true else { return }
+        dispatch(.retryRemoval(portalID: id))
+    }
+
+    func dismissRemovalNotice(id: UUID) {
+        removalNotices.removeAll { $0.id == id }
+    }
+
+    func updateDestination(id: UUID, edit: PortalDestinationEdit) {
+        guard let portal = portals.first(where: { $0.id == id && $0.lifecycle == .active }) else { return }
+        guard let destination = try? edit.validated(name: portal.name) else {
+            actionMessage = "Enter valid destination details."
+            updateMessage()
+            return
+        }
+        guard portal.publicAccess != .public || destination.isLocalApp else {
+            actionMessage = "Make this Portal private before choosing a Remote App."
+            updateMessage()
+            return
+        }
+        guard actionAvailability(for: portal, editedDestination: edit).editDestination else { return }
+        dispatch(.setDestination(portalID: id, destination: destination))
+    }
+
+    func authenticate(id: UUID) {
+        guard availability(id)?.authenticate == true else { return }
+        let requestID = uuidProvider()
+        authenticationRequests[id] = requestID
+        dispatch(.resumeEnrolment(portalID: id), requestID: requestID)
+    }
+
+    private func receive(_ event: EnrolmentEvent) {
+        guard authenticationRequests[event.portalID] == event.requestID else { return }
+        authenticationRequests[event.portalID] = nil
+        switch event.event {
+        case .cancelled:
+            break
+        case .failed:
+            actionMessage = "Authentication could not be started."
+            updateMessage()
+        case .authenticationURL:
+            guard let url = event.url.flatMap(URL.init(string:)), url.scheme?.lowercased() == "https",
+                  let host = url.host, !host.isEmpty
+            else { return }
+            openURL(url)
+        }
+    }
+
+    func dismissAlert(id: UUID) {
+        guard actionAvailability().dismissAlert, alerts.contains(where: { $0.id == id }) else { return }
+        dispatch(.dismissAlert(alertID: id))
+    }
+
+    func resetTailnet(confirmed: Bool) {
+        guard confirmed, actionAvailability().resetTailnet else { return }
+        dispatch(.resetTailnet)
+    }
+
+    func copyPortalURL(id: UUID) {
+        guard availability(id)?.copyPortalURL == true, let url = portalURL(id) else { return }
         copyText(url.absoluteString)
     }
 
     func openPortalURL(id: UUID) {
-        guard let portal = installation.portals.first(where: { $0.id == id }),
-              actionAvailability(for: portal).openPortalURL,
-              let url = statuses[id]?.portalURL
-        else { return }
+        guard availability(id)?.openPortalURL == true, let url = portalURL(id), url.scheme == "https" else { return }
         openURL(url)
     }
 
-    func pendingWarningText(for portal: PortalConfiguration) -> String {
+    func openExternalURL(_ url: URL) {
+        openURL(url)
+    }
+
+    private func portalURL(_ id: UUID) -> URL? {
+        portals.first { $0.id == id }?.connection?.portalURL
+    }
+
+    private func availability(_ id: UUID) -> PortalActionAvailability? {
+        portals.first { $0.id == id }.map { actionAvailability(for: $0) }
+    }
+
+    func actionAvailability(
+        for portal: ServicePortal? = nil,
+        editedDestination: PortalDestinationEdit? = nil
+    ) -> PortalActionAvailability {
+        let destination = portal.flatMap { portal in
+            (try? editedDestination?.validated(name: portal.name)).flatMap { $0 == portal.destination ? nil : $0 }
+        }
+        return PortalActionAvailability(context: PortalActionContext(
+            isLive: isLive,
+            canSendInstallation: { self.canSend(portalID: nil, method: $0) },
+            canSendPortal: portal.map { canSend(portalID: $0.id, method: "") } ?? false,
+            installationHints: snapshot?.availability ?? [:],
+            portal: portal,
+            editedDestination: destination,
+            isDraftValid: (try? newPortalDestination()) != nil,
+            isRefreshingLocalApps: isRefreshingLocalApps
+        ))
+    }
+
+    // MARK: Diagnostics
+
+    func refreshDiagnostics() {
+        guard link == .live else { return }
+        client.diagnostics { [weak self] result in
+            guard let self, self.link == .live else { return }
+            self.serviceReport = try? result.get()
+        }
+    }
+
+    func diagnosticReport() -> String {
+        DiagnosticReportRenderer.render(
+            versions: diagnosticVersions,
+            status: serviceStatus,
+            serviceReport: serviceReport,
+            history: history.entries
+        )
+    }
+
+    func copyDiagnosticReport() {
+        copyText(diagnosticReport())
+    }
+
+    private func recordPortalState(_ portal: ServicePortal) {
+        guard portal.lifecycle == .active else { return }
+        history.record(.portal(
+            name: portal.name,
+            desired: portal.desiredState,
+            tailscale: portal.connection?.state,
+            reachability: portal.reachability ?? .unknown,
+            stale: isStale(portal)
+        ))
+    }
+
+    // MARK: Wording
+
+    func removalWarningText(for portal: ServicePortal) -> String {
+        let assignedName = portal.connection?.assignedName ?? portal.removalAssignedName
+        let device = assignedName.map { " The Tailscale device “\($0)”" }
+            ?? " Its remote Tailscale device"
+        return "Remove Portal “\(portal.name)” from this Mac? This permanently deletes its local configuration and local Tailscale identity state.\(device) may remain in the tailnet and may require manual removal."
+    }
+
+    func removalNoticeText(for notice: PortalRemovalNotice) -> String {
+        let device = notice.assignedName.map { " The Tailscale device “\($0)”" }
+            ?? " Its remote Tailscale device"
+        return "Removed Portal “\(notice.portalName)” from this Mac.\(device) may remain in the tailnet and may require manual removal."
+    }
+
+    func pendingRemovalWarningText(for portal: ServicePortal) -> String {
+        let device = portal.removalAssignedName.map { " The Tailscale device “\($0)”" }
+            ?? " Its remote Tailscale device"
+        return "Removing Portal “\(portal.name)” from this Mac permanently deletes its local configuration and local Tailscale identity state.\(device) may remain in the tailnet and may require manual removal."
+    }
+
+    func pendingWarningText(for portal: ServicePortal) -> String {
         "Removing \(portal.name) from a different tailnet. Local cleanup is in progress; its remote node may still require manual removal."
     }
 
@@ -596,393 +991,19 @@ final class PortalController: ObservableObject {
         let rejected = alert.rejectedMagicDNSSuffix.map { " Rejected tailnet: \($0)." } ?? ""
         return "Portico removed \(alert.portalName)'s local configuration and identity state after it joined a different tailnet. The remote node\(node) may remain and may require manual removal.\(expected)\(rejected)"
     }
+}
 
-    private func helperConnected() {
-        guard isInstallationAvailable else { return }
-        reachability?.helperRecovered()
-        refreshLocalApps()
-        scheduleReconciliation()
-        for portal in installation.portals {
-            if portal.lifecycle == .pendingTailnetRejection {
-                cleanupRejectedPortal(portal, evidence: nil)
-            }
-        }
-    }
+extension ServicePortal {
+    var localAppPort: UInt16? { destination.localAppPort }
 
-    private func helperAvailabilityChanged(_ availability: HelperAvailability) {
-        guard isInstallationAvailable else { return }
-        if availability == .connected {
-            let event: PorticoAnnouncementEvent = loggingRestartPending
-                ? .preferenceRestartCompleted
-                : .helperConnected
-            loggingRestartPending = false
-            announce(PorticoAnnouncement.text(for: event))
-        } else if availability.isTerminalFailure {
-            let event: PorticoAnnouncementEvent = loggingRestartPending
-                ? .preferenceRestartFailed
-                : .helperTerminalFailure
-            loggingRestartPending = false
-            announce(PorticoAnnouncement.text(for: event))
-        }
-        guard availability != .connected else { return }
-        authenticationPending.removeAll()
-        staleStatusIDs.formUnion(statuses.keys)
-        for portal in installation.portals where portal.lifecycle == .active {
-            recordPortalState(portal)
-        }
-    }
-
-    private func updateDesiredState(id: UUID, desiredState: PortalDesiredState) {
-        guard requireInstallation() else { return }
-        guard let index = installation.portals.firstIndex(where: {
-            $0.id == id && $0.lifecycle == .active
-        }), installation.portals[index].desiredState != desiredState else { return }
-        var updated = installation
-        updated.portals[index].desiredState = desiredState
-        if savePortalOperation(updated) {
-            recordPortalState(updated.portals[index])
-        }
-    }
-
-    private func savePortalOperation(_ updated: InstallationRecord) -> Bool {
-        guard requireInstallation() else { return false }
-        do {
-            try store.save(updated)
-            installation = updated
-            publishInstallation()
-            message = nil
-            scheduleReconciliation()
-            return true
-        } catch {
-            message = "The Portal could not be saved."
-            return false
-        }
-    }
-
-    private func queueRemovalAttempt(_ id: UUID, schedule: Bool = true) {
-        let token = (removalAttemptTokens[id] ?? 0) + 1
-        removalAttemptTokens[id] = token
-        removalsAwaitingReconciliation[id] = token
-        removalStates[id] = .waitingForHelper
-        if schedule {
-            scheduleReconciliation()
-        }
-    }
-
-    private func scheduleReconciliation() {
-        guard isInstallationAvailable else { return }
-        reconciliationGeneration += 1
-        let reconciliation = PortalReconciliation(
-            generation: reconciliationGeneration,
-            portals: installation.portals.filter { $0.lifecycle == .active }
-        )
-        guard helper.availability == .connected else { return }
-        guard !reconciliationInFlight else {
-            pendingReconciliation = reconciliation
-            return
-        }
-        send(reconciliation)
-    }
-
-    private func send(_ reconciliation: PortalReconciliation) {
-        guard isInstallationAvailable else { return }
-        reconciliationInFlight = true
-        let removalAttempts = removalsAwaitingReconciliation.filter { id, token in
-            removalAttemptTokens[id] == token && installation.portals.contains(where: {
-                $0.id == id && $0.lifecycle == .pendingRemoval
-            })
-        }
-        for (id, _) in removalAttempts {
-            removalsAwaitingReconciliation.removeValue(forKey: id)
-            removalStates[id] = .reconciling
-        }
-        helper.reconcilePortals(reconciliation.portals) { [weak self] result in
-            guard let self else { return }
-            self.reconciliationInFlight = false
-            if reconciliation.generation == self.reconciliationGeneration {
-                switch result {
-                case let .success(response):
-                    self.message = response.entries.contains { $0.outcome != .converged }
-                        ? "Some Portals could not be reconciled."
-                        : nil
-                    self.continueRemovalAttempts(removalAttempts, after: response)
-                case .failure:
-                    self.message = "Portals could not be reconciled."
-                    for (id, token) in removalAttempts {
-                        self.failRemovalAttempt(id: id, token: token)
-                    }
-                }
-            } else {
-                for (id, token) in removalAttempts where self.removalAttemptTokens[id] == token {
-                    self.removalsAwaitingReconciliation[id] = token
-                }
-            }
-            if let pending = self.pendingReconciliation {
-                self.pendingReconciliation = nil
-                guard self.helper.availability == .connected else { return }
-                self.send(pending)
-            }
-        }
-    }
-
-    private func continueRemovalAttempts(
-        _ attempts: [UUID: Int],
-        after response: ReconcilePortalsResult
-    ) {
-        for (id, token) in attempts {
-            guard removalAttemptTokens[id] == token,
-                  installation.portals.contains(where: {
-                      $0.id == id && $0.lifecycle == .pendingRemoval
-                  })
-            else { continue }
-            if let entry = response.entries.first(where: { $0.portalId == id }),
-               entry.outcome != .converged {
-                failRemovalAttempt(id: id, token: token)
-                continue
-            }
-            removalStates[id] = .removing
-            helper.removePortal(id: id) { [weak self] result in
-                guard let self, self.removalAttemptTokens[id] == token else { return }
-                switch result {
-                case .success:
-                    self.finishRemoval(id: id, token: token)
-                case .failure:
-                    self.failRemovalAttempt(id: id, token: token)
-                }
-            }
-        }
-    }
-
-    private func failRemovalAttempt(id: UUID, token: Int) {
-        guard removalAttemptTokens[id] == token else { return }
-        removalStates[id] = .failed
-        message = "Portal removal could not be completed. Retry when ready."
-        announce(PorticoAnnouncement.text(for: .removalFailed))
-    }
-
-    private func finishRemoval(id: UUID, token: Int) {
-        guard removalAttemptTokens[id] == token,
-              let portal = installation.portals.first(where: {
-                  $0.id == id && $0.lifecycle == .pendingRemoval
-              })
-        else { return }
-        var updated = installation
-        updated.portals.removeAll { $0.id == id }
-        do {
-            try store.save(updated)
-            installation = updated
-            statuses.removeValue(forKey: id)
-            authenticationPending.removeValue(forKey: id)
-            staleStatusIDs.remove(id)
-            reachabilityStates.removeValue(forKey: id)
-            removalAttemptTokens.removeValue(forKey: id)
-            removalsAwaitingReconciliation.removeValue(forKey: id)
-            removalStates.removeValue(forKey: id)
-            removalNotices.removeAll { $0.id == id }
-            removalNotices.append(PortalRemovalNotice(
-                id: id,
-                portalName: portal.name,
-                assignedName: portal.removalAssignedName
-            ))
-            publishInstallation()
-            message = nil
-            announce(PorticoAnnouncement.text(for: .removalSucceeded))
-        } catch {
-            failRemovalAttempt(id: id, token: token)
-            message = "Local cleanup completed, but the Portal record could not be removed. Retry when ready."
-        }
-    }
-
-    private func receive(_ event: PortalHelperEvent) {
-        guard isInstallationAvailable else { return }
-        switch event {
-        case let .status(id, status, generation):
-            guard generation == helper.generation else { return }
-            receiveStatus(id: id, status: status)
-        case let .authenticationURL(id, url, generation):
-            receiveAuthenticationURL(id: id, url: url, generation: generation)
-        }
-    }
-
-    private func receiveStatus(id: UUID, status: PortalStatusPayload) {
-        guard let portal = installation.portals.first(where: {
-            $0.id == id && $0.lifecycle == .active
-        }) else { return }
-        let wasFreshOnline = statuses[id]?.state == .online && !staleStatusIDs.contains(id)
-        let displayStatus = status.sanitizedForDisplay()
-        statuses[id] = displayStatus
-        staleStatusIDs.remove(id)
-        recordPortalState(portal)
-        if status.state == .online, !wasFreshOnline {
-            announce(PorticoAnnouncement.text(for: .portalOnline))
-            onFreshPortalOnline?()
-        }
-        if portal.lifecycle == .active, status.state == .online,
-           let tailnetName = status.tailnetName, !tailnetName.isEmpty {
-            receiveOnlineStatus(for: portal, displayStatus: displayStatus, tailnetName: tailnetName)
-        }
-    }
-
-    private func receiveAuthenticationURL(id: UUID, url: URL, generation: Int) {
-        guard generation == helper.generation,
-              authenticationPending[id]?.generation == generation,
-              installation.portals.contains(where: { $0.id == id && $0.lifecycle == .active })
-        else { return }
-        authenticationPending.removeValue(forKey: id)
-        guard url.scheme?.lowercased() == "https",
-              let host = url.host,
-              !host.isEmpty
-        else { return }
-        openURL(url)
-    }
-
-    private func receiveOnlineStatus(
-        for portal: PortalConfiguration,
-        displayStatus: PortalStatusPayload,
-        tailnetName: String
-    ) {
-        guard isInstallationAvailable else { return }
-        guard let binding = installation.tailnetBinding else {
-            guard let suffix = displayStatus.magicDNSSuffix else { return }
-            var updated = installation
-            updated.tailnetBinding = TailnetBinding(
-                name: tailnetName,
-                magicDNSSuffix: suffix
-            )
-            do {
-                try store.save(updated)
-                installation = updated
-                publishInstallation()
-                message = nil
-            } catch {
-                message = "The installation tailnet could not be saved."
-            }
-            return
-        }
-        guard binding.name == tailnetName else {
-            reject(
-                portal,
-                evidence: RejectionEvidence(
-                    assignedName: displayStatus.assignedName,
-                    rejectedMagicDNSSuffix: displayStatus.magicDNSSuffix
-                )
-            )
-            return
-        }
-        guard let suffix = displayStatus.magicDNSSuffix,
-              suffix != binding.magicDNSSuffix
-        else { return }
-        var updated = installation
-        updated.tailnetBinding?.magicDNSSuffix = suffix
-        do {
-            try store.save(updated)
-            installation = updated
-            publishInstallation()
-        } catch {
-            message = "The tailnet display name could not be refreshed."
-        }
-    }
-
-    private func reject(_ portal: PortalConfiguration, evidence: RejectionEvidence) {
-        guard isInstallationAvailable else { return }
-        guard let index = installation.portals.firstIndex(where: { $0.id == portal.id && $0.lifecycle == .active }) else {
-            return
-        }
-        var updated = installation
-        updated.portals[index].lifecycle = .pendingTailnetRejection
-        do {
-            try store.save(updated)
-            installation = updated
-            publishInstallation()
-            scheduleReconciliation()
-            cleanupRejectedPortal(updated.portals[index], evidence: evidence)
-        } catch {
-            message = "The rejected Portal could not be saved for cleanup."
-        }
-    }
-
-    private func cleanupRejectedPortal(_ portal: PortalConfiguration, evidence: RejectionEvidence?) {
-        guard isInstallationAvailable else { return }
-        guard helper.availability == .connected, cleanupInFlight.insert(portal.id).inserted else { return }
-        helper.cleanupRejectedPortal(id: portal.id) { [weak self] result in
-            guard let self else { return }
-            self.cleanupInFlight.remove(portal.id)
-            guard case .success = result else {
-                self.message = "Local cleanup will be retried the next time Portico starts."
-                return
-            }
-            guard self.installation.portals.contains(where: {
-                $0.id == portal.id && $0.lifecycle == .pendingTailnetRejection
-            }) else { return }
-            var updated = self.installation
-            updated.portals.removeAll { $0.id == portal.id }
-            updated.alerts.append(InstallationAlert(
-                id: self.uuidProvider(),
-                kind: .crossTailnetRejection,
-                portalName: portal.name,
-                assignedName: evidence?.assignedName,
-                expectedMagicDNSSuffix: self.installation.tailnetBinding?.magicDNSSuffix.nonEmpty,
-                rejectedMagicDNSSuffix: evidence?.rejectedMagicDNSSuffix?.nonEmpty,
-                createdAt: self.dateProvider()
-            ))
-            do {
-                try self.store.save(updated)
-                self.installation = updated
-                self.statuses.removeValue(forKey: portal.id)
-                self.publishInstallation()
-                self.message = nil
-            } catch {
-                self.message = "Local cleanup completed, but its warning could not be saved; Portico will retry."
-            }
-        }
-    }
-
-    private func publishInstallation() {
-        guard isInstallationAvailable else { return }
-        portals = installation.portals
-        alerts = installation.alerts
-        operationalLogging = installation.operationalLogging
-        launchAtLoginOffer = installation.launchAtLoginOffer
-        tailnetDisplaySuffix = installation.tailnetBinding?.magicDNSSuffix.nonEmpty
-        reachability?.update(portals: installation.portals.filter { $0.lifecycle == .active })
-    }
-
-    private func recordPortalState(_ portal: PortalConfiguration) {
-        guard isInstallationAvailable else { return }
-        history.record(.portal(
-            name: portal.name,
-            desired: portal.desiredState,
-            tailscale: statuses[portal.id]?.state,
-            reachability: reachabilityStates[portal.id] ?? .unknown,
-            stale: staleStatusIDs.contains(portal.id)
-        ))
-    }
-
-    @discardableResult
-    private func requireInstallation() -> Bool {
-        guard isInstallationAvailable else {
-            message = "Saved Portal configuration could not be loaded."
-            return false
-        }
-        return true
+    var isFreshOnline: Bool {
+        lifecycle == .active && connection?.state == .online && connection?.freshness == .current
     }
 }
 
-private struct RejectionEvidence {
-    let assignedName: String?
-    let rejectedMagicDNSSuffix: String?
-}
-
-private struct PortalReconciliation {
-    let generation: Int
-    let portals: [PortalConfiguration]
-}
-
-private struct AuthenticationRequest: Equatable {
-    let generation: Int
-    let identity: Int
-}
-
-private extension String {
-    var nonEmpty: String? { isEmpty ? nil : self }
+private extension ManagementMutation {
+    var isEnrolment: Bool {
+        if case .resumeEnrolment = self { return true }
+        return false
+    }
 }

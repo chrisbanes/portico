@@ -1,63 +1,41 @@
 import Foundation
 
+/// The service's own hints plus what only this app knows: whether it hears from
+/// the service, whether a change is already pending, and whether input is valid.
 struct PortalActionContext {
-    var loggingPreference: OperationalLoggingPreference
-    var inputsValid: Bool
-    var helperAvailability: HelperAvailability
-    var lifecycle: PortalLifecycle?
-    var desiredState: PortalDesiredState?
-    var tailscaleState: PortalTailscaleState?
-    var hasPortalURL: Bool
-    var isTailscaleFactsStale: Bool
-    var isAuthenticationPending: Bool
-    var removalState: PortalRemovalState?
-    var hasTailnetBinding: Bool
-    var portalCount: Int
-    var isEditedDestinationValid: Bool
-    var isEditedDestinationRemoteApp: Bool
+    var isLive: Bool
+    /// Whether an installation-wide method has nothing pending in its way.
+    var canSendInstallation: (String) -> Bool
+    var canSendPortal: Bool
+    var installationHints: [String: ServiceAvailability]
+    var portal: ServicePortal?
+    /// The edited destination, when it is valid and differs from the Portal's.
+    var editedDestination: PortalDestination?
+    var isDraftValid: Bool
     var isRefreshingLocalApps: Bool
-    var publicAccess: PortalPublicAccess
-
-    init(
-        loggingPreference: OperationalLoggingPreference,
-        inputsValid: Bool,
-        helperAvailability: HelperAvailability,
-        lifecycle: PortalLifecycle? = nil,
-        desiredState: PortalDesiredState? = nil,
-        tailscaleState: PortalTailscaleState? = nil,
-        hasPortalURL: Bool = false,
-        isTailscaleFactsStale: Bool = false,
-        isAuthenticationPending: Bool = false,
-        removalState: PortalRemovalState? = nil,
-        hasTailnetBinding: Bool = false,
-        portalCount: Int = 0,
-        isEditedDestinationValid: Bool = false,
-        isRefreshingLocalApps: Bool = false,
-        isEditedDestinationRemoteApp: Bool = false,
-        publicAccess: PortalPublicAccess = .private
-    ) {
-        self.loggingPreference = loggingPreference
-        self.inputsValid = inputsValid
-        self.helperAvailability = helperAvailability
-        self.lifecycle = lifecycle
-        self.desiredState = desiredState
-        self.tailscaleState = tailscaleState
-        self.hasPortalURL = hasPortalURL
-        self.isTailscaleFactsStale = isTailscaleFactsStale
-        self.isAuthenticationPending = isAuthenticationPending
-        self.removalState = removalState
-        self.hasTailnetBinding = hasTailnetBinding
-        self.portalCount = portalCount
-        self.isEditedDestinationValid = isEditedDestinationValid
-        self.isEditedDestinationRemoteApp = isEditedDestinationRemoteApp
-        self.isRefreshingLocalApps = isRefreshingLocalApps
-        self.publicAccess = publicAccess
-    }
 }
 
 struct PortalActionAvailability: Equatable {
+    enum CompactAction {
+        case authenticate
+        case start
+        case openPortalURL
+    }
+
+    /// The one action the compact menu offers for a Portal.
+    var compactAction: CompactAction? {
+        if authenticate { return .authenticate }
+        if start { return .start }
+        return openPortalURL ? .openPortalURL : nil
+    }
+
     let addPortal: Bool
     let refreshLocalApps: Bool
+    let setOperationalLogging: Bool
+    let setLaunchAtLoginOffer: Bool
+    let dismissAlert: Bool
+    let resetTailnet: Bool
+    let retryRuntime: Bool
     let start: Bool
     let stop: Bool
     let editDestination: Bool
@@ -65,39 +43,42 @@ struct PortalActionAvailability: Equatable {
     let authenticate: Bool
     let copyPortalURL: Bool
     let openPortalURL: Bool
-    let diagnostics: Bool
     let remove: Bool
     let retryRemoval: Bool
-    let resetTailnet: Bool
-    let settings: Bool
 
     init(context: PortalActionContext) {
-        let isActive = context.lifecycle == .active
-        let helperConnected = context.helperAvailability == .connected
-        addPortal = context.loggingPreference != .undecided && context.inputsValid
-        refreshLocalApps = helperConnected && !context.isRefreshingLocalApps
-        start = isActive && context.desiredState == .stopped
-        stop = isActive && context.desiredState == .enabled
-        let publicPortalRemoteEdit = context.publicAccess == .public
-            && context.isEditedDestinationRemoteApp
-        editDestination = isActive && context.isEditedDestinationValid && !publicPortalRemoteEdit
-        selectRemoteApp = isActive && context.publicAccess != .public
-        authenticate = isActive
-            && context.desiredState == .enabled
-            && helperConnected
-            && context.tailscaleState == .authenticating
-            && !context.isTailscaleFactsStale
-            && !context.isAuthenticationPending
-        copyPortalURL = context.hasPortalURL
-        openPortalURL = context.hasPortalURL
-            && !context.isTailscaleFactsStale
-            && context.tailscaleState == .online
-        diagnostics = true
-        remove = isActive
-        retryRemoval = context.lifecycle == .pendingRemoval
-            && context.removalState == .failed
-            && helperConnected
-        resetTailnet = context.hasTailnetBinding && context.portalCount == 0
-        settings = true
+        func installation(_ method: String) -> Bool {
+            context.isLive && context.installationHints[method]?.available == true
+        }
+        func change(_ method: String) -> Bool {
+            installation(method) && context.canSendInstallation(method)
+        }
+        addPortal = change("createPortal") && context.isDraftValid
+        refreshLocalApps = installation("discoverLocalApps") && !context.isRefreshingLocalApps
+        setOperationalLogging = change("setOperationalLogging")
+        setLaunchAtLoginOffer = change("setLaunchAtLoginOffer")
+        dismissAlert = change("dismissAlert")
+        resetTailnet = change("resetTailnet")
+        retryRuntime = change("retryRuntime")
+
+        func hint(_ operation: String) -> Bool {
+            context.portal?.availability[operation]?.available == true
+        }
+        func portalChange(_ operation: String) -> Bool {
+            context.isLive && context.canSendPortal && hint(operation)
+        }
+        start = portalChange("start")
+        stop = portalChange("stop")
+        // Choosing the editor kind is local; submitting it is the change.
+        selectRemoteApp = context.isLive && hint("selectRemoteApp")
+        editDestination = portalChange("setDestination") && context.editedDestination.map {
+            $0.isLocalApp || hint("selectRemoteApp")
+        } == true
+        authenticate = portalChange("resumeEnrolment")
+        remove = portalChange("removePortal")
+        retryRemoval = portalChange("retryRemoval")
+        // A last-known URL is still worth copying, but not worth opening.
+        copyPortalURL = context.portal?.connection?.portalURL != nil
+        openPortalURL = context.isLive && hint("openPortalURL")
     }
 }

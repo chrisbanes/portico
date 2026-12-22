@@ -3,24 +3,26 @@ import SwiftUI
 
 struct PorticoApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        let _ = scheduleInitialManagementWindowIfNeeded()
-        MenuBarExtra(appDelegate.appVariant.displayName, systemImage: "door.left.hand.open") {
+        MenuBarExtra {
             PortalView(
                 controller: appDelegate.portalController,
-                supervisor: appDelegate.supervisor,
                 appName: appDelegate.appVariant.displayName,
                 launchAtLogin: appDelegate.launchAtLoginController,
                 managementRouting: appDelegate.managementRouting,
-                windowActivation: appDelegate.windowActivation,
-                takeInitialManagementWindowRequest: appDelegate.takeInitialManagementWindowRequest
+                windowActivation: appDelegate.windowActivation
             )
             .environment(\.openURL, OpenURLAction { url in
                 appDelegate.portalController.openExternalURL(url)
                 return .handled
             })
+        } label: {
+            MenuBarLabel(
+                appName: appDelegate.appVariant.displayName,
+                managementRouting: appDelegate.managementRouting,
+                windowActivation: appDelegate.windowActivation
+            )
         }
         .menuBarExtraStyle(.window)
         .commands {
@@ -33,7 +35,6 @@ struct PorticoApp: App {
         Window(appDelegate.appVariant.displayName, id: "management") {
             OverviewView(
                 controller: appDelegate.portalController,
-                supervisor: appDelegate.supervisor,
                 launchAtLogin: appDelegate.launchAtLoginController,
                 appName: appDelegate.appVariant.displayName,
                 managementRouting: appDelegate.managementRouting
@@ -48,14 +49,23 @@ struct PorticoApp: App {
         }
         .defaultSize(width: 720, height: 520)
     }
+}
 
-    private func scheduleInitialManagementWindowIfNeeded() {
-        guard appDelegate.takeInitialManagementWindowRequest() else { return }
-        DispatchQueue.main.async {
-            appDelegate.windowActivation.present {
-                openWindow(id: "management")
+/// The one view that exists from launch, so it opens the window that the first
+/// answer from the service may call for.
+private struct MenuBarLabel: View {
+    @Environment(\.openWindow) private var openWindow
+    let appName: String
+    @ObservedObject var managementRouting: ManagementRouting
+    let windowActivation: AppWindowActivation
+
+    var body: some View {
+        Label(appName, systemImage: "door.left.hand.open")
+            .onChange(of: managementRouting.presentsWindow, initial: true) { _, presentsWindow in
+                guard presentsWindow else { return }
+                managementRouting.presentsWindow = false
+                windowActivation.present { openWindow(id: "management") }
             }
-        }
     }
 }
 
@@ -106,14 +116,13 @@ private struct OverviewView: View {
     }
 
     @ObservedObject var controller: PortalController
-    @ObservedObject var supervisor: HelperSupervisor
     let launchAtLogin: LaunchAtLoginController?
     let appName: String
     @ObservedObject var managementRouting: ManagementRouting
     @State private var selection: Destination? = .overview
     @State private var showingAddPortal = false
     @State private var showingResetConfirmation = false
-    @State private var removalCandidate: PortalConfiguration?
+    @State private var removalCandidate: ServicePortal?
     @State private var removalCompletionFocusID: UUID?
     @State private var removalCancelFocusPortalID: UUID?
     @State private var authenticationFocusPortalID: UUID?
@@ -126,12 +135,7 @@ private struct OverviewView: View {
                     .accessibilityIdentifier("management-sidebar-overview")
                     .tag(Destination.overview)
                 ForEach(controller.portals, id: \.id) { portal in
-                    let presentation = PortalPresentation(
-                        portal: portal,
-                        status: controller.statuses[portal.id],
-                        reachability: controller.reachabilityStates[portal.id] ?? .unknown,
-                        isStale: controller.staleStatusIDs.contains(portal.id)
-                    )
+                    let presentation = PortalPresentation(portal: portal, isStale: controller.isStale(portal))
                     Button {
                         selection = .portal(portal.id)
                     } label: {
@@ -140,10 +144,8 @@ private struct OverviewView: View {
                             Spacer()
                             PortalStatusIcons(
                                 portal: portal,
-                                status: controller.statuses[portal.id],
-                                reachability: controller.reachabilityStates[portal.id] ?? .unknown,
-                                isStale: controller.staleStatusIDs.contains(portal.id),
-                                summary: sidebarState(for: portal, presentation: presentation)
+                                isStale: controller.isStale(portal),
+                                summary: presentation.sidebarState
                             )
                         }
                     }
@@ -183,12 +185,17 @@ private struct OverviewView: View {
                         controller.discardPortalDraft()
                         showingAddPortal = false
                     },
-                    didPersistPortal: { portal in
-                        selection = .portal(portal.id)
-                        authenticationFocusPortalID = portal.id
+                    didFinish: { result in
+                        if case let .created(id) = result {
+                            selection = .portal(id)
+                            authenticationFocusPortalID = id
+                        } else {
+                            selection = .overview
+                        }
                         showingAddPortal = false
                     }
                 )
+                .interactiveDismissDisabled(controller.isCreatingPortal)
             }
             .onChange(of: controller.portals) { _, portals in
                 guard let currentSelection = selection,
@@ -248,10 +255,12 @@ private struct OverviewView: View {
         }
     }
 
-    private var selectedPortal: PortalConfiguration? {
+    private var selectedPortal: ServicePortal? {
         guard let selection, case let .portal(id) = selection else { return nil }
         return controller.portals.first(where: { $0.id == id })
     }
+
+    private var canAnswerLoginOffer: Bool { controller.actionAvailability().setLaunchAtLoginOffer }
 
     private var navigationTitle: String {
         switch selection {
@@ -261,28 +270,18 @@ private struct OverviewView: View {
         }
     }
 
-    private var helperStatus: HelperStatusPresentation {
-        HelperStatusPresentation(
-            isInstallationAvailable: controller.isInstallationAvailable,
-            helperAvailability: supervisor.availability
-        )
-    }
-
     @ViewBuilder
     private var managementContent: some View {
         if selection == .settings {
             SettingsView(
                 controller: controller,
-                supervisor: supervisor,
                 launchAtLogin: launchAtLogin,
                 appName: appName
             )
         } else if let selectedPortal {
             selectedDetail(for: selectedPortal)
                 .id(selectedPortal.id)
-        } else if controller.portals.isEmpty,
-                  controller.operationalLogging != .undecided,
-                  !hasRecoveryContent {
+        } else if controller.invitesFirstPortal {
             VStack(spacing: 16) {
                 ContentUnavailableView {
                     Label("Connect Your Tailnet", systemImage: "door.left.hand.open")
@@ -291,7 +290,7 @@ private struct OverviewView: View {
                         .accessibilityIdentifier("overview-first-portal-authentication-guidance")
                 }
                 if let launchAtLogin {
-                    LaunchAtLoginOfferView(controller: launchAtLogin)
+                    LaunchAtLoginOfferView(controller: launchAtLogin, canAnswer: canAnswerLoginOffer)
                 }
                 Button("Create Your First Portal") { showingAddPortal = true }
                     .buttonStyle(.borderedProminent)
@@ -301,15 +300,15 @@ private struct OverviewView: View {
         } else {
             Form {
                 Section("Overview") {
-                    LabeledContent("Helper", value: helperStatus.title)
-                        .accessibilityIdentifier("overview-helper-state")
+                    LabeledContent("Service", value: controller.serviceStatus.title)
+                        .accessibilityIdentifier("overview-service-state")
                     LabeledContent("Tailnet", value: controller.tailnetDisplaySuffix ?? "Not connected")
                         .accessibilityIdentifier("overview-tailnet")
                 }
                 if let launchAtLogin {
-                    LaunchAtLoginOfferSection(controller: launchAtLogin)
+                    LaunchAtLoginOfferSection(controller: launchAtLogin, canAnswer: canAnswerLoginOffer)
                 }
-                if PortalPresentation.showsPrerequisiteGuidance(portalCount: controller.portals.count) {
+                if controller.isLoaded, PortalPresentation.showsPrerequisiteGuidance(portalCount: controller.portals.count) {
                     Section("Before creating your first Portal") {
                         ForEach(PortalPresentation.prerequisiteGuidance, id: \.self) { guidance in
                             Label(guidance, systemImage: "info.circle")
@@ -317,22 +316,25 @@ private struct OverviewView: View {
                     }
                     .accessibilityIdentifier("overview-first-portal-guidance")
                 }
-                Section("Operational-support logging") {
-                    if controller.operationalLogging == .undecided {
-                        WrappingHStack {
-                            Button("Allow Operational-support Logging") {
-                                controller.setOperationalLogging(.enabled)
+                if controller.isLoaded {
+                    Section("Operational-support logging") {
+                        if controller.operationalLogging == .undecided {
+                            WrappingHStack {
+                                Button("Allow Operational-support Logging") {
+                                    controller.setOperationalLogging(.enabled)
+                                }
+                                .accessibilityIdentifier("overview-logging-enabled")
+                                Button("Disable Operational-support Logging") {
+                                    controller.setOperationalLogging(.disabled)
+                                }
+                                .accessibilityIdentifier("overview-logging-disabled")
                             }
-                            .accessibilityIdentifier("overview-logging-enabled")
-                            Button("Disable Operational-support Logging") {
-                                controller.setOperationalLogging(.disabled)
-                            }
-                            .accessibilityIdentifier("overview-logging-disabled")
+                            .disabled(!controller.actionAvailability().setOperationalLogging)
+                        } else {
+                            Text(controller.operationalLogging == .enabled
+                                ? "Operational-support logging is allowed."
+                                : "Operational-support logging is disabled.")
                         }
-                    } else {
-                        Text(controller.operationalLogging == .enabled
-                            ? "Operational-support logging is allowed."
-                            : "Operational-support logging is disabled.")
                     }
                 }
                 if !controller.portals.isEmpty {
@@ -358,6 +360,7 @@ private struct OverviewView: View {
 
 private struct LaunchAtLoginOfferView: View {
     @ObservedObject var controller: LaunchAtLoginController
+    let canAnswer: Bool
 
     var body: some View {
         if controller.isOffering {
@@ -372,6 +375,7 @@ private struct LaunchAtLoginOfferView: View {
                         .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("overview-login-offer-enable")
                 }
+                .disabled(!canAnswer)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("overview-launch-at-login-offer")
@@ -381,11 +385,12 @@ private struct LaunchAtLoginOfferView: View {
 
 private struct LaunchAtLoginOfferSection: View {
     @ObservedObject var controller: LaunchAtLoginController
+    let canAnswer: Bool
 
     var body: some View {
         if controller.isOffering {
             Section("Launch at Login") {
-                LaunchAtLoginOfferView(controller: controller)
+                LaunchAtLoginOfferView(controller: controller, canAnswer: canAnswer)
             }
         }
     }
@@ -393,7 +398,7 @@ private struct LaunchAtLoginOfferSection: View {
 
 private extension OverviewView {
     @ViewBuilder
-    private func selectedDetail(for portal: PortalConfiguration) -> some View {
+    private func selectedDetail(for portal: ServicePortal) -> some View {
         switch portal.lifecycle {
         case .active:
             SelectedPortalView(
@@ -426,14 +431,9 @@ private extension OverviewView {
 
     @ViewBuilder
     private var recoverySections: some View {
-        if (controller.isInstallationAvailable && supervisor.availability == .failed) || !controller.pendingPortals.isEmpty ||
-            !controller.removalNotices.isEmpty || !controller.alerts.isEmpty || controller.canResetTailnet {
+        if controller.hasRecovery {
             Section("Recovery") {
-                if controller.isInstallationAvailable && supervisor.availability == .failed {
-                    Button("Retry Helper") { controller.retryHelper() }
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("overview-retry-helper")
-                }
+                ServiceRecoveryView(controller: controller)
                 ForEach(controller.pendingPortals, id: \.id) { portal in
                     PendingPortalWarningView(controller: controller, portal: portal)
                 }
@@ -448,20 +448,11 @@ private extension OverviewView {
                     Button("Reset Tailnet", role: .destructive) {
                         showingResetConfirmation = true
                     }
+                    .disabled(!controller.actionAvailability().resetTailnet)
                     .accessibilityIdentifier("overview-reset-tailnet")
                 }
             }
         }
-    }
-
-    private var hasRecoveryContent: Bool {
-        (controller.isInstallationAvailable && supervisor.availability.isTerminalFailure) || !controller.pendingPortals.isEmpty ||
-            !controller.removalNotices.isEmpty || !controller.alerts.isEmpty ||
-            controller.canResetTailnet || controller.message != nil
-    }
-
-    private func sidebarState(for portal: PortalConfiguration, presentation: PortalPresentation) -> String {
-        lifecycleStatusText(for: portal) ?? presentation.tailscaleState
     }
 
     private func cancelRemoval() {
@@ -481,7 +472,7 @@ private extension OverviewView {
 private struct SelectedPortalView: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var controller: PortalController
-    let portal: PortalConfiguration
+    let portal: ServicePortal
     let authenticationFocusRequestID: UUID?
     let removalFocusRequestID: UUID?
     let onFocusRestored: (UUID) -> Void
@@ -490,7 +481,7 @@ private struct SelectedPortalView: View {
 
     init(
         controller: PortalController,
-        portal: PortalConfiguration,
+        portal: ServicePortal,
         authenticationFocusRequestID: UUID?,
         removalFocusRequestID: UUID?,
         onFocusRestored: @escaping (UUID) -> Void,
@@ -506,14 +497,8 @@ private struct SelectedPortalView: View {
     }
 
     var body: some View {
-        let isStale = controller.staleStatusIDs.contains(portal.id)
-        let status = controller.statuses[portal.id]
-        let presentation = PortalPresentation(
-            portal: portal,
-            status: status,
-            reachability: controller.reachabilityStates[portal.id] ?? .unknown,
-            isStale: isStale
-        )
+        let connection = portal.connection
+        let presentation = PortalPresentation(portal: portal, isStale: controller.isStale(portal))
         let portalActions = controller.actionAvailability(for: portal)
         let destinationActions = controller.actionAvailability(
             for: portal,
@@ -547,7 +532,7 @@ private struct SelectedPortalView: View {
                 }
             }
             Section("Portal URL and addresses") {
-                if let portalURL = status?.portalURL {
+                if let portalURL = connection?.portalURL {
                     LabeledContent(presentation.portalURLLabel, value: portalURL.absoluteString)
                         .accessibilityIdentifier("selected-portal-url")
                     WrappingHStack {
@@ -574,7 +559,7 @@ private struct SelectedPortalView: View {
                     LabeledContent("Portal URL", value: "Unavailable")
                         .accessibilityIdentifier("selected-portal-url")
                 }
-                LabeledContent("Addresses", value: status?.addresses.joined(separator: ", ") ?? "Unavailable")
+                LabeledContent("Addresses", value: connection?.addresses?.joined(separator: ", ") ?? "Unavailable")
                     .accessibilityIdentifier("selected-addresses")
             }
             Section("Portal Destination") {
@@ -624,7 +609,7 @@ private struct SelectedPortalView: View {
                         .accessibilityIdentifier("selected-authentication-guidance")
                 }
                 WrappingHStack {
-                    if status?.state == .authenticating {
+                    if connection?.state == .authenticating {
                         FocusRestoringButton(
                             title: "Authenticate",
                             isEnabled: portalActions.authenticate,
@@ -687,7 +672,7 @@ private struct SelectedPortalView: View {
 
 private struct RemovalConfirmationView: View {
     @ObservedObject var controller: PortalController
-    let portal: PortalConfiguration
+    let portal: ServicePortal
     let cancel: () -> Void
     let confirm: () -> Void
 
@@ -716,7 +701,7 @@ private struct RemovalConfirmationView: View {
 private struct RemovingPortalView: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var controller: PortalController
-    let portal: PortalConfiguration
+    let portal: ServicePortal
 
     var body: some View {
         Form {
@@ -725,7 +710,7 @@ private struct RemovingPortalView: View {
                     .accessibilityIdentifier("removing-portal")
                 Text(controller.pendingRemovalWarningText(for: portal))
                 Link("How to remove a Tailscale device", destination: PortalController.manualRemovalURL)
-                if controller.removalStates[portal.id] == .failed {
+                if portal.problem == .removalFailed {
                     Button("Retry Removal") { controller.retryRemoval(id: portal.id) }
                         .disabled(!controller.actionAvailability(for: portal).retryRemoval)
                         .accessibilityIdentifier("removing-retry")
@@ -742,7 +727,7 @@ private struct RemovingPortalView: View {
 
 private struct PendingPortalDetailView: View {
     @ObservedObject var controller: PortalController
-    let portal: PortalConfiguration
+    let portal: ServicePortal
 
     var body: some View {
         Form {
@@ -757,9 +742,41 @@ private struct PendingPortalDetailView: View {
     }
 }
 
+private struct ServiceRecoveryView: View {
+    @ObservedObject var controller: PortalController
+
+    var body: some View {
+        if let guidance = controller.serviceStatus.guidance {
+            Label(guidance, systemImage: "exclamationmark.triangle.fill")
+                .accessibilityIdentifier("overview-service-guidance")
+        }
+        if controller.serviceStatus == .startupFailed {
+            Link("How to recover saved configuration", destination: PortalController.recoveryURL)
+                .accessibilityIdentifier("overview-service-recovery-link")
+        }
+        if controller.serviceStatus.isRetryable {
+            Button("Retry Service") { controller.retryService() }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("overview-retry-service")
+        }
+        ForEach(controller.pendingRequestNotices) { notice in
+            VStack(alignment: .leading, spacing: 6) {
+                Label(notice.text, systemImage: "questionmark.circle")
+                if notice.isDismissable {
+                    Button("Dismiss") { controller.dismissPendingRequestNotice(id: notice.id) }
+                        .controlSize(.small)
+                        .accessibilityIdentifier("pending-request-dismiss")
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("pending-request-notice")
+        }
+    }
+}
+
 private struct PendingPortalWarningView: View {
     @ObservedObject var controller: PortalController
-    let portal: PortalConfiguration
+    let portal: ServicePortal
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -789,6 +806,7 @@ private struct CompletedWarningView: View {
                 .font(.caption)
             Button("Dismiss") { controller.dismissAlert(id: alert.id) }
                 .controlSize(.small)
+                .disabled(!controller.actionAvailability().dismissAlert)
                 .accessibilityIdentifier("completed-warning-dismiss")
         }
         .accessibilityElement(children: .contain)
@@ -858,15 +876,23 @@ private struct FocusRestoringButton: NSViewRepresentable {
 
     func updateNSView(_ button: WindowObservingButton, context: Context) {
         let titleChanged = button.title != title
+        let coordinator = context.coordinator
+        let focused = button.window?.firstResponder
         context.coordinator.action = action
         context.coordinator.onFocusRestored = onFocusRestored
         button.title = title
+        if !isEnabled, titleChanged || (button.isEnabled && focused === button) {
+            coordinator.owesFocus = true
+        }
+        // Someone who has moved on since keeps their new place.
+        let regainsFocus = isEnabled && coordinator.owesFocus && (focused === button || focused === button.window)
+        if isEnabled { coordinator.owesFocus = false }
         button.isEnabled = isEnabled
         button.contentTintColor = isDestructive ? .systemRed : nil
         button.bezelColor = isProminent ? .controlAccentColor : nil
         let focusRequested = context.coordinator.focusRequestID != focusRequestID
         context.coordinator.focusRequestID = focusRequestID
-        guard titleChanged || (focusRequested && focusRequestID != nil) else { return }
+        guard isEnabled, titleChanged || regainsFocus || (focusRequested && focusRequestID != nil) else { return }
         context.coordinator.restoreFocus(afterSheetDismissal: button)
     }
 
@@ -878,6 +904,8 @@ private struct FocusRestoringButton: NSViewRepresentable {
         var action: () -> Void
         var focusRequestID: UUID?
         var onFocusRestored: ((UUID) -> Void)?
+        /// A pending change disables the button that started it; keyboard users get it back afterwards.
+        var owesFocus = false
         private var sheetObserver: NSObjectProtocol?
 
         init(
@@ -952,20 +980,18 @@ private struct PortalView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var controller: PortalController
-    @ObservedObject var supervisor: HelperSupervisor
     let appName: String
     let launchAtLogin: LaunchAtLoginController?
     @ObservedObject var managementRouting: ManagementRouting
     let windowActivation: AppWindowActivation
-    let takeInitialManagementWindowRequest: () -> Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(helperStatus.title, systemImage: helperStatus.symbolName)
-                .accessibilityIdentifier("helper-state")
+            Label(controller.serviceStatus.title, systemImage: controller.serviceStatus.symbolName)
+                .accessibilityIdentifier("service-state")
             LabeledContent("Tailnet", value: controller.tailnetDisplaySuffix ?? "Not connected")
                 .accessibilityIdentifier("tailnet-state")
-            if requiresAttention {
+            if controller.requiresAttention {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("\(appName) needs your attention.")
                     Button("Review in \(appName)") { openOverview() }
@@ -1023,20 +1049,6 @@ private struct PortalView: View {
         }
         .padding()
         .frame(width: 380)
-        .task {
-            if takeInitialManagementWindowRequest() {
-                presentWindow(id: "management")
-            }
-        }
-    }
-
-    private var requiresAttention: Bool {
-        (controller.isInstallationAvailable && supervisor.availability.isTerminalFailure)
-            || !controller.pendingPortals.isEmpty
-            || !controller.pendingRemovalPortals.isEmpty
-            || !controller.alerts.isEmpty
-            || !controller.removalNotices.isEmpty
-            || controller.message != nil
     }
 
     private func openOverview() {
@@ -1049,13 +1061,6 @@ private struct PortalView: View {
         managementRouting.requestSettings()
         presentWindow(id: "management")
         dismiss()
-    }
-
-    private var helperStatus: HelperStatusPresentation {
-        HelperStatusPresentation(
-            isInstallationAvailable: controller.isInstallationAvailable,
-            helperAvailability: supervisor.availability
-        )
     }
 
     private func presentWindow(id: String) {
@@ -1111,7 +1116,7 @@ private struct AddPortalSheet: View {
 
     @ObservedObject var controller: PortalController
     let cancel: () -> Void
-    let didPersistPortal: (PortalConfiguration) -> Void
+    let didFinish: (PortalCreationResult) -> Void
     @FocusState private var inputFocus: FocusTarget?
     @AccessibilityFocusState private var accessibilityFocus: FocusTarget?
     @State private var step = Step.destination
@@ -1159,8 +1164,15 @@ private struct AddPortalSheet: View {
                 }
             }
         }
+        .disabled(controller.isCreatingPortal)
         .padding()
         .frame(width: 480)
+        .onChange(of: controller.creationResult) { _, result in
+            if let result { didFinish(result) }
+        }
+        .onChange(of: controller.isCreatingPortal) { _, isCreating in
+            if !isCreating, controller.portalCreationError != nil { inputFocus = .portalName }
+        }
     }
 
     @ViewBuilder
@@ -1282,30 +1294,26 @@ private struct AddPortalSheet: View {
 
     private func submitPortal() {
         switch controller.addPortal() {
-        case .validationError(.invalidName):
+        case .invalidName:
             inputFocus = .portalName
             accessibilityFocus = .portalName
-        case .validationError(.invalidPort):
+        case .invalidPort:
             let target: FocusTarget = controller.creationKind == .localApp
                 ? .localAppPort
                 : .remoteAppPort
             inputFocus = target
             accessibilityFocus = target
-        case .validationError(.invalidRemoteHost):
+        case .invalidRemoteHost:
             inputFocus = .remoteAppHost
             accessibilityFocus = .remoteAppHost
-        case let .persisted(portal):
-            didPersistPortal(portal)
-        case .persistenceFailure, nil:
+        case nil:
             break
         }
     }
 }
 
 private struct PortalStatusIcons: View {
-    let portal: PortalConfiguration
-    let status: PortalStatusPayload?
-    let reachability: LocalAppReachabilityState
+    let portal: ServicePortal
     let isStale: Bool
     let summary: String
 
@@ -1314,7 +1322,7 @@ private struct PortalStatusIcons: View {
             Image(systemName: tailscaleSymbol)
                 .foregroundStyle(tailscaleColor)
             if portal.lifecycle == .active {
-                if status?.state != .stopped || portal.desiredState != .stopped {
+                if portal.connection?.state != .stopped || portal.desiredState != .stopped {
                     Image(systemName: portal.desiredState == .enabled ? "play.fill" : "pause.fill")
                         .foregroundStyle(.secondary)
                 }
@@ -1338,7 +1346,7 @@ private struct PortalStatusIcons: View {
             return "exclamationmark.triangle.fill"
         case .active:
             if isStale { return "clock.arrow.circlepath" }
-            switch status?.state {
+            switch portal.connection?.state {
             case .authenticating: return "key.fill"
             case .awaitingApproval: return "clock.badge.exclamationmark"
             case .connecting: return "arrow.triangle.2.circlepath"
@@ -1356,7 +1364,7 @@ private struct PortalStatusIcons: View {
             return .orange
         case .active:
             if isStale { return .gray }
-            switch status?.state {
+            switch portal.connection?.state {
             case .online: return .green
             case .error: return .red
             case .authenticating, .awaitingApproval: return .orange
@@ -1366,7 +1374,7 @@ private struct PortalStatusIcons: View {
     }
 
     private var reachabilitySymbol: String {
-        switch reachability {
+        switch portal.reachability ?? .unknown {
         case .reachable: "bolt.horizontal.circle.fill"
         case .unavailable: "bolt.slash.circle.fill"
         case .unknown: "questionmark.circle"
@@ -1374,7 +1382,7 @@ private struct PortalStatusIcons: View {
     }
 
     private var reachabilityColor: Color {
-        switch reachability {
+        switch portal.reachability ?? .unknown {
         case .reachable: .green
         case .unavailable: .red
         case .unknown: .gray
@@ -1384,23 +1392,16 @@ private struct PortalStatusIcons: View {
 
 private struct CompactPortalMenuRow: View {
     @ObservedObject var controller: PortalController
-    let portal: PortalConfiguration
+    let portal: ServicePortal
 
     var body: some View {
-        let presentation = PortalPresentation(
-            portal: portal,
-            status: controller.statuses[portal.id],
-            reachability: controller.reachabilityStates[portal.id] ?? .unknown,
-            isStale: controller.staleStatusIDs.contains(portal.id)
-        )
+        let presentation = PortalPresentation(portal: portal, isStale: controller.isStale(portal))
         HStack(spacing: 10) {
             Text(presentation.portalName).font(.headline)
             PortalStatusIcons(
                 portal: portal,
-                status: controller.statuses[portal.id],
-                reachability: controller.reachabilityStates[portal.id] ?? .unknown,
-                isStale: controller.staleStatusIDs.contains(portal.id),
-                summary: statusText(for: presentation)
+                isStale: controller.isStale(portal),
+                summary: presentation.compactState
             )
                 .accessibilityIdentifier("compact-portal-status-\(portal.name)")
             Spacer()
@@ -1412,58 +1413,38 @@ private struct CompactPortalMenuRow: View {
 
     @ViewBuilder
     private var contextualAction: some View {
-        let availability = controller.actionAvailability(for: portal)
-        if availability.authenticate {
+        switch controller.actionAvailability(for: portal).compactAction {
+        case .authenticate:
             Button {
                 controller.authenticate(id: portal.id)
             } label: {
                 Label("Authenticate", systemImage: "key.fill")
             }
                 .accessibilityIdentifier("compact-authenticate")
-        } else if availability.start {
+        case .start:
             Button {
                 controller.startPortal(id: portal.id)
             } label: {
                 Label("Start", systemImage: "play.fill")
             }
                 .accessibilityIdentifier("compact-start")
-        } else if availability.openPortalURL {
+        case .openPortalURL:
             Button {
                 controller.openPortalURL(id: portal.id)
             } label: {
                 Label("Open", systemImage: "arrow.up.right.square")
             }
                 .accessibilityIdentifier("compact-open-portal-url")
+        case nil:
+            EmptyView()
         }
-    }
-
-    private func statusText(for presentation: PortalPresentation) -> String {
-        if let lifecycleStatus = lifecycleStatusText(for: portal) {
-            return lifecycleStatus
-        }
-        if portal.localAppPort != nil {
-            return "\(presentation.tailscaleState) • \(presentation.desiredState) • \(presentation.localAppReachability)"
-        }
-        return "\(presentation.tailscaleState) • \(presentation.desiredState)"
-    }
-}
-
-private func lifecycleStatusText(for portal: PortalConfiguration) -> String? {
-    switch portal.lifecycle {
-    case .active: nil
-    case .pendingRemoval: "Removing"
-    case .pendingTailnetRejection: "Cleanup in progress"
     }
 }
 
 private struct SettingsView: View {
     @ObservedObject var controller: PortalController
-    @ObservedObject var supervisor: HelperSupervisor
     let launchAtLogin: LaunchAtLoginController?
     let appName: String
-#if DEBUG
-    @ObservedObject private var restartGate = UITestRestartGate.shared
-#endif
     @AccessibilityFocusState private var headingFocused: Bool
 
     var body: some View {
@@ -1486,24 +1467,16 @@ private struct SettingsView: View {
                 }
                 .pickerStyle(.radioGroup)
                 .accessibilityIdentifier("logging-preference")
-                .disabled(
-                    supervisor.availability == .ownershipFailure || supervisor.availability == .protocolMismatch
-                )
-                Label("Changing this setting safely restarts the helper.", systemImage: "arrow.clockwise")
+                .disabled(!controller.actionAvailability().setOperationalLogging)
+                Label("Changing this setting safely restarts your Portals’ connections.", systemImage: "arrow.clockwise")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                LabeledContent("Helper") {
-                    Label(helperStatus.title, systemImage: helperStatus.symbolName)
+                LabeledContent("Service") {
+                    Label(controller.serviceStatus.title, systemImage: controller.serviceStatus.symbolName)
                 }
-                .accessibilityIdentifier("settings-helper-state")
+                .accessibilityIdentifier("settings-service-state")
                 // macOS 27 keeps the identified row's stale accessibility value; a new identity refreshes it.
-                .id(helperStatus.title)
-#if DEBUG
-                if restartGate.isHolding {
-                    Button("Complete UI Test Restart") { UITestRestartGate.shared.release() }
-                        .accessibilityIdentifier("complete-ui-test-restart")
-                }
-#endif
+                .id(controller.serviceStatus.title)
                 if let error = controller.operationalLoggingError {
                     Label(error, systemImage: "exclamationmark.circle")
                         .foregroundStyle(.secondary)
@@ -1520,13 +1493,6 @@ private struct SettingsView: View {
             headingFocused = true
         }
     }
-
-    private var helperStatus: HelperStatusPresentation {
-        HelperStatusPresentation(
-            isInstallationAvailable: controller.isInstallationAvailable,
-            helperAvailability: supervisor.availability
-        )
-    }
 }
 
 private struct LaunchAtLoginSettingsView: View {
@@ -1539,6 +1505,10 @@ private struct LaunchAtLoginSettingsView: View {
                 .accessibilityIdentifier("launch-at-login-status")
             if launchAtLogin.status == .notRegistered {
                 Button("Enable Launch at Login") { launchAtLogin.setEnabled(true) }
+                    .disabled(
+                        controller.launchAtLoginOffer != .accepted
+                            && !controller.actionAvailability().setLaunchAtLoginOffer
+                    )
                     .accessibilityIdentifier("enable-launch-at-login")
             } else if launchAtLogin.status == .enabled {
                 Button("Disable Launch at Login") { launchAtLogin.setEnabled(false) }
@@ -1585,12 +1555,12 @@ private struct DiagnosticsView: View {
                 .accessibilityIdentifier("diagnostics-heading")
             HStack {
                 Button {
-                    controller.refreshReachability()
+                    controller.refreshDiagnostics()
                 } label: {
-                    Label("Refresh Local App Reachability", systemImage: "arrow.clockwise")
+                    Label("Refresh Report", systemImage: "arrow.clockwise")
                 }
                 .labelStyle(.iconOnly)
-                .help("Refresh Local App Reachability")
+                .help("Refresh Report")
                 Spacer()
                 Button {
                     controller.copyDiagnosticReport()
@@ -1609,6 +1579,7 @@ private struct DiagnosticsView: View {
         }
         .padding()
         .onAppear { headingFocused = true }
+        .onChange(of: controller.diagnosticEntries, initial: true) { controller.refreshDiagnostics() }
     }
 }
 
