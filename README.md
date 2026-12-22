@@ -122,6 +122,9 @@ bundle exec fastlane mac test
 For the generated-project check and local app smoke test, see the scripts in
 [`Scripts/`](Scripts/).
 
+The [`portico` command line client](docs/cli.md) manages existing Portals
+through `portico-service`. It is built from source and not yet packaged.
+
 ## Releases
 
 Each release has one macOS 14+ DMG, `Portico-<version>-arm64.dmg`, for Apple
