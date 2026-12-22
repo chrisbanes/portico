@@ -433,19 +433,24 @@ final class ManagementConnection: ManagementClient {
         switch message {
         case .established:
             session.isEstablished = true
-            attempts = 0
             onEvent?(.connected)
             subscribe()
         case let .reply(callID, data):
             pending.removeValue(forKey: callID)?(.success(data))
         case let .snapshot(callID, snapshot):
             if let callID { pending[callID] = nil }
-            onEvent?(.snapshot(snapshot))
+            present(snapshot)
         case let .enrolment(event):
             onEvent?(.enrolment(event))
         case let .ended(error):
             end(error.disconnection)
         }
+    }
+
+    /// Only a snapshot shows that the service works, so only that ends the backoff.
+    private func present(_ snapshot: ServiceSnapshot) {
+        attempts = 0
+        onEvent?(.snapshot(snapshot))
     }
 
     private func subscribe() {
@@ -461,7 +466,7 @@ final class ManagementConnection: ManagementClient {
             self.read("getSnapshot", NoParams()) { [weak self] (result: Result<ServiceSnapshot, ManagementCallError>) in
                 guard let self else { return }
                 switch result {
-                case let .success(snapshot): self.onEvent?(.snapshot(snapshot))
+                case let .success(snapshot): self.present(snapshot)
                 case .failure: self.end(.lost)
                 }
             }

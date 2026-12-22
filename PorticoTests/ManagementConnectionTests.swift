@@ -18,8 +18,8 @@ final class ManagementConnectionTests: XCTestCase {
         server.stop()
     }
 
-    private func makeConnection(callTimeout: TimeInterval = 5) -> ManagementConnection {
-        let connection = ManagementConnection(endpoint: server.endpoint, callTimeout: callTimeout, reconnectDelay: 0.02)
+    private func makeConnection(callTimeout: TimeInterval = 5, reconnectDelay: TimeInterval = 0.02) -> ManagementConnection {
+        let connection = ManagementConnection(endpoint: server.endpoint, callTimeout: callTimeout, reconnectDelay: reconnectDelay)
         connection.onEvent = { [weak self] in self?.events.append($0) }
         return connection
     }
@@ -118,6 +118,28 @@ final class ManagementConnectionTests: XCTestCase {
         await wait { self.server.calls.count == 2 }
         XCTAssertEqual(server.calls.map(\.method), ["subscribe", "subscribe"])
         XCTAssertEqual(events, [.connected, .disconnected(.lost), .connected])
+    }
+
+    func testReconnectionBacksOffUntilASnapshotArrives() async {
+        connection.stop()
+        connection = makeConnection(reconnectDelay: 0.1)
+        server.onCall = { call, peer in
+            guard self.server.accepted >= 4 else {
+                return peer.send(#"{"type":"reply","callID":"\#(call.id)","error":{"code":"capacityExceeded","retryable":true}}"#)
+            }
+            peer.send(#"{"type":"snapshot","snapshot":\#(snapshotJSON(sequence: 1))}"#)
+            if self.server.accepted == 4 { peer.close() }
+        }
+        let started = Date()
+        connection.start()
+        await wait { self.server.accepted == 4 }
+        // 0.1 + 0.2 + 0.3 s; a handshake alone must not start over at 0.1.
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.6)
+
+        await wait { self.snapshots.count == 1 && self.events.last == .disconnected(.lost) }
+        let lost = Date()
+        await wait { self.server.accepted == 5 }
+        XCTAssertLessThan(Date().timeIntervalSince(lost), 0.35, "not the fourth step, 0.4 s")
     }
 
     // MARK: Framing
