@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Launches the installed release on a disposable machine and checks that it
+# registers its bundled service, which imports the state and outlives the app.
+
 set -euo pipefail
 
 if [[ -z "${PORTICO_APP_PATH:-}" ]]; then
@@ -7,110 +10,89 @@ if [[ -z "${PORTICO_APP_PATH:-}" ]]; then
   exit 1
 fi
 
+readonly LABEL=dev.chrisbanes.Portico.Service
 app="$PORTICO_APP_PATH"
-expected_state_root="$HOME/Library/Application Support/Portico/tsnet"
-app_executable=""
-helper=""
+state_root="$HOME/Library/Application Support/Portico"
+job="gui/$(id -u)/$LABEL"
 app_pid=""
-helper_pid=""
-candidate_helper_pid=""
+owns_job=""
 
-terminate_owned_processes() {
-  if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
-    kill "$app_pid" 2>/dev/null || true
-  fi
-  if [[ -n "$helper_pid" ]] && kill -0 "$helper_pid" 2>/dev/null; then
-    kill "$helper_pid" 2>/dev/null || true
-  fi
-  for _ in {1..100}; do
-    if { [[ -z "$app_pid" ]] || ! kill -0 "$app_pid" 2>/dev/null; } \
-      && { [[ -z "$helper_pid" ]] || ! kill -0 "$helper_pid" 2>/dev/null; }; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  return 1
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
 }
 
+wait_for() {
+  local what=$1 deadline=$((SECONDS + 60))
+  shift
+  until "$@"; do
+    ((SECONDS < deadline)) || fail "timed out waiting for $what"
+    sleep 0.5
+  done
+}
+
+job_loaded() { launchctl print "$job" >/dev/null 2>&1; }
+service_pid() { launchctl print "$job" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3 }'; }
+service_running() { [[ -n "$(service_pid)" ]]; }
+app_exited() { ! kill -0 "$app_pid" 2>/dev/null; }
+
 cleanup() {
-  terminate_owned_processes || echo "Owned installed-smoke processes did not exit" >&2
-  if [[ -n "$candidate_helper_pid" ]] && kill -0 "$candidate_helper_pid" 2>/dev/null; then
-    for _ in {1..100}; do
-      ! kill -0 "$candidate_helper_pid" 2>/dev/null && break
+  local status=$?
+  set +e
+  if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
+    kill "$app_pid"
+    wait "$app_pid" 2>/dev/null
+  fi
+  if [[ -n "$owns_job" ]] && job_loaded; then
+    launchctl print "$job" | grep -E 'state =|pid =|last exit code' >&2
+    launchctl bootout "$job"
+    for _ in {1..200}; do
+      job_loaded || break
       sleep 0.1
     done
-    kill -0 "$candidate_helper_pid" 2>/dev/null \
-      && echo "Unvalidated candidate helper PID $candidate_helper_pid remained" >&2
+    if job_loaded; then
+      echo "$LABEL is still loaded" >&2
+      status=1
+    fi
   fi
+  exit "$status"
 }
 trap cleanup EXIT
 
 info_plist="$app/Contents/Info.plist"
-[[ -f "$info_plist" ]] || { echo "Installed Portico Info.plist is missing" >&2; exit 1; }
-app_executable_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info_plist")"
-app_display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$info_plist")"
-app_bundle_identifier="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info_plist")"
-support_directory="$(/usr/libexec/PlistBuddy -c 'Print :PorticoSupportDirectory' "$info_plist")"
-launch_at_login_available="$(/usr/libexec/PlistBuddy -c 'Print :PorticoLaunchAtLoginAvailable' "$info_plist")"
-[[ "$app_display_name" == "Portico" ]] || { echo "Installed display identity is invalid" >&2; exit 1; }
-[[ "$app_bundle_identifier" == "dev.chrisbanes.Portico" ]] || { echo "Installed bundle identity is invalid" >&2; exit 1; }
-[[ "$support_directory" == "Portico" ]] || { echo "Installed support identity is invalid" >&2; exit 1; }
-[[ "$launch_at_login_available" == "YES" ]] || { echo "Installed Launch at Login capability is invalid" >&2; exit 1; }
-app_executable="$app/Contents/MacOS/$app_executable_name"
-helper="$app/Contents/Helpers/portico-helper"
+[[ -f "$info_plist" ]] || fail "installed Portico Info.plist is missing"
+info() { /usr/libexec/PlistBuddy -c "Print :$1" "$info_plist"; }
+[[ "$(info CFBundleDisplayName)" == "Portico" ]] || fail "installed display identity is invalid"
+[[ "$(info CFBundleIdentifier)" == "dev.chrisbanes.Portico" ]] || fail "installed bundle identity is invalid"
+[[ "$(info PorticoSupportDirectory)" == "Portico" ]] || fail "installed support identity is invalid"
+[[ "$(info PorticoLaunchAtLoginAvailable)" == "YES" ]] || fail "installed Launch at Login capability is invalid"
+[[ "$(info LSUIElement)" == "true" ]] || fail "installed app is not configured as a menu-bar-only application"
+app_executable="$app/Contents/MacOS/$(info CFBundleExecutable)"
+service="$app/Contents/Helpers/portico-service"
+[[ -x "$app_executable" ]] || fail "installed Portico app executable is missing"
+[[ -x "$service" ]] || fail "installed bundled service is missing or not executable"
 
-[[ -x "$app_executable" ]] || { echo "Installed Portico app executable is missing" >&2; exit 1; }
-[[ -x "$helper" ]] || { echo "Installed bundled helper is missing or not executable" >&2; exit 1; }
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$info_plist")" == "true" ]] || {
-  echo "Installed app is not configured as a menu-bar-only application" >&2
-  exit 1
-}
+# A loaded service belongs to a real installation, which this must not touch.
+if job_loaded; then
+  fail "$LABEL is already loaded"
+fi
 
+owns_job=yes
 "$app_executable" &
 app_pid=$!
 
-for _ in {1..100}; do
-  candidate_helper_pid="$(pgrep -P "$app_pid" -x portico-helper 2>/dev/null || true)"
-  [[ -n "$candidate_helper_pid" ]] && break
-  sleep 0.1
-done
-
-[[ "$candidate_helper_pid" =~ ^[0-9]+$ ]] || { echo "Expected exactly one helper child PID" >&2; exit 1; }
-helper_command="$(ps -o command= -p "$candidate_helper_pid")"
-delimiter=' --state-root '
-[[ "$helper_command" == *"$delimiter"* ]] || {
-  printf 'Candidate helper PID: %s\n' "$candidate_helper_pid" >&2
-  printf 'Candidate helper command: %q\n' "$helper_command" >&2
-  echo "Direct helper child has an unexpected command shape" >&2
-  exit 1
-}
-candidate_executable="${helper_command%%"$delimiter"*}"
-candidate_state_root="${helper_command#*"$delimiter"}"
-[[ "$candidate_state_root" -ef "$expected_state_root" ]] \
-  && [[ "$candidate_executable" -ef "$helper" ]] || {
-    printf 'Candidate helper PID: %s\n' "$candidate_helper_pid" >&2
-    printf 'Candidate helper command: %q\n' "$helper_command" >&2
-    echo "Direct helper child is not the bundled helper" >&2
-    exit 1
-  }
-helper_pid="$candidate_helper_pid"
-
-sleep 3.5
-kill -0 "$app_pid" 2>/dev/null || { echo "Portico exited before the handshake window completed" >&2; exit 1; }
-kill -0 "$helper_pid" 2>/dev/null || { echo "Bundled helper did not survive the handshake window" >&2; exit 1; }
+wait_for "the registered service" service_running
+pid="$(service_pid)"
+service_file="$(lsof -a -p "$pid" -d txt -Fn | sed -n 's/^n//p' | grep '/portico-service$' || true)"
+[[ -n "$service_file" && "$service_file" -ef "$service" ]] || fail "$LABEL does not run the installed service: $service_file"
+wait_for "the service to import the installation" test -f "$state_root/service/manifest.json"
+kill -0 "$app_pid" 2>/dev/null || fail "Portico exited while the service started"
 
 kill "$app_pid"
-
-for _ in {1..100}; do
-  if ! kill -0 "$app_pid" 2>/dev/null && ! kill -0 "$helper_pid" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
-
-kill -0 "$app_pid" 2>/dev/null && { echo "Portico did not quit" >&2; exit 1; }
-kill -0 "$helper_pid" 2>/dev/null && { echo "Recorded helper PID survived Portico quit" >&2; exit 1; }
-
+wait_for "Portico to quit" app_exited
 app_pid=""
-helper_pid=""
+
+sleep 3.5
+[[ "$(service_pid)" == "$pid" ]] || fail "the service did not survive Portico's exit"
+
 echo "Portico installed app smoke test passed"

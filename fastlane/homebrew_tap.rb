@@ -3,6 +3,12 @@ require "fileutils"
 HOMEBREW_TAP = "chrisbanes/tap"
 PORTICO_ROOT = File.expand_path("..", __dir__)
 
+# The service leaves its legacy-writer guards immutable.
+def remove_state_root(state_root)
+  sh("chflags", "-R", "nouchg", state_root) if File.directory?(state_root)
+  FileUtils.rm_rf(state_root)
+end
+
 def update_homebrew_tap(version:, checksums:, tap_token:, app_directory:, &publish_release)
   UI.user_error!("Homebrew tap update requires a release publication block") if publish_release.nil?
 
@@ -45,7 +51,7 @@ def update_homebrew_tap(version:, checksums:, tap_token:, app_directory:, &publi
   end
   UI.user_error!("Homebrew could not install the published cask after three attempts") unless installed
 
-  FileUtils.rm_rf(state_root)
+  remove_state_root(state_root)
   FileUtils.mkdir_p(state_root)
   File.write(
     File.join(state_root, "installation-v4.json"),
@@ -70,7 +76,7 @@ def update_homebrew_tap(version:, checksums:, tap_token:, app_directory:, &publi
     sh("git", "-C", tap_directory, "push", "origin", "HEAD:main")
   end
 ensure
-  FileUtils.rm_rf(state_root)
+  remove_state_root(state_root)
   if installed
     sh("brew", "uninstall", "--cask", "--force", "#{HOMEBREW_TAP}/portico") { |_status, _result, _command| nil }
   end

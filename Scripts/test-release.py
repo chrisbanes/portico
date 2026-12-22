@@ -44,6 +44,8 @@ for required in (
     "run_tests(",
     "set_github_release(",
     'script("verify-release-artifact.sh")',
+    'script("smoke-test-local-app.sh")',
+    "Contents/Helpers/portico-service",
     'ARCHITECTURES = %w[arm64].freeze',
     '"Portico-#{version}-#{architecture}.dmg"',
     "architectures: missing_architectures",
@@ -84,6 +86,9 @@ tap_ordered = (
 tap_positions = [HOMEBREW_TAP.index(marker) for marker in tap_ordered]
 assert tap_positions == sorted(tap_positions)
 assert '"Scripts/smoke-test-local-app.sh"' not in HOMEBREW_TAP
+# Every removal of the state root clears the service's immutable guards first.
+assert HOMEBREW_TAP.count("rm_rf(state_root)") == 1
+assert HOMEBREW_TAP.index('"chflags", "-R", "nouchg", state_root') < HOMEBREW_TAP.index("rm_rf(state_root)")
 assert '"PORTICO_APP_PATH" => File.join(app_directory, "Portico.app")' in HOMEBREW_TAP
 
 assert 'app="$products_directory/Portico Dev.app"' in LOCAL_SMOKE_TEST
@@ -91,8 +96,10 @@ assert "*.app" not in LOCAL_SMOKE_TEST
 assert "PORTICO_APP_PATH" not in LOCAL_SMOKE_TEST
 assert "-configuration Debug" in LOCAL_SMOKE_TEST
 assert "CFFIXED_USER_HOME" in LOCAL_SMOKE_TEST
-assert "PORTICO_SMOKE_REAL_HELPER" in LOCAL_SMOKE_TEST
-assert "PORTICO_SMOKE_EXPECTED_ROOT" in LOCAL_SMOKE_TEST
+assert "PORTICO_SMOKE_SERVICE" in LOCAL_SMOKE_TEST
+assert "PORTICO_SMOKE_ROOT" in LOCAL_SMOKE_TEST
+assert "LABEL=dev.chrisbanes.Portico.ServiceTest\n" in LOCAL_SMOKE_TEST
+assert "-tags porticofake" in LOCAL_SMOKE_TEST
 assert "CFBundleExecutable" in LOCAL_SMOKE_TEST
 assert "CFBundleIdentifier" in LOCAL_SMOKE_TEST
 assert 'kill "$app_pid"' in LOCAL_SMOKE_TEST
@@ -109,10 +116,10 @@ assert "PorticoLaunchAtLoginAvailable" in INSTALLED_SMOKE_TEST
 assert '"Portico"' in INSTALLED_SMOKE_TEST
 assert '"dev.chrisbanes.Portico"' in INSTALLED_SMOKE_TEST
 assert '"YES"' in INSTALLED_SMOKE_TEST
-assert 'pgrep -P "$app_pid" -x portico-helper' in INSTALLED_SMOKE_TEST
-assert 'candidate_executable" -ef "$helper"' in INSTALLED_SMOKE_TEST
-assert 'expected_state_root="$HOME/Library/Application Support/Portico/tsnet"' in INSTALLED_SMOKE_TEST
-assert '"$candidate_state_root" -ef "$expected_state_root"' in INSTALLED_SMOKE_TEST
+assert "LABEL=dev.chrisbanes.Portico.Service\n" in INSTALLED_SMOKE_TEST
+assert '"$service_file" -ef "$service"' in INSTALLED_SMOKE_TEST
+assert '[[ "$(service_pid)" == "$pid" ]]' in INSTALLED_SMOKE_TEST
+assert 'launchctl bootout "$job"' in INSTALLED_SMOKE_TEST
 assert "sleep 3.5" in INSTALLED_SMOKE_TEST
 assert 'kill "$app_pid"' in INSTALLED_SMOKE_TEST
 assert "xcodebuild" not in INSTALLED_SMOKE_TEST

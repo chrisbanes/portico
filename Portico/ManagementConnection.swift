@@ -4,7 +4,7 @@ import Foundation
 /// Where the management service listens. The checks mirror
 /// `helper/internal/ipc/endpoint.go`: nothing is sent to a socket another user
 /// could have placed there.
-struct ManagementEndpoint {
+struct ManagementEndpoint: Equatable {
     let base: String
     let variant: String
 

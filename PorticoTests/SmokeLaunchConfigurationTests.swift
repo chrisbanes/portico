@@ -3,153 +3,52 @@ import XCTest
 @testable import PorticoApplication
 
 final class SmokeLaunchConfigurationTests: XCTestCase {
-    func testLocalSmokeHandshakeRequiresProtocolSevenConsentAndRecordsProtocolSevenWitness() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PorticoSmokeHandshakeTests-\(UUID().uuidString)", isDirectory: true)
-            .appendingPathComponent("Library", isDirectory: true)
-            .appendingPathComponent("Application Support", isDirectory: true)
-            .appendingPathComponent("Portico Dev", isDirectory: true)
-        defer {
-            try? FileManager.default.removeItem(
-                at: root.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            )
+    private var root: String!
+
+    override func setUpWithError() throws {
+        root = "/private/tmp/PorticoSmoke.\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: false)
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(atPath: root)
+    }
+
+    private func current(
+        consent: String? = SmokeLaunchConfiguration.consentValue,
+        root: String?,
+        variant: AppVariant = .dev
+    ) throws -> SmokeLaunchConfiguration? {
+        var environment: [String: String] = [:]
+        environment[SmokeLaunchConfiguration.consentEnvironmentKey] = consent
+        environment[SmokeLaunchConfiguration.rootEnvironmentKey] = root
+        return try SmokeLaunchConfiguration.current(environment: environment, variant: variant)
+    }
+
+    func testAdmitsOnlyTheTestEndpointUnderTheTemporaryRoot() throws {
+        let configuration = try XCTUnwrap(try current(root: root))
+        XCTAssertEqual(configuration.endpoint, ManagementEndpoint(base: "\(root!)/run", variant: "portico-test"))
+        XCTAssertNil(try current(consent: nil, root: nil))
+    }
+
+    func testPartialOrUnsafeRequestsThrowRatherThanFallBack() throws {
+        XCTAssertThrowsError(try current(consent: nil, root: root))
+        XCTAssertThrowsError(try current(consent: "yes", root: root))
+        XCTAssertThrowsError(try current(root: root, variant: .production))
+        let link = "/private/tmp/PorticoSmoke.\(UUID().uuidString)"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: root)
+        defer { try? FileManager.default.removeItem(atPath: link) }
+        for unsafe in [nil, "", "/private/tmp", link, "\(root!)/", "\(root!)/..", "\(root!)-missing", NSHomeDirectory()] {
+            XCTAssertThrowsError(try current(root: unsafe), unsafe ?? "nil")
         }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-
-        let configuration = try XCTUnwrap(try SmokeLaunchConfiguration.current(
-            environment: [
-                SmokeLaunchConfiguration.consentEnvironmentKey: "accepted-v7",
-                SmokeLaunchConfiguration.expectedRootEnvironmentKey: root.path,
-            ],
-            variant: .dev
-        ))
-
-        XCTAssertThrowsError(try SmokeLaunchConfiguration.current(
-            environment: [
-                SmokeLaunchConfiguration.consentEnvironmentKey: "accepted-v6",
-                SmokeLaunchConfiguration.expectedRootEnvironmentKey: root.path,
-            ],
-            variant: .dev
-        ))
-
-        try configuration.recordAcceptedHandshake()
-        let witness = try String(
-            contentsOf: root.appendingPathComponent("smoke-handshake-witness"),
-            encoding: .utf8
-        )
-        XCTAssertEqual(witness, "accepted-v7\n")
     }
 
-    func testAdmissionRejectsMismatchedFoundationRootBeforeStoreClosure() throws {
-        var called = false
-        let expected = URL(fileURLWithPath: "/private/tmp/PorticoSmokeTests/Library/Application Support/Portico Dev", isDirectory: true)
-        let configuration = SmokeLaunchConfiguration(expectedRootURL: expected)
-
-        XCTAssertFalse(SmokeRootAdmission.run(
-            configuration: configuration,
-            resolvedRootURL: expected.deletingLastPathComponent(),
-            prepareStore: { called = true }
-        ))
-        XCTAssertFalse(called)
-        XCTAssertTrue(SmokeRootAdmission.run(
-            configuration: configuration,
-            resolvedRootURL: expected,
-            prepareStore: { called = true }
-        ))
-        XCTAssertTrue(called)
-    }
-
-    func testRequiresExactConsentAndCanonicalTemporaryDevRoot() throws {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PorticoSmokeTests-\(UUID().uuidString)/Library/Application Support/Portico Dev", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()) }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-
-        XCTAssertThrowsError(try SmokeLaunchConfiguration.current(
-            environment: [SmokeLaunchConfiguration.expectedRootEnvironmentKey: root.path],
-            variant: .dev
-        ))
-        XCTAssertThrowsError(try SmokeLaunchConfiguration.current(
-            environment: [
-                SmokeLaunchConfiguration.consentEnvironmentKey: "yes",
-                SmokeLaunchConfiguration.expectedRootEnvironmentKey: root.path,
-            ],
-            variant: .dev
-        ))
-        XCTAssertThrowsError(try SmokeLaunchConfiguration.current(
-            environment: [
-                SmokeLaunchConfiguration.consentEnvironmentKey: SmokeLaunchConfiguration.consentValue,
-                SmokeLaunchConfiguration.expectedRootEnvironmentKey: "/Users/chris/Library/Application Support/Portico Dev",
-            ],
-            variant: .dev
-        ))
-        XCTAssertThrowsError(try SmokeLaunchConfiguration.current(
-            environment: [
-                SmokeLaunchConfiguration.consentEnvironmentKey: SmokeLaunchConfiguration.consentValue,
-                SmokeLaunchConfiguration.expectedRootEnvironmentKey: root.deletingLastPathComponent().path,
-            ],
-            variant: .dev
-        ))
-        XCTAssertEqual(try SmokeLaunchConfiguration.current(
-            environment: [
-                SmokeLaunchConfiguration.consentEnvironmentKey: SmokeLaunchConfiguration.consentValue,
-                SmokeLaunchConfiguration.expectedRootEnvironmentKey: root.path,
-            ],
-            variant: .dev
-        )?.expectedRootURL, root.standardizedFileURL)
-    }
-
-    func testAdmitsCanonicalTemporaryDevRootAndRejectsAnEquivalentSymlinkPath() throws {
-        let temporaryRoot = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
-            .appendingPathComponent("PorticoSmokeTests-\(UUID().uuidString)", isDirectory: true)
-        let validRoot = temporaryRoot
-            .appendingPathComponent("Library", isDirectory: true)
-            .appendingPathComponent("Application Support", isDirectory: true)
-            .appendingPathComponent("Portico Dev", isDirectory: true)
-        let symlinkRoot = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
-            .appendingPathComponent("PorticoSmokeSymlink-\(UUID().uuidString)", isDirectory: true)
-        let externalSupportDirectory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
-            .appendingPathComponent("PorticoSmokeOutside-\(UUID().uuidString)", isDirectory: true)
-            .appendingPathComponent("Library", isDirectory: true)
-            .appendingPathComponent("Application Support", isDirectory: true)
-        let linkedSupportDirectory = symlinkRoot
-            .appendingPathComponent("Library", isDirectory: true)
-            .appendingPathComponent("Application Support", isDirectory: true)
-        defer {
-            try? FileManager.default.removeItem(at: temporaryRoot)
-            try? FileManager.default.removeItem(at: symlinkRoot)
-            try? FileManager.default.removeItem(at: externalSupportDirectory.deletingLastPathComponent().deletingLastPathComponent())
-        }
-        try FileManager.default.createDirectory(at: validRoot, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(
-            at: externalSupportDirectory.appendingPathComponent("Portico Dev", isDirectory: true),
-            withIntermediateDirectories: true
-        )
-        try FileManager.default.createDirectory(at: linkedSupportDirectory.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-        let validConfiguration = try SmokeLaunchConfiguration.current(
-            environment: [
-                SmokeLaunchConfiguration.consentEnvironmentKey: SmokeLaunchConfiguration.consentValue,
-                SmokeLaunchConfiguration.expectedRootEnvironmentKey: validRoot.path,
-            ],
-            variant: .dev
-        )
-        XCTAssertEqual(validConfiguration?.expectedRootURL, validRoot.standardizedFileURL)
-
-        try FileManager.default.createSymbolicLink(
-            at: linkedSupportDirectory,
-            withDestinationURL: externalSupportDirectory
-        )
-
-        XCTAssertThrowsError(
-            try SmokeLaunchConfiguration.current(
-                environment: [
-                    SmokeLaunchConfiguration.consentEnvironmentKey: SmokeLaunchConfiguration.consentValue,
-                    SmokeLaunchConfiguration.expectedRootEnvironmentKey: linkedSupportDirectory
-                        .appendingPathComponent("Portico Dev", isDirectory: true).path,
-                ],
-                variant: .dev
-            )
+    func testWitnessRecordsThePortalsTheAppSaw() throws {
+        let portal = ServicePortal.fixture(name: "hermes")
+        try XCTUnwrap(try current(root: root)).recordSnapshot(.fixture(portals: [portal]))
+        XCTAssertEqual(
+            try String(contentsOfFile: "\(root!)/smoke-snapshot-witness", encoding: .utf8),
+            "portal \(portal.id.uuidString.lowercased()) hermes enabled\n"
         )
     }
 }

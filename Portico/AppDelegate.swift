@@ -90,6 +90,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             copyText = { _ in }
             openURL = { _ in }
         }
+        let smoke: SmokeLaunchConfiguration?
+        do {
+            smoke = try SmokeLaunchConfiguration.current(variant: appVariant)
+        } catch {
+            fatalError("The smoke configuration is invalid.")
+        }
+        if let smoke {
+            managesService = false
+            client = ManagementConnection(endpoint: smoke.endpoint)
+            requestStore = PendingRequestStore(directory: smoke.rootURL.appendingPathComponent("requests"))
+        }
 #endif
         let portalController = PortalController(
             client: client,
@@ -127,6 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         super.init()
         portalController.onFirstSnapshot = { [managementRouting] snapshot in
             managementRouting.presentsWindow = StartupPresentation.opensManagementWindow(for: snapshot)
+#if DEBUG
+            try? smoke?.recordSnapshot(snapshot)
+#endif
         }
         backgroundService?.onNeedsAttention = { [managementRouting] in managementRouting.presentsWindow = true }
     }

@@ -40,7 +40,7 @@ def build_release_dmg(version:, architecture:, output_directory:, signing_identi
   archive_path = File.join(architecture_output_directory, "Portico.xcarchive")
   app_path = File.join(archive_path, "Products/Applications/Portico.app")
   app_executable = File.join(app_path, "Contents/MacOS/Portico")
-  helper_path = File.join(app_path, "Contents/Helpers/portico-helper")
+  service_path = File.join(app_path, "Contents/Helpers/portico-service")
   derived_data_path = File.join(architecture_output_directory, "DerivedData")
   staging_directory = File.join(architecture_output_directory, "dmg-root")
   dmg_path = File.join(output_directory, release_asset_name(version, architecture))
@@ -63,16 +63,16 @@ def build_release_dmg(version:, architecture:, output_directory:, signing_identi
   )
 
   UI.user_error!("Packaged app executable is missing") unless File.executable?(app_executable)
-  UI.user_error!("Packaged helper is missing") unless File.executable?(helper_path)
+  UI.user_error!("Packaged service is missing") unless File.executable?(service_path)
   packaged_version = sh("/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", File.join(app_path, "Contents/Info.plist")).strip
   UI.user_error!("Expected app version #{version}, found #{packaged_version}") unless packaged_version == version
 
-  [app_executable, helper_path].each do |binary|
+  [app_executable, service_path].each do |binary|
     binary_architecture = sh("lipo", "-archs", binary).strip
     UI.user_error!("Expected #{architecture} binary at #{binary}, found: #{binary_architecture}") unless binary_architecture == architecture
   end
 
-  sh("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", signing_identity, helper_path)
+  sh("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", signing_identity, service_path)
   sh("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", signing_identity, app_path)
   sh("codesign", "--verify", "--deep", "--strict", "--verbose=2", app_path)
 
@@ -85,9 +85,10 @@ def build_release_dmg(version:, architecture:, output_directory:, signing_identi
 end
 
 platform :mac do
-  desc "Run the Swift unit and native UI tests"
+  desc "Run the Swift unit, real-service smoke and native UI tests"
   lane :test do
     output_root = File.expand_path(ENV["RUNNER_TEMP"] || File.join(ROOT, ".build"))
+    sh(script("smoke-test-local-app.sh"))
     sh(script("generate-xcode-project.sh"))
     {
       "Portico" => "xcode-unit",

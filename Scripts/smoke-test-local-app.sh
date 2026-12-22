@@ -1,58 +1,66 @@
 #!/bin/bash
 
+# Runs the Debug app as a client of a real service process, a porticofake
+# portico-service under launchd with the test label and temporary roots, and
+# checks that the app's exit leaves the service and its Enabled Portal alone.
+# It never registers a service and never touches the production or Dev roots.
+
 set -euo pipefail
+
+readonly LABEL=dev.chrisbanes.Portico.ServiceTest
+readonly HERMES="portal 9f55ca93-d7b3-4eab-a871-310ea576005a hermes enabled"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
 derived_data="$repo_root/.build/xcode"
 products_directory="$derived_data/Build/Products/Debug"
-app=""
-app_executable=""
-helper=""
+job="gui/$(id -u)/$LABEL"
 app_pid=""
-helper_pid=""
-candidate_helper_pid=""
-smoke_home=""
-production_sentinel=""
-production_sentinel_expected=""
+smoke_root=""
+owns_job=""
 
-terminate_owned_processes() {
-  if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
-    kill "$app_pid" 2>/dev/null || true
-  fi
-  if [[ -n "$helper_pid" ]] && kill -0 "$helper_pid" 2>/dev/null; then
-    kill "$helper_pid" 2>/dev/null || true
-  fi
-  for _ in {1..100}; do
-    if { [[ -z "$app_pid" ]] || ! kill -0 "$app_pid" 2>/dev/null; } \
-      && { [[ -z "$helper_pid" ]] || ! kill -0 "$helper_pid" 2>/dev/null; }; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  return 1
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
 }
+
+wait_for() {
+  local what=$1 deadline=$((SECONDS + 30))
+  shift
+  until "$@"; do
+    ((SECONDS < deadline)) || fail "timed out waiting for $what"
+    sleep 0.2
+  done
+}
+
+job_loaded() { launchctl print "$job" >/dev/null 2>&1; }
+job_unloaded() { ! job_loaded; }
+app_exited() { ! kill -0 "$app_pid" 2>/dev/null; }
 
 cleanup() {
-  if ! terminate_owned_processes; then
-    echo "Owned smoke processes did not exit; preserving $smoke_home" >&2
-    smoke_home=""
+  local status=$?
+  set +e
+  if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
+    kill "$app_pid"
+    wait "$app_pid" 2>/dev/null
   fi
-  if [[ -n "$candidate_helper_pid" ]] && kill -0 "$candidate_helper_pid" 2>/dev/null; then
+  if [[ -n "$owns_job" ]]; then
+    launchctl bootout "$job" 2>/dev/null
     for _ in {1..100}; do
-      ! kill -0 "$candidate_helper_pid" 2>/dev/null && break
+      job_unloaded && break
       sleep 0.1
     done
-    if kill -0 "$candidate_helper_pid" 2>/dev/null; then
-      echo "Unvalidated candidate helper PID $candidate_helper_pid remained; preserving $smoke_home" >&2
-      smoke_home=""
+    if job_loaded; then
+      echo "$LABEL is still loaded; preserving $smoke_root" >&2
+      exit 1
     fi
   fi
-  if [[ -n "$smoke_home" ]] && [[ -d "$smoke_home" ]]; then
-    rm -rf "$smoke_home"
-  fi
+  [[ "$smoke_root" == /private/tmp/PorticoSmoke.* ]] && rm -rf "$smoke_root"
+  exit "$status"
 }
 trap cleanup EXIT
+
+job_unloaded || fail "$LABEL is already loaded; another run may be using it"
 
 cd "$repo_root"
 ./Scripts/generate-xcode-project.sh
@@ -67,95 +75,70 @@ xcodebuild \
   build
 
 app="$products_directory/Portico Dev.app"
-[[ -d "$app" ]] || { echo "Expected Debug Portico Dev app product" >&2; exit 1; }
+[[ -d "$app" ]] || fail "expected the Debug Portico Dev app product"
 info_plist="$app/Contents/Info.plist"
-app_executable_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info_plist")"
-app_bundle_identifier="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info_plist")"
-app_display_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$info_plist")"
-support_directory="$(/usr/libexec/PlistBuddy -c 'Print :PorticoSupportDirectory' "$info_plist")"
-launch_at_login_available="$(/usr/libexec/PlistBuddy -c 'Print :PorticoLaunchAtLoginAvailable' "$info_plist")"
-[[ "$app_display_name" == "Portico Dev" ]] || { echo "Debug display identity is invalid" >&2; exit 1; }
-[[ "$app_bundle_identifier" == "dev.chrisbanes.Portico.Debug" ]] || { echo "Debug bundle identity is invalid" >&2; exit 1; }
-[[ "$support_directory" == "Portico Dev" ]] || { echo "Debug support identity is invalid" >&2; exit 1; }
-[[ "$launch_at_login_available" == "NO" ]] || { echo "Debug Launch at Login capability is invalid" >&2; exit 1; }
-app_executable="$app/Contents/MacOS/$app_executable_name"
-helper="$app/Contents/Helpers/portico-helper"
+info() { /usr/libexec/PlistBuddy -c "Print :$1" "$info_plist"; }
+[[ "$(info CFBundleDisplayName)" == "Portico Dev" ]] || fail "Debug display identity is invalid"
+[[ "$(info CFBundleIdentifier)" == "dev.chrisbanes.Portico.Debug" ]] || fail "Debug bundle identity is invalid"
+[[ "$(info PorticoSupportDirectory)" == "Portico Dev" ]] || fail "Debug support identity is invalid"
+[[ "$(info PorticoLaunchAtLoginAvailable)" == "NO" ]] || fail "Debug Launch at Login capability is invalid"
+[[ "$(info LSUIElement)" == "true" ]] || fail "the app is not configured as a menu-bar-only application"
+app_executable="$app/Contents/MacOS/$(info CFBundleExecutable)"
+[[ -x "$app_executable" ]] || fail "the app executable is missing"
+[[ -x "$app/Contents/Helpers/portico-service" ]] || fail "the bundled service is missing or not executable"
 
-[[ -x "$app_executable" ]] || { echo "Portico app executable is missing" >&2; exit 1; }
-[[ -x "$helper" ]] || { echo "Bundled helper is missing or not executable" >&2; exit 1; }
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$app/Contents/Info.plist")" == "true" ]] || {
-  echo "Built app is not configured as a menu-bar-only application" >&2
-  exit 1
-}
+smoke_root="$(mktemp -d /private/tmp/PorticoSmoke.XXXXXX)"
+mkdir -m 700 "$smoke_root"/{home,state,run,fake}
+printf 'Smoke temporary root: %s\n' "$smoke_root"
 
-smoke_home="$(mktemp -d /private/tmp/PorticoSmoke.XXXXXX)"
-production_root="$smoke_home/Library/Application Support/Portico"
-dev_root="$smoke_home/Library/Application Support/Portico Dev"
-production_sentinel="$production_root/production-sentinel"
-production_sentinel_expected="$smoke_home/production-sentinel.expected"
-mkdir -p "$production_root" "$dev_root"
-printf '%s' 'production-sentinel-v1' > "$production_sentinel"
-cp "$production_sentinel" "$production_sentinel_expected"
+(cd helper &&
+  go build -tags porticofake -o "$smoke_root/portico-service" ./cmd/portico-service &&
+  go build -o "$smoke_root/lifecycleclient" ./internal/servicehost/internal/lifecycleclient)
+# One Enabled Portal, imported from the released format.
+install -m 600 helper/internal/installation/testdata/v5-public-local-app.json "$smoke_root/state/installation-v5.json"
+sed -e "s|@PROGRAM@|$smoke_root/portico-service|" -e "s|@STATE_ROOT@|$smoke_root/state|" \
+  -e "s|@RUNTIME_DIR@|$smoke_root/run|" -e "s|@FAKE_RUNTIME@|$smoke_root/fake|" \
+  -e "s|@STDERR@|$smoke_root/service.stderr|" \
+  "helper/packaging/macos/$LABEL.plist" >"$smoke_root/$LABEL.plist"
 
-CFFIXED_USER_HOME="$smoke_home" \
-PORTICO_SMOKE_REAL_HELPER="accepted-v7" \
-PORTICO_SMOKE_EXPECTED_ROOT="$dev_root" \
+client_state() { "$smoke_root/lifecycleclient" -runtime-dir "$smoke_root/run" state 2>/dev/null; }
+service_pid() { launchctl print "$job" | awk '$1 == "pid" && $2 == "=" { print $3 }'; }
+runtime_log() { cat "$smoke_root/fake/runtime.log"; }
+reconciled() { [[ "$(runtime_log 2>/dev/null)" == *'"call":"reconcile","enabled":["9f55ca93'* ]]; }
+hermes_enabled() { [[ $'\n'"$(client_state)" == *$'\n'"$HERMES "* ]]; }
+
+owns_job=yes
+launchctl bootstrap "gui/$(id -u)" "$smoke_root/$LABEL.plist"
+wait_for "the service to reconcile its Enabled Portal" reconciled
+hermes_enabled || fail "the seeded Portal is not Enabled"
+pid_before="$(service_pid)"
+log_before="$(runtime_log)"
+[[ -n "$pid_before" ]] || fail "no service PID"
+printf 'Test service PID: %s\n' "$pid_before"
+
+CFFIXED_USER_HOME="$smoke_root/home" \
+PORTICO_SMOKE_SERVICE="accepted-management-v1" \
+PORTICO_SMOKE_ROOT="$smoke_root" \
 "$app_executable" &
 app_pid=$!
-printf 'Smoke temporary home: %s\n' "$smoke_home"
 printf 'Owned app PID: %s\n' "$app_pid"
 
-for _ in {1..100}; do
-  candidate_helper_pid="$(pgrep -P "$app_pid" -x portico-helper 2>/dev/null || true)"
-  [[ -n "$candidate_helper_pid" ]] && break
-  sleep 0.1
-done
-
-[[ "$candidate_helper_pid" =~ ^[0-9]+$ ]] || { echo "Expected exactly one helper child PID" >&2; exit 1; }
-helper_command="$(ps -o command= -p "$candidate_helper_pid")"
-delimiter=' --state-root '
-[[ "$helper_command" == *"$delimiter"* ]] || {
-  printf 'Candidate helper PID: %s\n' "$candidate_helper_pid" >&2
-  printf 'Candidate helper command: %q\n' "$helper_command" >&2
-  echo "Direct helper child has an unexpected command shape" >&2
-  exit 1
-}
-candidate_executable="${helper_command%%"$delimiter"*}"
-candidate_state_root="${helper_command#*"$delimiter"}"
-[[ "$candidate_state_root" == *'/Library/Application Support/Portico Dev/tsnet' ]] \
-  && [[ "$candidate_executable" -ef "$helper" ]] || {
-    printf 'Candidate helper PID: %s\n' "$candidate_helper_pid" >&2
-    printf 'Candidate helper command: %q\n' "$helper_command" >&2
-    echo "Direct helper child is not the bundled helper" >&2
-    exit 1
-  }
-helper_pid="$candidate_helper_pid"
-printf 'Owned helper PID: %s\n' "$helper_pid"
-for _ in {1..100}; do
-  [[ -f "$dev_root/smoke-handshake-witness" ]] && break
-  sleep 0.1
-done
-[[ -f "$dev_root/smoke-handshake-witness" ]] || { echo "Expected an accepted protocol-7 handshake witness" >&2; exit 1; }
-[[ "$(cat "$dev_root/smoke-handshake-witness")" == "accepted-v7" ]] || { echo "Smoke witness is invalid" >&2; exit 1; }
-[[ -f "$dev_root/installation-v5.json" ]] || { echo "Dev installation was not created" >&2; exit 1; }
-[[ -d "$dev_root/tsnet" ]] || { echo "Dev helper state root was not created" >&2; exit 1; }
-cmp -s "$production_sentinel" "$production_sentinel_expected" || { echo "Production sentinel changed during startup" >&2; exit 1; }
-kill -0 "$app_pid" 2>/dev/null || { echo "Portico exited before the handshake window completed" >&2; exit 1; }
-kill -0 "$helper_pid" 2>/dev/null || { echo "Bundled helper did not survive the handshake window" >&2; exit 1; }
+wait_for "the app's first snapshot" test -f "$smoke_root/smoke-snapshot-witness"
+[[ "$(cat "$smoke_root/smoke-snapshot-witness")" == "$HERMES" ]] || fail "the app saw other Portals than the service's"
+kill -0 "$app_pid" 2>/dev/null || fail "the app exited after its first snapshot"
+[[ -z "$(pgrep -P "$app_pid" || true)" ]] || fail "the app started a child process"
 
 kill "$app_pid"
+wait_for "the app to quit" app_exited
+app_pid=""
 
-for _ in {1..100}; do
-  if ! kill -0 "$app_pid" 2>/dev/null && ! kill -0 "$helper_pid" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
+# Long enough for a disconnect to have reached the runtime.
+sleep 2
+[[ "$(service_pid)" == "$pid_before" ]] || fail "the service did not survive the app's exit"
+hermes_enabled || fail "the Portal is not Enabled after the app's exit"
+[[ "$(runtime_log)" == "$log_before" ]] || fail "the app's launch or exit reached the Portal nodes"
+for name in "Portico" "Portico Dev"; do
+  [[ ! -e "$smoke_root/home/Library/Application Support/$name" ]] || fail "the app wrote to a $name state root"
 done
 
-kill -0 "$app_pid" 2>/dev/null && { echo "Portico did not quit" >&2; exit 1; }
-kill -0 "$helper_pid" 2>/dev/null && { echo "Recorded helper PID survived Portico quit" >&2; exit 1; }
-cmp -s "$production_sentinel" "$production_sentinel_expected" || { echo "Production sentinel changed during shutdown" >&2; exit 1; }
-
-app_pid=""
-helper_pid=""
 echo "Portico local app smoke test passed"
