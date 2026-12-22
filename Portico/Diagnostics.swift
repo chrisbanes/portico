@@ -1,7 +1,6 @@
 import Foundation
 
 enum DiagnosticEvent: Equatable {
-    case helper(HelperAvailability)
     case service(ServiceStatus)
     case portal(
         name: String,
@@ -100,20 +99,6 @@ enum DiagnosticReportRenderer {
         switch event {
         case let .service(status):
             return "Service: \(status.title)"
-        case let .helper(availability):
-            switch availability {
-            case .awaitingLoggingChoice: return "Helper awaiting logging choice"
-            case .restarting: return "Helper restarting"
-            case .connecting: return "Helper connecting"
-            case let .retrying(attempt, delay): return "Helper retry \(attempt) in \(Int(delay))s"
-            case .connected: return "Helper connected"
-            case .failed: return "Helper unavailable"
-            case .requestDeadline: return "Helper request deadline exceeded"
-            case .generationLost: return "Helper generation lost"
-            case .protocolMismatch: return "Helper protocol mismatch"
-            case .ownershipFailure: return "Helper ownership failure"
-            case .shuttingDown: return "Helper shutting down"
-            }
         case let .portal(name, desired, tailscale, reachability, stale):
             return "Portal \(name): desired \(desired.rawValue), Tailscale \(tailscale?.rawValue ?? "unknown"), reachability \(reachability.rawValue), facts \(stale ? "stale" : "current")"
         }

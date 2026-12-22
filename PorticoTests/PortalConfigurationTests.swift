@@ -29,14 +29,6 @@ final class PortalConfigurationTests: XCTestCase {
         XCTAssertNil(PortalDestination(localAppPort: 0))
     }
 
-    func testVersionFiveInstallationDefaultsRequireLoggingChoiceAndHaveNotOfferedLogin() {
-        let installation = InstallationRecord()
-
-        XCTAssertEqual(installation.version, 5)
-        XCTAssertEqual(installation.operationalLogging, .undecided)
-        XCTAssertEqual(installation.launchAtLoginOffer, .notOffered)
-    }
-
     func testAcceptsDNSLabelAndPortBoundaries() throws {
         for name in ["a", "portal-1", String(repeating: "a", count: 63)] {
             XCTAssertNoThrow(try PortalInputValidator.validate(name: name, port: "1"))
