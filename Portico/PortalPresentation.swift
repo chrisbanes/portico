@@ -86,18 +86,26 @@ enum ServiceStatus: Equatable {
     case unsafeEndpoint
     case persistenceUnavailable
     case startupFailed
+    case waitingForPrevious
+    case previousStillRunning
+    case requiresApproval
+    case registrationFailed
+    case turningOff
+    case turnedOff
 
     var isTerminalFailure: Bool {
         switch self {
-        case .connecting, .starting, .awaitingLoggingChoice, .restarting, .connected: false
-        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint, .persistenceUnavailable, .startupFailed: true
+        case .connecting, .starting, .awaitingLoggingChoice, .restarting, .connected,
+             .waitingForPrevious, .turningOff, .turnedOff: false
+        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint, .persistenceUnavailable, .startupFailed,
+             .previousStillRunning, .requiresApproval, .registrationFailed: true
         }
     }
 
     /// Whether asking again can help without the user fixing something first.
     var isRetryable: Bool {
         switch self {
-        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint: true
+        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint, .previousStillRunning, .registrationFailed: true
         default: false
         }
     }
@@ -115,26 +123,38 @@ enum ServiceStatus: Equatable {
         case .unsafeEndpoint: "Service connection refused"
         case .persistenceUnavailable: "Changes cannot be saved"
         case .startupFailed: "Saved configuration unavailable"
+        case .waitingForPrevious: "Waiting for the previous Portico"
+        case .previousStillRunning: "Previous Portico still running"
+        case .requiresApproval: "Approval required"
+        case .registrationFailed: "Service could not be registered"
+        case .turningOff: "Turning off"
+        case .turnedOff: "Turned off"
         }
     }
 
     /// Fixed guidance; it never repeats anything the service sent.
     var guidance: String? {
         switch self {
-        case .connecting, .starting, .awaitingLoggingChoice, .restarting, .connected, .runtimeUnavailable: nil
+        case .connecting, .starting, .awaitingLoggingChoice, .restarting, .connected, .runtimeUnavailable, .waitingForPrevious, .turningOff: nil
         case .notRunning: "The background service is not answering. macOS restarts it by itself after a failure."
-        case .incompatible: "The running background service is from another version of Portico. Quit Portico and open it again."
+        case .incompatible: "The running background service is from another version of Portico. Turn it off and on again in Settings."
         case .unsafeEndpoint: "Portico did not connect because the service’s private folder does not belong only to you."
         case .persistenceUnavailable: "The background service could not save its state, so changes are off. Check that the disk has free space, then turn the background service off and on again in Settings."
         case .startupFailed: "Saved Portal configuration could not be loaded."
+        case .previousStillRunning: "Another copy of Portico is still running your Portals. Quit it, then retry."
+        case .requiresApproval: "macOS needs your approval to run Portico in the background. Allow Portico in Login Items. Your Portals are offline until then."
+        case .registrationFailed: "macOS did not accept the background service. Keep one copy of Portico in Applications, then retry."
+        case .turnedOff: "The background service is off, so your Portals are offline. Turn it on in Settings."
         }
     }
 
     var symbolName: String {
         switch self {
-        case .connecting, .starting, .awaitingLoggingChoice, .restarting: "ellipsis.circle"
+        case .connecting, .starting, .awaitingLoggingChoice, .restarting, .waitingForPrevious, .turningOff: "ellipsis.circle"
+        case .turnedOff: "power.circle"
         case .connected: "checkmark.circle"
-        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint, .persistenceUnavailable, .startupFailed:
+        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint, .persistenceUnavailable, .startupFailed,
+             .previousStillRunning, .requiresApproval, .registrationFailed:
             "exclamationmark.triangle"
         }
     }

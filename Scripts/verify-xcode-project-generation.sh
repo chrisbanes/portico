@@ -95,6 +95,18 @@ assert_info_value "$release_info" CFBundleDisplayName Portico
 assert_info_value "$release_info" CFBundleIdentifier dev.chrisbanes.Portico
 assert_info_value "$release_info" PorticoSupportDirectory Portico
 assert_info_value "$release_info" PorticoLaunchAtLoginAvailable YES
+for info in "$debug_info" "$release_info"; do
+  contents="$(dirname -- "$info")"
+  agent="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$info").Service.plist"
+  [[ -x "$contents/Helpers/portico-service" ]] || { echo "$contents is missing its portico-service" >&2; exit 1; }
+  # Exactly this variant's LaunchAgent, never another variant's or the test template.
+  [[ "$(ls "$contents/Library/LaunchAgents")" == "$agent" ]] || { echo "$contents must embed only $agent" >&2; exit 1; }
+  cmp "$repo_root/helper/packaging/macos/$agent" "$contents/Library/LaunchAgents/$agent"
+  [[ "$(/usr/libexec/PlistBuddy -c "Print :BundleProgram" "$contents/Library/LaunchAgents/$agent")" == Contents/Helpers/portico-service ]] || {
+    echo "$agent does not start the embedded service" >&2
+    exit 1
+  }
+done
 if ! awk '/^[[:space:]]*ASSETCATALOG_COMPILER_APPICON_NAME[[:space:]]*=[[:space:]]*AppIcon$/ { found = 1 } END { exit !found }' <<<"$app_settings"; then
   echo "Portico must compile the AppIcon layered icon" >&2
   exit 1

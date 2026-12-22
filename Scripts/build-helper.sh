@@ -41,7 +41,7 @@ for architecture in $architectures; do
   esac
 
   helper_architectures+=("$architecture")
-  helper_slice="$work_dir/portico-helper-$architecture"
+  helper_slice="$work_dir/portico-service-$architecture"
   (
     cd "$helper_root"
     CC="$clang -arch $architecture -isysroot $macos_sdk" \
@@ -51,14 +51,14 @@ for architecture in $architectures; do
       MACOSX_DEPLOYMENT_TARGET=14.0 \
       GOCACHE="$go_build_cache" \
       GOMODCACHE="$go_mod_cache" \
-      go build -trimpath -o "$helper_slice" ./cmd/portico-helper
+      go build -trimpath -o "$helper_slice" ./cmd/portico-service
   )
 done
 
 if [[ ${#helper_architectures[@]} -eq 1 ]]; then
-  cp "$work_dir/portico-helper-${helper_architectures[0]}" "$output_path"
+  cp "$work_dir/portico-service-${helper_architectures[0]}" "$output_path"
 else
-  lipo -create "$work_dir"/portico-helper-* -output "$output_path"
+  lipo -create "$work_dir"/portico-service-* -output "$output_path"
 fi
 
 chmod 755 "$output_path"

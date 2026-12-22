@@ -65,6 +65,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let appVariant: AppVariant
     let portalController: PortalController
     let launchAtLoginController: LaunchAtLoginController?
+    /// Nil when a test supplies the service.
+    let backgroundService: BackgroundService?
     let managementRouting = ManagementRouting()
     let windowActivation = AppWindowActivation()
 
@@ -79,8 +81,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var requestStore = PendingRequestStore.user(bundleIdentifier: appVariant.bundleIdentifier)
         var copyText: (String) -> Void = Self.copyToPasteboard
         var openURL: (URL) -> Void = Self.openWorkspaceURL
+        var managesService = true
 #if DEBUG
         if let test = UITestLaunchConfiguration.current {
+            managesService = false
             client = UITestManagementClient(scenario: test.scenario)
             requestStore = PendingRequestStore(directory: test.rootURL)
             copyText = { _ in }
@@ -112,12 +116,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             service: ServiceManagementLaunchAtLoginService(),
             portalController: portalController
         )
+        backgroundService = managesService ? BackgroundService(
+            agent: ServiceManagementBackgroundServiceAgent(variant: appVariant),
+            previous: RunningPreviousPortico(variant: appVariant),
+            controller: portalController,
+            scheduler: MainQueueScheduler()
+        ) : nil
         self.appVariant = appVariant
         self.portalController = portalController
         super.init()
         portalController.onFirstSnapshot = { [managementRouting] snapshot in
             managementRouting.presentsWindow = StartupPresentation.opensManagementWindow(for: snapshot)
         }
+        backgroundService?.onNeedsAttention = { [managementRouting] in managementRouting.presentsWindow = true }
     }
 
     private static func copyToPasteboard(_ text: String) {
@@ -136,10 +147,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.willCloseNotification,
             object: nil
         )
-        portalController.connect()
+        if let backgroundService {
+            backgroundService.start()
+        } else {
+            portalController.connect()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        backgroundService?.applicationWillTerminate()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        backgroundService?.refresh()
         launchAtLoginController?.refreshStatusAfterApplicationActivation()
     }
 

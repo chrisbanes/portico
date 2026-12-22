@@ -6,6 +6,16 @@ enum LaunchAtLoginStatus: Equatable {
     case enabled
     case requiresApproval
     case notFound
+
+    init(_ status: SMAppService.Status) {
+        switch status {
+        case .notRegistered: self = .notRegistered
+        case .enabled: self = .enabled
+        case .requiresApproval: self = .requiresApproval
+        case .notFound: self = .notFound
+        @unknown default: self = .notFound
+        }
+    }
 }
 
 protocol LaunchAtLoginServicing: AnyObject {
@@ -47,15 +57,7 @@ final class ServiceManagementLaunchAtLoginService: LaunchAtLoginServicing {
         self.service = service
     }
 
-    var status: LaunchAtLoginStatus {
-        switch service.status {
-        case .notRegistered: .notRegistered
-        case .enabled: .enabled
-        case .requiresApproval: .requiresApproval
-        case .notFound: .notFound
-        @unknown default: .notFound
-        }
-    }
+    var status: LaunchAtLoginStatus { LaunchAtLoginStatus(service.status) }
 
     func register() throws {
         try service.register()

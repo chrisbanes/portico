@@ -126,6 +126,10 @@ final class PortalController: ObservableObject {
     @Published private var requests: [TrackedRequest] = []
     @Published private var link = Link.idle
 
+    /// Why the service cannot be expected to answer, while that is so.
+    var registrationStatus: ServiceStatus? { didSet { updateServiceStatus() } }
+    /// Replaces a plain reconnect when the service may need registering first.
+    var onServiceRetry: (() -> Void)?
     var onFreshPortalOnline: (() -> Void)?
     /// The first snapshot of this launch, once.
     var onFirstSnapshot: ((ServiceSnapshot) -> Void)?
@@ -141,8 +145,8 @@ final class PortalController: ObservableObject {
     var pendingRemovalPortals: [ServicePortal] { portals.filter { $0.lifecycle == .pendingRemoval } }
     /// Whether the overview has something to recover, retry or acknowledge.
     var hasRecovery: Bool {
-        serviceStatus.isTerminalFailure || !pendingRequestNotices.isEmpty || !pendingPortals.isEmpty
-            || !removalNotices.isEmpty || !alerts.isEmpty || canResetTailnet
+        serviceStatus.isTerminalFailure || serviceStatus.guidance != nil || !pendingRequestNotices.isEmpty
+            || !pendingPortals.isEmpty || !removalNotices.isEmpty || !alerts.isEmpty || canResetTailnet
     }
     var invitesFirstPortal: Bool {
         isLoaded && portals.isEmpty && operationalLogging != .undecided && !hasRecovery && message == nil
@@ -251,6 +255,8 @@ final class PortalController: ObservableObject {
         if link == .live {
             guard actionAvailability().retryRuntime else { return }
             dispatch(.retryRuntime)
+        } else if let onServiceRetry {
+            onServiceRetry()
         } else {
             connect()
         }
@@ -317,6 +323,7 @@ final class PortalController: ObservableObject {
     }
 
     private var currentServiceStatus: ServiceStatus {
+        if let registrationStatus { return registrationStatus }
         switch link {
         case .idle, .connecting: return .connecting
         case .notRunning: return .notRunning

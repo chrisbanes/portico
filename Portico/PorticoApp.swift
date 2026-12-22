@@ -35,6 +35,7 @@ struct PorticoApp: App {
         Window(appDelegate.appVariant.displayName, id: "management") {
             OverviewView(
                 controller: appDelegate.portalController,
+                backgroundService: appDelegate.backgroundService,
                 launchAtLogin: appDelegate.launchAtLoginController,
                 appName: appDelegate.appVariant.displayName,
                 managementRouting: appDelegate.managementRouting
@@ -116,6 +117,7 @@ private struct OverviewView: View {
     }
 
     @ObservedObject var controller: PortalController
+    let backgroundService: BackgroundService?
     let launchAtLogin: LaunchAtLoginController?
     let appName: String
     @ObservedObject var managementRouting: ManagementRouting
@@ -275,6 +277,7 @@ private struct OverviewView: View {
         if selection == .settings {
             SettingsView(
                 controller: controller,
+                backgroundService: backgroundService,
                 launchAtLogin: launchAtLogin,
                 appName: appName
             )
@@ -433,7 +436,7 @@ private extension OverviewView {
     private var recoverySections: some View {
         if controller.hasRecovery {
             Section("Recovery") {
-                ServiceRecoveryView(controller: controller)
+                ServiceRecoveryView(controller: controller, backgroundService: backgroundService)
                 ForEach(controller.pendingPortals, id: \.id) { portal in
                     PendingPortalWarningView(controller: controller, portal: portal)
                 }
@@ -744,6 +747,7 @@ private struct PendingPortalDetailView: View {
 
 private struct ServiceRecoveryView: View {
     @ObservedObject var controller: PortalController
+    let backgroundService: BackgroundService?
 
     var body: some View {
         if let guidance = controller.serviceStatus.guidance {
@@ -753,6 +757,11 @@ private struct ServiceRecoveryView: View {
         if controller.serviceStatus == .startupFailed {
             Link("How to recover saved configuration", destination: PortalController.recoveryURL)
                 .accessibilityIdentifier("overview-service-recovery-link")
+        }
+        if controller.serviceStatus == .requiresApproval, let backgroundService {
+            Button("Open Login Items Settings") { backgroundService.openLoginItemsSettings() }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("overview-approve-service")
         }
         if controller.serviceStatus.isRetryable {
             Button("Retry Service") { controller.retryService() }
@@ -1443,6 +1452,7 @@ private struct CompactPortalMenuRow: View {
 
 private struct SettingsView: View {
     @ObservedObject var controller: PortalController
+    let backgroundService: BackgroundService?
     let launchAtLogin: LaunchAtLoginController?
     let appName: String
     @AccessibilityFocusState private var headingFocused: Bool
@@ -1483,6 +1493,9 @@ private struct SettingsView: View {
                         .accessibilityIdentifier("logging-preference-error")
                 }
             }
+            if let backgroundService {
+                BackgroundServiceSettingsView(controller: controller, service: backgroundService)
+            }
             if let launchAtLogin {
                 LaunchAtLoginSettingsView(controller: controller, launchAtLogin: launchAtLogin)
             }
@@ -1491,6 +1504,50 @@ private struct SettingsView: View {
         .accessibilityIdentifier("settings-view")
         .onAppear {
             headingFocused = true
+        }
+    }
+}
+
+private struct BackgroundServiceSettingsView: View {
+    @ObservedObject var controller: PortalController
+    @ObservedObject var service: BackgroundService
+    @State private var confirmsTurnOff = false
+
+    var body: some View {
+        Section("Background Service") {
+            LabeledContent("Status", value: controller.serviceStatus.title)
+                .accessibilityIdentifier("background-service-status")
+                // macOS 27 keeps the identified row's stale accessibility value; a new identity refreshes it.
+                .id(controller.serviceStatus.title)
+            Label("Your Portals run in the background service, also after you quit Portico.", systemImage: "info.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if service.state == .requiresApproval {
+                Button("Open Login Items Settings") { service.openLoginItemsSettings() }
+                    .accessibilityIdentifier("background-service-approve")
+            }
+            if service.state == .turnedOff {
+                Button("Turn On") { service.turnOn() }
+                    .accessibilityIdentifier("background-service-turn-on")
+            } else {
+                Button("Turn Off…") { confirmsTurnOff = true }
+                    .disabled(!service.canTurnOff)
+                    .accessibilityIdentifier("background-service-turn-off")
+            }
+            if let error = service.errorMessage {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("background-service-error")
+            }
+        }
+        .confirmationDialog(
+            "Turn off the background service? All your Portals go offline until you turn it on again.",
+            isPresented: $confirmsTurnOff,
+            titleVisibility: .visible
+        ) {
+            Button("Turn Off", role: .destructive) { service.turnOff() }
+                .accessibilityIdentifier("background-service-confirm-turn-off")
+            Button("Cancel", role: .cancel) {}
         }
     }
 }
