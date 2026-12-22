@@ -13,14 +13,11 @@ final class AppWindowActivation {
         self.application = application
     }
 
-    func present(_ id: String, _ openWindow: () -> Void) {
+    func present(_ openWindow: () -> Void) {
         application.setActivationPolicy(.regular)
         openWindow()
         DispatchQueue.main.async { [application] in
             application.activate(ignoringOtherApps: true)
-            // Activating the app does not choose a key window, and the closing menu may have been it.
-            guard let window = application.windows.first(where: { $0.identifier?.rawValue == id }) else { return }
-            (window.attachedSheet ?? window).makeKeyAndOrderFront(nil)
         }
     }
 

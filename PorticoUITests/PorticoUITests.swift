@@ -46,7 +46,7 @@ final class PorticoUITests: XCTestCase {
         app.typeKey("d", modifierFlags: [.command, .shift])
         XCTAssertTrue(app.staticTexts["diagnostics-heading"].waitForExistence(timeout: 3))
         // Diagnostics has the focus now, so the shortcut has something to change.
-        XCTAssertTrue(focusedManagementWindow(app).waitForNonExistence(timeout: 3), app.debugDescription)
+        XCTAssertTrue(waitForManagementFocus(false, app), focusSummary(app))
         app.typeKey("o", modifierFlags: [.command, .shift])
         assertOneFocusedManagementWindow(app)
         app.typeKey("q", modifierFlags: .command)
@@ -238,7 +238,7 @@ final class PorticoUITests: XCTestCase {
 
     private func assertOneFocusedManagementWindow(_ app: XCUIApplication, line: UInt = #line) {
         let windows = app.windows.matching(NSPredicate(format: "identifier == %@", "management"))
-        XCTAssertTrue(focusedManagementWindow(app).waitForExistence(timeout: 3), focusSummary(app), line: line)
+        XCTAssertTrue(waitForManagementFocus(true, app), focusSummary(app), line: line)
         XCTAssertEqual(windows.count, 1, focusSummary(app), line: line)
     }
 
@@ -252,10 +252,18 @@ final class PorticoUITests: XCTestCase {
         return "app state \(app.state.rawValue), frontmost \(frontmost), windows [\(names(app.windows))], focused [\(names(focused))]"
     }
 
-    private func focusedManagementWindow(_ app: XCUIApplication) -> XCUIElement {
-        app.windows.matching(
-            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", "management")
-        ).firstMatch
+    /// Whether the keyboard focus is on the window or on something in it, which is
+    /// only so while it is key. A reopened window gives it to the sidebar list.
+    /// Cells do not count: AppKit calls all cells of an enabled list focused.
+    private func waitForManagementFocus(_ expected: Bool, _ app: XCUIApplication) -> Bool {
+        let windows = app.windows.matching(NSPredicate(format: "identifier == %@", "management"))
+        let focus = NSPredicate(
+            format: "hasKeyboardFocus == true AND elementType != %lu", XCUIElement.ElementType.cell.rawValue
+        )
+        return wait(NSPredicate { _, _ in
+            expected == (windows.matching(focus).firstMatch.exists
+                || windows.descendants(matching: .any).matching(focus).firstMatch.exists)
+        }, app, 3)
     }
 
     private func focused(_ app: XCUIApplication, _ identifier: String) -> XCUIElement {
