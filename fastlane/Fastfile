@@ -72,7 +72,8 @@ def build_release_dmg(version:, architecture:, output_directory:, signing_identi
     UI.user_error!("Expected #{architecture} binary at #{binary}, found: #{binary_architecture}") unless binary_architecture == architecture
   end
 
-  sh("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", signing_identity, service_path)
+  # Without --identifier, codesign would name it after its file.
+  sh("codesign", "--force", "--options", "runtime", "--timestamp", "--identifier", "dev.chrisbanes.Portico.Service", "--sign", signing_identity, service_path)
   sh("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", signing_identity, app_path)
   sh("codesign", "--verify", "--deep", "--strict", "--verbose=2", app_path)
 

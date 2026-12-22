@@ -68,6 +68,8 @@ targets:
           set -euo pipefail
           contents="${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}"
           PORTICO_GO_BUILD_CACHE="${DERIVED_FILE_DIR}/go-build-cache" PORTICO_GO_MOD_CACHE="${SRCROOT}/helper/.build/go-mod-cache" ARCHS="${ARCHS}" CURRENT_ARCH="${CURRENT_ARCH}" "${SRCROOT}/Scripts/build-helper.sh" "${contents}/Helpers/portico-service"
+          # Go's linker signs it only as "a.out". Xcode seals the app after this.
+          codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" --timestamp=none --identifier "${PRODUCT_BUNDLE_IDENTIFIER}.Service" "${contents}/Helpers/portico-service"
           mkdir -p "${contents}/Library/LaunchAgents"
           cp "${SRCROOT}/helper/packaging/macos/${PRODUCT_BUNDLE_IDENTIFIER}.Service.plist" "${contents}/Library/LaunchAgents/"
 

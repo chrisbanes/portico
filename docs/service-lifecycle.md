@@ -224,9 +224,12 @@ choice survives relaunches until Turn On, which repeats the cutover. It is
 separate from Launch at Login, which only opens the app. Quitting the app
 changes nothing: the service and its Portals keep running.
 
-The `Service cutover` workflow registers and unregisters the Dev service of a
-Debug build with the real `SMAppService`, on GitHub's macOS 26 runner. macOS 27
-is untested.
+The `Service registration` job of the `Service cutover` workflow is the proof
+for a Debug build: it registers, quits and unregisters with the real
+`SMAppService` on GitHub's macOS 26 runner. Treat Debug registration as working
+only while that job passes. In its first run macOS accepted and enabled the
+registration, but launchd could not start the service (`spawn failed`, exit 78)
+for a reason not yet known. A Developer ID build and macOS 27 are untested.
 
 **Updates.** A service that is already registered keeps running its old
 executable after the app is updated. Turning it off and on starts the new one;

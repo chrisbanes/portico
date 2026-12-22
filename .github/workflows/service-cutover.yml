@@ -81,6 +81,7 @@ jobs:
           root="$HOME/Library/Application Support/Portico Dev"
           mkdir -p "$RUNNER_TEMP/logs"
           app_pid=""
+          started=$(date +%s)
           job_loaded() { launchctl print "$job" >/dev/null 2>&1; }
           job_unloaded() { ! job_loaded; }
           service_pid() { launchctl print "$job" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3 }'; }
@@ -88,10 +89,36 @@ jobs:
           exited() { ! kill -0 "$1" 2>/dev/null; }
           fail() {
             echo "FAIL: $*"
-            # Never the whole job: launchctl prints its environment too.
-            launchctl print "$job" 2>&1 | grep -E 'state =|pid =|runs =|last exit code' || echo "job not loaded"
-            sudo sfltool dumpbtm 2>/dev/null | grep -E "Identifier:.*$bundle|Disposition:.*" | grep -B1 "$bundle" || true
+            diagnose || true
             exit 1
+          }
+          # Enough to tell "launchd refused to start it" from "it ran and exited".
+          diagnose() {
+            set +e
+            echo "--- launchd job"
+            # Never its environment.
+            launchctl print "$job" 2>&1 | sed '/environment = {/,/}/d' |
+              grep -iE 'state =|pid =|runs =|exit|reason|error|spawn|program|path =|bundle|properties|constraint|lwcr' ||
+              echo "job not loaded"
+            echo "--- background items"
+            sudo sfltool dumpbtm 2>/dev/null | grep -E "Identifier:.*$bundle|Disposition:.*" | grep -B1 "$bundle"
+            for code in "$app" "$service"; do
+              echo "--- signature of $code"
+              codesign --display --verbose=4 --requirements - "$code" 2>&1
+              codesign --verify --strict --verbose=2 "$code" 2>&1
+              echo "codesign --verify exit $?"
+            done
+            echo "--- system log"
+            sudo /usr/bin/log show --start "@$started" --info --style compact --predicate "
+              (process IN {'launchd', 'smd', 'backgroundtaskmanagementd', 'amfid', 'taskgated', 'syspolicyd', 'xpcproxy'}
+                OR (process == 'kernel' AND eventMessage CONTAINS 'AMFI'))
+              AND (subsystem CONTAINS '$bundle' OR category CONTAINS '$bundle'
+                OR eventMessage CONTAINS '$bundle' OR eventMessage CONTAINS 'portico-service')" 2>&1 |
+              grep -v '^Timestamp' | tail -n 300 | grep . || echo "no matching log lines"
+            echo "--- the service run directly"
+            # An unknown variant exits 2 before any state root is touched.
+            "$service" --variant none 2>&1
+            echo "exit $? (2 means it can run)"
           }
           wait_for() {
             local what=$1 deadline=$((SECONDS + 60))

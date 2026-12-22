@@ -106,6 +106,12 @@ for info in "$debug_info" "$release_info"; do
     echo "$agent does not start the embedded service" >&2
     exit 1
   }
+  signature="$(codesign --display --verbose=4 "$contents/Helpers/portico-service" 2>&1)"
+  if ! grep -Fxq "Identifier=${agent%.plist}" <<<"$signature" || grep -Fq linker-signed <<<"$signature"; then
+    echo "The service in $contents must be signed as ${agent%.plist}, not by the linker" >&2
+    exit 1
+  fi
+  codesign --verify --deep --strict "$(dirname -- "$contents")"
 done
 if ! awk '/^[[:space:]]*ASSETCATALOG_COMPILER_APPICON_NAME[[:space:]]*=[[:space:]]*AppIcon$/ { found = 1 } END { exit !found }' <<<"$app_settings"; then
   echo "Portico must compile the AppIcon layered icon" >&2

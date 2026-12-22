@@ -68,6 +68,10 @@ for binary in "$app_executable" "$service_path"; do
   }
 done
 
+codesign --display --verbose=4 "$service_path" 2>&1 | grep -x 'Identifier=dev.chrisbanes.Portico.Service' >/dev/null || {
+  echo "The embedded service has the wrong signing identifier" >&2
+  exit 1
+}
 codesign --verify --deep --strict --verbose=2 "$app_path"
 spctl --assess --type execute --verbose=4 "$app_path"
 
