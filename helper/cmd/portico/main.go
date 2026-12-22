@@ -39,7 +39,8 @@ commands:
 
 flags:
   --json          print one JSON document
-  --wait          start, stop, edit, remove: wait for the runtime to follow
+  --wait          start, stop, remove: wait for the runtime to follow
+                  edit: confirm only the saved destination
   --yes           remove: do not ask for confirmation
   --variant       production (default), dev or test
   --runtime-dir   test variant only: absolute directory of the management endpoint

@@ -369,6 +369,9 @@ func TestWait(t *testing.T) {
 	connecting := with(func(p *service.PortalSnapshot) { p.Connection.State = portal.StateConnecting })
 	awaiting := with(func(p *service.PortalSnapshot) { p.Connection.State = portal.StateAwaitingApproval })
 	failed := with(func(p *service.PortalSnapshot) { p.Problem = service.ProblemStartFailed })
+	closeFailed := stopped
+	closeFailed.DesiredState = portal.DesiredStateEnabled
+	closeFailed.Problem = service.ProblemCloseFailed
 	moved := with(func(p *service.PortalSnapshot) { p.Destination.Port = 8080 })
 	removing := with(func(p *service.PortalSnapshot) { p.Lifecycle = installation.LifecyclePendingRemoval })
 	removalFailed := removing
@@ -383,6 +386,7 @@ func TestWait(t *testing.T) {
 	}{
 		// Revision 7 predates the acceptance and must be ignored.
 		{"start web", []service.Snapshot{snapshot(7, awaiting), snapshot(8, connecting), snapshot(8, web())}, ""},
+		{"start web", []service.Snapshot{snapshot(8, closeFailed), snapshot(8, web())}, ""},
 		{"start web", []service.Snapshot{snapshot(8, awaiting)}, "awaitingApproval"},
 		{"start web", []service.Snapshot{snapshot(8, failed)}, "startFailed"},
 		{"start web", []service.Snapshot{snapshot(9, stopped)}, "superseded"},

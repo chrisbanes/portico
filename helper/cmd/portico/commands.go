@@ -307,7 +307,8 @@ func (s *session) settled(snap service.Snapshot, portalID string) (bool, string)
 			current = p.Connection.State
 		}
 		switch {
-		case p.Problem != "":
+		// An earlier stop can leave closeFailed until the runtime follows.
+		case p.Problem == service.ProblemStartFailed:
 			failed = true
 		case current == portal.StateOnline:
 			return true, ""
