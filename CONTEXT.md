@@ -52,9 +52,14 @@ The one configured Local App or Remote App to which a Portal forwards requests.
 An HTTP or HTTPS service reached through the Mac network that a Portal makes
 available to its tailnet. A Remote App is configured by scheme, host, and port.
 
+**Background Service**:
+The per-user process that owns Portico's saved state and runs its Portals. The
+app is one of its clients, and quitting the app does not stop it.
+_Avoid_: Helper, daemon, server
+
 **Enabled Portal**:
-A Portal whose desired state is to remain connected whenever Portico is
-running.
+A Portal whose desired state is to remain connected whenever the Background
+Service is running, whether or not the app is open.
 _Avoid_: Active Portal, automatic Portal
 
 **Stopped Portal**:

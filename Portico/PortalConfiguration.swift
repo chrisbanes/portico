@@ -43,26 +43,20 @@ enum PortalDestination: Codable, Equatable {
         case host
     }
 
+    /// The service already validated what it sends. Refusing one destination
+    /// here would hide every Portal, so only user input is validated.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let allKeys = try decoder.container(keyedBy: DynamicCodingKey.self)
-        let keys = Set(allKeys.allKeys.map(\.stringValue))
         let kind = try container.decode(String.self, forKey: .kind)
         switch kind {
         case "localApp":
-            guard keys == ["kind", "port"],
-                  let destination = Self(localAppPort: try container.decode(UInt16.self, forKey: .port))
-            else { throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Invalid Local App destination.") }
-            self = destination
+            self = .localApp(port: try container.decode(UInt16.self, forKey: .port))
         case "remoteApp":
-            guard keys == ["kind", "scheme", "host", "port"],
-                  let destination = Self(
-                    remoteAppScheme: try container.decode(RemoteAppScheme.self, forKey: .scheme),
-                    host: try container.decode(String.self, forKey: .host),
-                    port: try container.decode(UInt16.self, forKey: .port)
-                  )
-            else { throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Invalid Remote App destination.") }
-            self = destination
+            self = .remoteApp(
+                scheme: try container.decode(RemoteAppScheme.self, forKey: .scheme),
+                host: try container.decode(String.self, forKey: .host),
+                port: try container.decode(UInt16.self, forKey: .port)
+            )
         default:
             throw DecodingError.dataCorruptedError(forKey: .kind, in: container, debugDescription: "Unknown Portal destination kind.")
         }
@@ -131,13 +125,6 @@ enum PortalDestination: Codable, Equatable {
 
 }
 
-private struct DynamicCodingKey: CodingKey {
-    let stringValue: String
-    init?(stringValue: String) { self.stringValue = stringValue }
-    let intValue: Int? = nil
-    init?(intValue: Int) { return nil }
-}
-
 private func isValidDNSLabel<Bytes: BidirectionalCollection>(_ bytes: Bytes) -> Bool where Bytes.Element == UInt8 {
     guard (1...63).contains(bytes.count),
           let first = bytes.first,
@@ -151,103 +138,15 @@ private func isLowercaseAlphanumeric(_ byte: UInt8) -> Bool {
     (48...57).contains(byte) || (97...122).contains(byte)
 }
 
-struct PortalConfiguration: Codable, Equatable {
-    let id: UUID
-    let name: String
-    var destination: PortalDestination
-    var publicAccess: PortalPublicAccess
-    let createdAt: Date
-    var desiredState: PortalDesiredState = .enabled
-    var lifecycle: PortalLifecycle = .active
-    var removalAssignedName: String?
-
-    init(
-        id: UUID,
-        name: String,
-        destination: PortalDestination,
-        createdAt: Date,
-        desiredState: PortalDesiredState = .enabled,
-        lifecycle: PortalLifecycle = .active,
-        removalAssignedName: String? = nil,
-        publicAccess: PortalPublicAccess = .private
-    ) {
-        self.id = id
-        self.name = name
-        self.destination = destination
-        self.publicAccess = publicAccess
-        self.createdAt = createdAt
-        self.desiredState = desiredState
-        self.lifecycle = lifecycle
-        self.removalAssignedName = removalAssignedName
-    }
-
-    var localAppPort: UInt16? { destination.localAppPort }
-}
-
 enum PortalDesiredState: String, Codable, Equatable {
     case enabled
     case stopped
-}
-
-extension PortalConfiguration {
-    private enum CodingKeys: String, CodingKey {
-        case id
-        case name
-        case destination
-        case publicAccess
-        case createdAt
-        case desiredState
-        case lifecycle
-        case removalAssignedName
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        name = try container.decode(String.self, forKey: .name)
-        destination = try container.decode(PortalDestination.self, forKey: .destination)
-        publicAccess = try container.decode(PortalPublicAccess.self, forKey: .publicAccess)
-        createdAt = try container.decode(Date.self, forKey: .createdAt)
-        desiredState = try container.decode(PortalDesiredState.self, forKey: .desiredState)
-        lifecycle = try container.decode(PortalLifecycle.self, forKey: .lifecycle)
-        if lifecycle == .pendingRemoval {
-            removalAssignedName = try container.decodeIfPresent(String.self, forKey: .removalAssignedName)
-        } else {
-            guard !container.contains(.removalAssignedName) else {
-                throw DecodingError.dataCorruptedError(
-                    forKey: .removalAssignedName,
-                    in: container,
-                    debugDescription: "Only removing Portals may retain an assigned name."
-                )
-            }
-            removalAssignedName = nil
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(id, forKey: .id)
-        try container.encode(name, forKey: .name)
-        try container.encode(destination, forKey: .destination)
-        try container.encode(publicAccess, forKey: .publicAccess)
-        try container.encode(createdAt, forKey: .createdAt)
-        try container.encode(desiredState, forKey: .desiredState)
-        try container.encode(lifecycle, forKey: .lifecycle)
-        if lifecycle == .pendingRemoval {
-            try container.encodeIfPresent(removalAssignedName, forKey: .removalAssignedName)
-        }
-    }
 }
 
 enum PortalLifecycle: String, Codable, Equatable {
     case active
     case pendingTailnetRejection
     case pendingRemoval
-}
-
-struct TailnetBinding: Codable, Equatable {
-    let name: String
-    var magicDNSSuffix: String
 }
 
 enum InstallationAlertKind: String, Codable, Equatable {
@@ -276,76 +175,6 @@ enum LaunchAtLoginOfferState: String, Codable, Equatable {
     case declined
     case accepted
 }
-
-struct InstallationRecord: Codable, Equatable {
-    static let currentVersion = 5
-
-    let version: Int
-    var tailnetBinding: TailnetBinding?
-    var portals: [PortalConfiguration]
-    var alerts: [InstallationAlert]
-    var operationalLogging: OperationalLoggingPreference
-    var launchAtLoginOffer: LaunchAtLoginOfferState
-
-    init(
-        tailnetBinding: TailnetBinding? = nil,
-        portals: [PortalConfiguration] = [],
-        alerts: [InstallationAlert] = [],
-        operationalLogging: OperationalLoggingPreference = .undecided,
-        launchAtLoginOffer: LaunchAtLoginOfferState = .notOffered
-    ) {
-        version = Self.currentVersion
-        self.tailnetBinding = tailnetBinding
-        self.portals = portals
-        self.alerts = alerts
-        self.operationalLogging = operationalLogging
-        self.launchAtLoginOffer = launchAtLoginOffer
-    }
-}
-
-extension InstallationRecord {
-    func validateCurrentRecord() throws {
-        guard Set(portals.map(\.id)).count == portals.count else {
-            throw PortalStoreError.invalidInstallation
-        }
-        for portal in portals {
-            guard isValidDNSLabel(portal.name.utf8),
-                  portal.lifecycle != .pendingRemoval || portal.removalAssignedName.map({ isValidDNSLabel($0.utf8) }) != false,
-                  portal.publicAccess != .public || portal.destination.isLocalApp
-            else {
-                throw PortalStoreError.invalidInstallation
-            }
-        }
-        guard tailnetBinding != nil || !portals.contains(where: { $0.lifecycle == .pendingTailnetRejection }) else {
-            throw PortalStoreError.invalidInstallation
-        }
-        if let tailnetBinding {
-            guard !tailnetBinding.name.isEmpty,
-                  isValidMagicDNSSuffix(tailnetBinding.magicDNSSuffix)
-            else {
-                throw PortalStoreError.invalidInstallation
-            }
-        }
-        guard Set(alerts.map(\.id)).count == alerts.count else {
-            throw PortalStoreError.invalidInstallation
-        }
-        for alert in alerts {
-            guard isValidDNSLabel(alert.portalName.utf8),
-                  alert.assignedName.map({ isValidDNSLabel($0.utf8) }) != false,
-                  alert.expectedMagicDNSSuffix.map(isValidMagicDNSSuffix) != false,
-                  alert.rejectedMagicDNSSuffix.map(isValidMagicDNSSuffix) != false
-            else {
-                throw PortalStoreError.invalidInstallation
-            }
-        }
-    }
-}
-
-private func isValidMagicDNSSuffix(_ suffix: String) -> Bool {
-    suffix.hasSuffix(".ts.net")
-        && suffix.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { isValidDNSLabel($0.utf8) }
-}
-
 
 enum PortalValidationError: Error, Equatable {
     case invalidName

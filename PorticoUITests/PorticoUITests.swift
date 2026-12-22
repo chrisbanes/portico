@@ -1,794 +1,294 @@
-import Foundation
+import AppKit
 import XCTest
 
+/// Only what needs a real window server: activation, scenes, keyboard, focus
+/// and native dialogs. State matrices are in PorticoTests and the Go tests.
 final class PorticoUITests: XCTestCase {
-    func testFirstRunGuidanceAndLoggingGate() {
-        let app = launch(scenario: "first-run")
-
-        let overview = app.descendants(matching: .any)["management-overview"]
-        XCTAssertTrue(overview.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(app.staticTexts["overview-helper-state"].exists)
-        XCTAssertTrue(app.staticTexts["overview-tailnet"].exists)
+    func testNativeLaunchWindowAndMenuRouting() {
+        var app = launch(scenario: "first-run")
+        XCTAssertTrue(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(app.descendants(matching: .any)["overview-first-portal-guidance"].exists)
         XCTAssertFalse(app.buttons["overview-add-portal"].isEnabled)
-        XCTAssertTrue(app.buttons["overview-logging-enabled"].exists)
-        XCTAssertTrue(app.buttons["overview-logging-disabled"].exists)
-
         app.buttons["overview-logging-enabled"].click()
         XCTAssertTrue(app.staticTexts["Connect Your Tailnet"].waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(
-            app.staticTexts["overview-first-portal-authentication-guidance"].waitForExistence(timeout: 3),
-            app.debugDescription
-        )
         XCTAssertTrue(app.buttons["overview-add-portal"].isEnabled)
-        let emptyStateAddPortal = app.buttons["overview-empty-add-portal"]
-        XCTAssertTrue(emptyStateAddPortal.waitForExistence(timeout: 3), app.debugDescription)
-        emptyStateAddPortal.click()
-        XCTAssertTrue(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["add-portal-next"].isEnabled)
-        XCTAssertFalse(app.buttons["add-portal"].exists)
 
-        app.buttons["add-portal-cancel"].click()
-        XCTAssertFalse(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 1))
+        app = launch(scenario: "service-unavailable")
+        XCTAssertFalse(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 2))
         openMenuBarExtra(app)
-        XCTAssertFalse(app.descendants(matching: .any)["add-portal-sheet"].exists)
-        XCTAssertFalse(app.buttons["add-portal"].exists)
-    }
+        let attention = app.buttons["compact-attention"]
+        XCTAssertTrue(attention.waitForExistence(timeout: 5), app.debugDescription)
+        attention.click()
+        let serviceState = app.staticTexts["overview-service-state"]
+        XCTAssertTrue(waitForValue("Service unavailable", element: serviceState, timeout: 3), app.debugDescription)
+        app.buttons["overview-retry-service"].click()
+        XCTAssertTrue(app.buttons["overview-retry-service"].waitForNonExistence(timeout: 3), app.debugDescription)
 
-    func testOverviewToolbarOpensTheSameAddPortalSheet() {
-        let app = launch(scenario: "first-run")
-
-        let overview = app.descendants(matching: .any)["management-overview"]
-        XCTAssertTrue(overview.waitForExistence(timeout: 3), app.debugDescription)
-        app.buttons["overview-logging-enabled"].click()
-        XCTAssertTrue(app.staticTexts["Connect Your Tailnet"].waitForExistence(timeout: 3))
-        app.buttons["overview-add-portal"].click()
-        XCTAssertTrue(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 3))
-        app.buttons["add-portal-next"].click()
-        let portalName = app.textFields["portal-name-field"]
-        XCTAssertTrue(portalName.waitForExistence(timeout: 3), app.debugDescription)
-        portalName.click()
-        portalName.typeText("overview-test")
-        let localAppPort = app.textFields["local-app-port-field"]
-        localAppPort.click()
-        localAppPort.typeKey("a", modifierFlags: .command)
-        localAppPort.typeText("8080")
-        XCTAssertTrue(app.buttons["add-portal"].isEnabled)
-        app.typeKey(.escape, modifierFlags: [])
-        XCTAssertFalse(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 1))
-        app.buttons["overview-add-portal"].click()
-        app.buttons["add-portal-next"].click()
-        XCTAssertTrue(app.textFields["portal-name-field"].waitForExistence(timeout: 3))
-        XCTAssertEqual(app.textFields["portal-name-field"].value as? String, "")
-        XCTAssertEqual(app.textFields["local-app-port-field"].value as? String, "")
-    }
-
-    func testCorruptInstallationShowsPersistenceFailureWithoutStartingHelper() {
-        let root = makeRoot()
-        let app = launch(scenario: "corrupt-installation", root: root)
-
-        openMenuBarExtra(app)
-        XCTAssertTrue(waitForText(
-            "Saved configuration unavailable",
-            element: app.descendants(matching: .any)["helper-state"],
-            timeout: 3
-        ))
-        XCTAssertFalse(app.descendants(matching: .any)["helper-state"].label.contains("Connecting"))
-        app.buttons["compact-attention"].click()
-        XCTAssertTrue(
-            waitForText(
-                "Saved Portal configuration could not be loaded.",
-                element: app.staticTexts["overview-message"],
-                timeout: 3
-            ),
-            app.debugDescription
-        )
-        XCTAssertFalse(app.buttons["overview-retry-helper"].exists)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: "\(root)/helper-started"))
-    }
-
-    func testManagementSidebarOrdersAndSelectsActivePortals() {
-        let app = launch(scenario: "management")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-
-        XCTAssertTrue(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 3))
-        let firstPortal = app.buttons["management-sidebar-portal-first-portal"]
-        let secondPortal = app.buttons["management-sidebar-portal-second-portal"]
-        XCTAssertTrue(firstPortal.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(secondPortal.waitForExistence(timeout: 3), app.debugDescription)
-        let overview = app.descendants(matching: .any)["management-sidebar-overview"]
-        XCTAssertTrue(overview.exists)
-        XCTAssertLessThan(overview.frame.minY, firstPortal.frame.minY)
-        XCTAssertLessThan(firstPortal.frame.minY, secondPortal.frame.minY)
-        XCTAssertTrue(firstPortal.label.contains("Online"))
-        XCTAssertTrue(secondPortal.label.contains("Connecting"))
-
-        app.descendants(matching: .any)["management-sidebar-settings"].click()
-        XCTAssertTrue(app.radioButtons["Allow operational-support logging"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.buttons["overview-add-portal"].exists)
-        app.descendants(matching: .any)["management-sidebar-overview"].click()
-        XCTAssertTrue(app.buttons["overview-add-portal"].waitForExistence(timeout: 3))
-
-        firstPortal.click()
-        XCTAssertTrue(waitForValue("first-portal", element: app.staticTexts["selected-portal-name"], timeout: 3))
-        secondPortal.click()
-        XCTAssertTrue(waitForValue("second-portal", element: app.staticTexts["selected-portal-name"], timeout: 3))
-
-        app.buttons["overview-add-portal"].click()
-        XCTAssertTrue(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 3))
-        app.buttons["add-portal-cancel"].click()
-        XCTAssertFalse(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 1))
-    }
-
-    func testManagementSidebarRetainsDurablePortalRecords() {
-        let app = launch(scenario: "durable-management")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-
-        XCTAssertTrue(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 3))
-        let active = app.buttons["management-sidebar-portal-durable-active"]
-        let removing = app.buttons["management-sidebar-portal-durable-removing"]
-        let rejected = app.buttons["management-sidebar-portal-durable-rejected"]
-        XCTAssertTrue(active.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(removing.exists, app.debugDescription)
-        XCTAssertTrue(rejected.exists, app.debugDescription)
-        XCTAssertLessThan(active.frame.minY, removing.frame.minY)
-        XCTAssertLessThan(removing.frame.minY, rejected.frame.minY)
-        XCTAssertTrue(removing.label.contains("Removing"))
-        XCTAssertTrue(rejected.label.contains("Cleanup in progress"))
-
-        active.click()
-        XCTAssertTrue(waitForValue("durable-active", element: app.staticTexts["selected-portal-name"], timeout: 3))
-        removing.click()
-        XCTAssertTrue(app.descendants(matching: .any)["removing-portal"].waitForExistence(timeout: 3))
-        rejected.click()
-        XCTAssertTrue(
-            waitForText(
-                "Removing durable-rejected from a different tailnet.",
-                element: app.staticTexts["pending-portal-detail"],
-                timeout: 3
-            )
-        )
-    }
-
-    func testSelectedPortalDetailShowsFactsAndSafeURLActions() {
-        var app = launch(scenario: "online")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        XCTAssertTrue(waitForValue("portal-one", element: app.staticTexts["selected-portal-name"], timeout: 3))
-        XCTAssertTrue(app.staticTexts["selected-assigned-name"].exists)
-        XCTAssertTrue(app.staticTexts["selected-desired-state"].exists)
-        XCTAssertTrue(app.staticTexts["selected-tailscale-state"].exists)
-        XCTAssertTrue(app.staticTexts["selected-local-app-state"].exists)
-        let currentURL = app.staticTexts["selected-portal-url"]
-        XCTAssertTrue(waitForText("https://portal-one-1.example.ts.net", element: currentURL, timeout: 3))
-        XCTAssertTrue(app.staticTexts["selected-addresses"].exists)
-        XCTAssertTrue(app.buttons["selected-copy-portal-url"].isEnabled)
-        XCTAssertTrue(app.buttons["selected-open-portal-url"].isEnabled)
-
-        app = launch(scenario: "stale")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        let staleURL = app.staticTexts["selected-portal-url"]
-        XCTAssertTrue(staleURL.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Portal URL — Last Known"].exists)
-        XCTAssertTrue(app.buttons["selected-copy-portal-url"].isEnabled)
-        XCTAssertFalse(app.buttons["selected-open-portal-url"].isEnabled)
-
-        app = launch(scenario: "authenticating")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        XCTAssertTrue(app.buttons["selected-authenticate"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["selected-authenticate"].isEnabled)
-        XCTAssertTrue(app.staticTexts["selected-authentication-guidance"].exists)
-        XCTAssertFalse(app.buttons["selected-open-portal-url"].isEnabled)
-
-        app = launch(scenario: "stale-authenticating")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        XCTAssertTrue(waitForValue(
-            "Authentication required — Last Known",
-            element: app.staticTexts["selected-tailscale-state"],
-            timeout: 3
-        ))
-        XCTAssertTrue(app.buttons["selected-authenticate"].exists)
-        XCTAssertFalse(app.buttons["selected-authenticate"].isEnabled)
-        XCTAssertFalse(app.staticTexts["selected-authentication-guidance"].exists)
-
-        app = launch(scenario: "awaiting-approval")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        XCTAssertTrue(waitForValue("Awaiting approval", element: app.staticTexts["selected-tailscale-state"], timeout: 3))
-        XCTAssertFalse(app.buttons["selected-authenticate"].exists)
-        XCTAssertFalse(app.buttons["selected-open-portal-url"].isEnabled)
-
-        app = launch(scenario: "terminal-failure")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        let unavailablePortal = app.buttons["management-sidebar-portal-portal-one"]
-        XCTAssertTrue(unavailablePortal.waitForExistence(timeout: 3))
-        unavailablePortal.click()
-        XCTAssertFalse(app.buttons["selected-authenticate"].exists)
-        XCTAssertFalse(app.buttons["selected-open-portal-url"].exists)
-    }
-
-    func testSelectedPortalPublicAccessContract() {
-        let app = launch(scenario: "public-access")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-
-        let publicAccess = app.staticTexts["selected-public-access-state"]
-        XCTAssertTrue(publicAccess.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertEqual(publicAccess.label, "Public Access")
-        XCTAssertTrue(waitForValue("Public — Off", element: publicAccess, timeout: 3), app.debugDescription)
-        XCTAssertFalse(app.buttons["selected-edit-destination-remote"].isEnabled)
-        let localPort = app.textFields["selected-edit-local-app-port"]
-        XCTAssertTrue(localPort.waitForExistence(timeout: 3), app.debugDescription)
-        localPort.click()
-        localPort.typeKey("a", modifierFlags: .command)
-        localPort.typeText("8081")
-        XCTAssertTrue(app.buttons["selected-update-destination"].isEnabled)
-        app.buttons["selected-update-destination"].click()
-        XCTAssertTrue(waitForValue("8081", element: localPort, timeout: 3), app.debugDescription)
-    }
-
-    func testSelectedPortalDetailDailyActionsAndIsolation() {
-        let app = launch(scenario: "management")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-
-        app.buttons["management-sidebar-portal-first-portal"].click()
-        XCTAssertTrue(waitForValue("Enabled", element: app.staticTexts["selected-desired-state"], timeout: 3))
-        app.buttons["selected-edit-destination-remote"].click()
-        XCTAssertTrue(app.textFields["selected-edit-remote-app-host"].waitForExistence(timeout: 3))
-        let startStop = app.buttons["selected-start-stop"]
-        startStop.click()
-        XCTAssertTrue(waitForValue("Stopped", element: app.staticTexts["selected-desired-state"], timeout: 3))
-        let focusedStartStop = app.buttons.matching(
-            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", "selected-start-stop")
-        ).firstMatch
-        XCTAssertTrue(focusedStartStop.waitForExistence(timeout: 3), app.debugDescription)
-        app.typeKey(.space, modifierFlags: [])
-        XCTAssertTrue(waitForValue("Enabled", element: app.staticTexts["selected-desired-state"], timeout: 3))
-
-        app.buttons["management-sidebar-portal-second-portal"].click()
-        XCTAssertTrue(waitForValue("Enabled", element: app.staticTexts["selected-desired-state"], timeout: 3))
-        XCTAssertTrue(app.textFields["selected-edit-local-app-port"].waitForExistence(timeout: 3))
-        XCTAssertTrue(waitForValue("Connecting", element: app.staticTexts["selected-tailscale-state"], timeout: 3))
-        XCTAssertFalse(app.buttons["selected-authenticate"].exists)
-        XCTAssertFalse(app.buttons["selected-open-portal-url"].isEnabled)
-
-        app.buttons["management-sidebar-portal-first-portal"].click()
-        let port = app.textFields["selected-edit-local-app-port"]
-        XCTAssertTrue(port.waitForExistence(timeout: 3))
-        port.click()
-        port.typeKey("a", modifierFlags: .command)
-        port.typeText("8081")
-        XCTAssertTrue(app.buttons["selected-update-destination"].isEnabled)
-        app.buttons["selected-update-destination"].click()
-        XCTAssertTrue(app.buttons["selected-portal-diagnostics"].isEnabled)
-        app.buttons["selected-portal-diagnostics"].click()
-        XCTAssertTrue(app.staticTexts["diagnostics-heading"].waitForExistence(timeout: 3))
-    }
-
-    func testSelectedPortalDetailShowsDestinationValidationErrors() {
-        let app = launch(scenario: "management")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-first-portal"].click()
-
-        let port = app.textFields["selected-edit-local-app-port"]
-        XCTAssertTrue(port.waitForExistence(timeout: 3), app.debugDescription)
-        port.click()
-        port.typeKey("a", modifierFlags: .command)
-        port.typeText("0")
-        port.typeKey(.return, modifierFlags: [])
-
-        XCTAssertTrue(
-            waitForText(
-                "Enter valid destination details.",
-                element: app.staticTexts["selected-portal-message"],
-                timeout: 3
-            ),
-            app.debugDescription
-        )
-    }
-
-    func testSelectedPortalDetailTracksDestinationChangesFromManagementWindow() {
-        let app = launch(scenario: "management")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-first-portal"].click()
-
-        let selectedPort = app.textFields["selected-edit-local-app-port"]
-        XCTAssertTrue(waitForValue("8080", element: selectedPort, timeout: 3), app.debugDescription)
-
-        selectedPort.click()
-        selectedPort.typeKey("a", modifierFlags: .command)
-        selectedPort.typeText("8081")
-        app.buttons["selected-update-destination"].click()
-
-        XCTAssertTrue(waitForValue("8081", element: selectedPort, timeout: 3), app.debugDescription)
-        XCTAssertFalse(app.buttons["selected-update-destination"].isEnabled)
-    }
-
-    func testAddPortalSheetPreservesDiscoveryAndDiscardsOnlyUncommittedDrafts() {
-        let root = makeRoot()
-        let app = launch(scenario: "creation", root: root)
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        XCTAssertTrue(app.staticTexts["Connect Your Tailnet"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["overview-add-portal"].waitForExistence(timeout: 3))
-        app.buttons["overview-add-portal"].click()
-        XCTAssertTrue(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 3))
-
-        app.buttons["refresh-local-apps"].click()
-        let candidate = app.buttons["local-app-9342"]
-        XCTAssertTrue(candidate.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(candidate.label.contains("localhost:9342"))
-        XCTAssertFalse(candidate.label.contains("9,342"))
-        candidate.click()
-        XCTAssertTrue(waitForValue("detected-portal", element: app.textFields["portal-name-field"], timeout: 3))
-        XCTAssertTrue(waitForValue("9342", element: app.textFields["local-app-port-field"], timeout: 3))
-
-        let portalName = app.textFields["portal-name-field"]
-        portalName.click()
-        portalName.typeKey("a", modifierFlags: .command)
-        portalName.typeText("Invalid Name")
-        portalName.typeKey(.return, modifierFlags: [])
-        XCTAssertEqual(portalName.value(forKey: "hasKeyboardFocus") as? Bool, true)
-        let localPort = app.textFields["local-app-port-field"]
-        portalName.typeKey("a", modifierFlags: .command)
-        portalName.typeText("manual-portal")
-        localPort.click()
-        localPort.typeKey("a", modifierFlags: .command)
-        localPort.typeText("0")
-        localPort.typeKey(.return, modifierFlags: [])
-        XCTAssertEqual(localPort.value(forKey: "hasKeyboardFocus") as? Bool, true)
-
-        app.typeKey(.escape, modifierFlags: [])
-        XCTAssertFalse(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 1))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: "\(root)/helper-enrollment.txt"))
-
-        app.buttons["overview-add-portal"].click()
-        app.buttons["add-portal-next"].click()
-        XCTAssertTrue(app.textFields["portal-name-field"].waitForExistence(timeout: 3))
-        XCTAssertEqual(app.textFields["portal-name-field"].value as? String, "")
-        XCTAssertEqual(app.textFields["local-app-port-field"].value as? String, "")
-        app.buttons["add-portal-back"].click()
-        app.buttons["refresh-local-apps"].click()
-        XCTAssertTrue(candidate.waitForExistence(timeout: 3))
-        candidate.click()
-        portalName.click()
-        portalName.typeKey("a", modifierFlags: .command)
-        portalName.typeText("manual-portal")
-        localPort.click()
-        localPort.typeKey("a", modifierFlags: .command)
-        localPort.typeText("4321")
-        app.buttons["add-portal"].click()
-
-        XCTAssertFalse(app.descendants(matching: .any)["add-portal-sheet"].waitForExistence(timeout: 3))
-        XCTAssertTrue(waitForValue("manual-portal", element: app.staticTexts["selected-portal-name"], timeout: 3))
-        XCTAssertTrue(app.staticTexts["selected-authentication-guidance"].waitForExistence(timeout: 3))
-        let authenticate = app.buttons["selected-authenticate"]
-        XCTAssertTrue(authenticate.isEnabled)
-        let focusedAuthenticate = app.buttons.matching(
-            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", "selected-authenticate")
-        ).firstMatch
-        XCTAssertTrue(focusedAuthenticate.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(authenticate.isHittable, app.debugDescription)
-        app.descendants(matching: .any)["management-sidebar-overview"].click()
-        app.buttons["management-sidebar-portal-manual-portal"].click()
-        XCTAssertFalse(focusedAuthenticate.waitForExistence(timeout: 1), app.debugDescription)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: "\(root)/helper-enrollment.txt"))
-    }
-
-    func testOpenPorticoRaisesTheManagementWindowAndClosingItKeepsTheMenuBarAppRunning() {
-        let app = launch(scenario: "online")
-
+        app = launch(scenario: "online")
         openMenuBarExtra(app)
         app.buttons["open-portico"].click()
         let overview = app.descendants(matching: .any)["management-overview"]
         XCTAssertTrue(overview.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertFalse(app.descendants(matching: .any)["overview-first-portal-guidance"].exists)
-        let managementWindows = app.windows.matching(NSPredicate(format: "identifier == %@", "management"))
-        XCTAssertEqual(managementWindows.count, 1, app.debugDescription)
-        let focusedManagementWindow = app.windows.matching(
-            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", "management")
-        )
-        XCTAssertTrue(focusedManagementWindow.firstMatch.waitForExistence(timeout: 3), app.debugDescription)
-
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        XCTAssertTrue(overview.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertEqual(managementWindows.count, 1, app.debugDescription)
-        XCTAssertTrue(focusedManagementWindow.firstMatch.waitForExistence(timeout: 3), app.debugDescription)
+        assertOneFocusedManagementWindow(app)
+        app.descendants(matching: .any)["management-sidebar-settings"].click()
+        XCTAssertTrue(app.staticTexts["settings-heading"].waitForExistence(timeout: 3))
+        app.descendants(matching: .any)["management-sidebar-overview"].click()
+        XCTAssertTrue(app.buttons["overview-add-portal"].waitForExistence(timeout: 3))
 
         app.typeKey("w", modifierFlags: .command)
-        XCTAssertFalse(overview.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertFalse(managementWindows.firstMatch.exists)
+        XCTAssertTrue(overview.waitForNonExistence(timeout: 3), app.debugDescription)
         openMenuBarExtra(app)
-        XCTAssertTrue(app.statusItems.firstMatch.exists)
-    }
-
-    func testOnlyFreshInstallationAutoOpensOverviewAndPersistenceFailureIsSanitized() {
-        var app = launch(scenario: "first-run")
-        XCTAssertTrue(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 3))
-        app.terminate()
-        XCTAssertTrue(app.wait(for: .notRunning, timeout: 5))
-
-        app = launch(scenario: "creation")
-        XCTAssertFalse(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 2))
-        app.terminate()
-        XCTAssertTrue(app.wait(for: .notRunning, timeout: 5))
-
-        app = launch(scenario: "migrated")
-        XCTAssertFalse(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 2))
-        app.terminate()
-        XCTAssertTrue(app.wait(for: .notRunning, timeout: 5))
-
-        app = launch(scenario: "initial-save-failure")
-        XCTAssertFalse(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 2))
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["compact-attention"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.staticTexts["Saved Portal configuration could not be loaded."].exists)
-        app.buttons["compact-attention"].click()
-        XCTAssertTrue(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 3))
-    }
-
-    func testCompactAttentionRoutesConfiguredPersistenceFailureToOverviewMessage() {
-        let app = launch(scenario: "configured-message")
-        XCTAssertFalse(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 2))
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["compact-attention"].waitForExistence(timeout: 3))
-        app.buttons["compact-attention"].click()
-        XCTAssertTrue(
-            waitForText(
-                "Saved Portal configuration could not be loaded.",
-                element: app.staticTexts["overview-message"],
-                timeout: 3
-            ),
-            app.debugDescription
-        )
-        XCTAssertFalse(app.staticTexts["No Portals"].exists)
-    }
-
-    func testCompactMenuPortalActionMatrix() {
-        var app = launch(scenario: "online")
-        openMenuBarExtra(app)
-
-        let openPortalURL = app.buttons["compact-open-portal-url"]
-        XCTAssertTrue(openPortalURL.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(openPortalURL.isEnabled)
-        XCTAssertFalse(app.buttons["compact-authenticate"].exists)
-        XCTAssertFalse(app.buttons["compact-start"].exists)
-        assertNoDetailedMenuControls(in: app)
-
-        app = launch(scenario: "stopped")
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["compact-start"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["compact-start"].isEnabled)
-        XCTAssertFalse(app.buttons["compact-open-portal-url"].exists)
-
-        app = launch(scenario: "authenticating")
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["compact-authenticate"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["compact-authenticate"].isEnabled)
-        XCTAssertFalse(app.buttons["compact-open-portal-url"].exists)
-
-        app = launch(scenario: "stale")
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["open-portico"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.buttons["compact-authenticate"].exists)
-        XCTAssertFalse(app.buttons["compact-start"].exists)
-        XCTAssertFalse(app.buttons["compact-open-portal-url"].exists)
-
-        app = launch(scenario: "awaiting-approval")
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["open-portico"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.buttons["compact-authenticate"].exists)
-        XCTAssertFalse(app.buttons["compact-start"].exists)
-        XCTAssertFalse(app.buttons["compact-open-portal-url"].exists)
-
-        app = launch(scenario: "durable-management")
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["compact-open-portal-url"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["compact-open-portal-url"].isEnabled)
-        XCTAssertTrue(
-            waitForText("Removing", element: app.descendants(matching: .any)["compact-portal-status-durable-removing"], timeout: 3),
-            app.debugDescription
-        )
-        XCTAssertTrue(
-            waitForText("Cleanup in progress", element: app.descendants(matching: .any)["compact-portal-status-durable-rejected"], timeout: 3),
-            app.debugDescription
-        )
-        XCTAssertFalse(app.buttons["compact-authenticate"].exists)
-        XCTAssertFalse(app.buttons["compact-start"].exists)
-        assertNoDetailedMenuControls(in: app)
-    }
-
-    func testLocalAndRemoteDestinationEditorsSupportCrossKindChanges() {
-        var app = launch(scenario: "online")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        XCTAssertTrue(app.textFields["selected-edit-local-app-port"].waitForExistence(timeout: 3))
-        app.buttons["selected-edit-destination-remote"].click()
-        XCTAssertTrue(app.textFields["selected-edit-remote-app-host"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.textFields["selected-edit-local-app-port"].exists)
-        app.textFields["selected-edit-remote-app-host"].click()
-        app.textFields["selected-edit-remote-app-host"].typeText("app.example.com")
-        app.textFields["selected-edit-remote-app-port"].click()
-        app.textFields["selected-edit-remote-app-port"].typeText("443")
-        XCTAssertTrue(app.buttons["selected-update-destination"].isEnabled)
-        app.buttons["selected-update-destination"].click()
-        XCTAssertTrue(app.buttons["selected-start-stop"].isEnabled)
-
-        app = launch(scenario: "remote-online")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        XCTAssertTrue(app.textFields["selected-edit-remote-app-host"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.textFields["selected-edit-local-app-port"].exists)
-        app.buttons["selected-edit-destination-local"].click()
-        XCTAssertTrue(app.textFields["selected-edit-local-app-port"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.textFields["selected-edit-remote-app-host"].exists)
-        app.textFields["selected-edit-local-app-port"].click()
-        app.textFields["selected-edit-local-app-port"].typeKey("a", modifierFlags: .command)
-        app.textFields["selected-edit-local-app-port"].typeText("8081")
-        XCTAssertTrue(app.buttons["selected-update-destination"].isEnabled)
-        app.buttons["selected-update-destination"].click()
-        XCTAssertTrue(app.buttons["selected-start-stop"].isEnabled)
-    }
-
-    func testCompactMenuAttentionAndCommands() {
-        var app = launch(scenario: "terminal-failure")
-        openMenuBarExtra(app)
-        let attention = app.buttons["compact-attention"]
-        XCTAssertTrue(attention.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(app.staticTexts["Portico Dev needs your attention."].waitForExistence(timeout: 3))
-        XCTAssertEqual(attention.label, "Review in Portico Dev")
-        attention.click()
-        XCTAssertTrue(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 3))
-
-        app = launch(scenario: "recovery")
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["compact-attention"].waitForExistence(timeout: 3))
-
-        app = launch(scenario: "removing-failure")
-        openMenuBarExtra(app)
-        XCTAssertTrue(app.buttons["compact-attention"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["Retry Removal"].exists)
-
-        app = launch(scenario: "login-offer")
-        openMenuBarExtra(app)
-        XCTAssertFalse(app.buttons["login-offer-reminder"].exists)
-        XCTAssertFalse(app.buttons["login-offer-enable"].exists)
-        XCTAssertFalse(app.buttons["login-offer-decline"].exists)
-
-        app = launch(scenario: "online")
-        openMenuBarExtra(app)
-        let portalAction = app.buttons["compact-open-portal-url"]
-        let openPortico = app.buttons["open-portico"]
         let settings = app.buttons["settings"]
-        let diagnostics = app.buttons["diagnostics"]
-        let quit = app.buttons["quit"]
-        XCTAssertTrue(portalAction.waitForExistence(timeout: 3), app.debugDescription)
-        XCTAssertTrue(openPortico.exists)
-        XCTAssertEqual(openPortico.label, "Open Portico Dev")
-        XCTAssertTrue(settings.exists)
-        XCTAssertTrue(diagnostics.exists)
-        XCTAssertEqual(quit.label, "Quit Portico Dev")
-        XCTAssertLessThan(portalAction.frame.maxY, quit.frame.minY)
-        let compactPortal = app.descendants(matching: .any)["compact-portal-portal-one"]
-        XCTAssertLessThan(abs(portalAction.frame.midY - compactPortal.frame.midY), 8)
+        XCTAssertTrue(settings.waitForExistence(timeout: 3), app.debugDescription)
         settings.click()
-        XCTAssertTrue(app.radioButtons["Allow operational-support logging"].waitForExistence(timeout: 3))
-        let focusedManagementWindow = app.windows.matching(
-            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", "management")
-        )
-        XCTAssertTrue(focusedManagementWindow.firstMatch.waitForExistence(timeout: 3), app.debugDescription)
-        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(app.staticTexts["settings-heading"].waitForExistence(timeout: 3))
+        assertOneFocusedManagementWindow(app)
         app.typeKey("d", modifierFlags: [.command, .shift])
         XCTAssertTrue(app.staticTexts["diagnostics-heading"].waitForExistence(timeout: 3))
+        // Diagnostics has the focus now, so the shortcut has something to change.
+        XCTAssertTrue(waitForManagementFocus(false, app), focusSummary(app))
+        app.typeKey("o", modifierFlags: [.command, .shift])
+        assertOneFocusedManagementWindow(app)
         app.typeKey("q", modifierFlags: .command)
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 5))
     }
 
-    func testSettingsHasInitialAccessibilityFocusTarget() {
-        let app = launch(scenario: "online")
-        app.typeKey(",", modifierFlags: .command)
-        XCTAssertTrue(app.staticTexts["settings-heading"].waitForExistence(timeout: 3))
-    }
-
-    func testLoggingRestartAndTerminalFailureStates() {
-        var app = launch(scenario: "restarting")
-        app.typeKey(",", modifierFlags: .command)
-        let disabledLogging = app.radioButtons["Disable operational-support logging"]
-        XCTAssertTrue(disabledLogging.waitForExistence(timeout: 3), app.debugDescription)
-        disabledLogging.click()
-        XCTAssertTrue(waitForValue("Restarting", element: app.staticTexts["settings-helper-state"], timeout: 2))
-        openMenuBarExtra(app)
-        let compactHelperState = app.descendants(matching: .any)["helper-state"]
-        XCTAssertTrue(waitForText("Restarting", element: compactHelperState, timeout: 2))
-        let settings = app.buttons["settings"]
-        XCTAssertTrue(settings.exists, collapsedDebugDescription(settings))
-        settings.click()
-        let managementWindow = app.windows.matching(
-            NSPredicate(format: "identifier == %@", "management")
-        ).firstMatch
-        XCTAssertTrue(managementWindow.waitForExistence(timeout: 3), app.debugDescription)
-        let focusedManagementWindow = app.windows.matching(
-            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", "management")
-        ).firstMatch
-        XCTAssertTrue(focusedManagementWindow.waitForExistence(timeout: 3), app.debugDescription)
-        let settingsHeading = app.staticTexts["settings-heading"]
-        guard settingsHeading.waitForExistence(timeout: 3) else {
-            XCTFail("settings heading missing; management=\(collapsedDebugDescription(managementWindow))")
-            return
-        }
-        let completeRestart = app.buttons["complete-ui-test-restart"]
-        guard completeRestart.waitForExistence(timeout: 3) else {
-            XCTFail("restart control missing; settings=\(collapsedDebugDescription(settingsHeading)); management=\(collapsedDebugDescription(managementWindow))")
-            return
-        }
-        XCTAssertTrue(
-            completeRestart.isEnabled,
-            "restart control disabled; label=\(completeRestart.label)"
-        )
-        completeRestart.click()
-        let settingsHelperState = app.staticTexts["settings-helper-state"]
-        XCTAssertTrue(
-            waitForValue("Connected", element: settingsHelperState, timeout: 5),
-            helperStateDiagnostic(settingsHelperState)
-        )
-        openMenuBarExtra(app)
-        XCTAssertTrue(waitForText("Connected", element: compactHelperState, timeout: 5), helperStateDiagnostic(compactHelperState))
-
-        app = launch(scenario: "terminal-failure")
+    func testNativeCreationSheetKeyboardAndDraftLifecycle() {
+        let app = launch(scenario: "creation")
         app.typeKey("o", modifierFlags: [.command, .shift])
-        XCTAssertTrue(waitForValue("Helper unavailable", element: app.staticTexts["overview-helper-state"], timeout: 3))
-        XCTAssertTrue(app.buttons["overview-retry-helper"].isEnabled)
+        let emptyStateAdd = app.buttons["overview-empty-add-portal"]
+        XCTAssertTrue(emptyStateAdd.waitForExistence(timeout: 3), app.debugDescription)
+        emptyStateAdd.click()
+        let sheet = app.descendants(matching: .any)["add-portal-sheet"]
+        XCTAssertTrue(sheet.waitForExistence(timeout: 3))
+        app.buttons["add-portal-cancel"].click()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
+
+        app.buttons["overview-add-portal"].click()
+        XCTAssertTrue(sheet.waitForExistence(timeout: 3))
+        app.buttons["refresh-local-apps"].click()
+        let candidate = app.buttons["local-app-9342"]
+        XCTAssertTrue(candidate.waitForExistence(timeout: 3), app.debugDescription)
+        candidate.click()
+        let portalName = app.textFields["portal-name-field"]
+        let localPort = app.textFields["local-app-port-field"]
+        XCTAssertTrue(waitForValue("detected-portal", element: portalName, timeout: 3))
+        XCTAssertTrue(waitForValue("9342", element: localPort, timeout: 3))
+
+        replaceText(in: portalName, with: "Invalid Name")
+        portalName.typeKey(.return, modifierFlags: [])
+        XCTAssertEqual(portalName.value(forKey: "hasKeyboardFocus") as? Bool, true)
+        replaceText(in: localPort, with: "0")
+        // A valid name moves on, so staying put above was the validator's choice.
+        replaceText(in: portalName, with: "manual-portal")
+        portalName.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(wait(NSPredicate(format: "hasKeyboardFocus == true"), localPort, 3), app.debugDescription)
+        let error = app.descendants(matching: .any)["add-portal-error"]
+        XCTAssertFalse(error.exists)
+        localPort.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(error.waitForExistence(timeout: 3), app.debugDescription)
+        XCTAssertEqual(localPort.value(forKey: "hasKeyboardFocus") as? Bool, true)
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
+
+        app.buttons["overview-add-portal"].click()
+        app.buttons["add-portal-next"].click()
+        XCTAssertTrue(waitForValue("", element: portalName, timeout: 3))
+        XCTAssertEqual(localPort.value as? String, "")
+        app.buttons["add-portal-back"].click()
+        // Escape discarded the candidates with the rest of the draft.
+        app.buttons["refresh-local-apps"].click()
+        XCTAssertTrue(candidate.waitForExistence(timeout: 3))
+        candidate.click()
+        replaceText(in: portalName, with: "manual-portal")
+        replaceText(in: localPort, with: "4321")
+        app.buttons["add-portal"].click()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(waitForValue("manual-portal", element: app.staticTexts["selected-portal-name"], timeout: 3))
     }
 
-    func testManagementPortalRemovalConfirmationRecoveryAndFocus() {
+    func testNativePortalActionsAndOneTimeFocus() {
+        var app = launch(scenario: "management")
+        app.typeKey("o", modifierFlags: [.command, .shift])
+        let first = app.buttons["management-sidebar-portal-first-portal"]
+        XCTAssertTrue(first.waitForExistence(timeout: 3), app.debugDescription)
+        first.click()
+        let desiredState = app.staticTexts["selected-desired-state"]
+        XCTAssertTrue(waitForValue("Enabled", element: desiredState, timeout: 3))
+        app.buttons["selected-start-stop"].click()
+        XCTAssertTrue(waitForValue("Stopped", element: desiredState, timeout: 3))
+        XCTAssertTrue(focused(app, "selected-start-stop").waitForExistence(timeout: 3), app.debugDescription)
+        app.typeKey(.space, modifierFlags: [])
+        XCTAssertTrue(waitForValue("Enabled", element: desiredState, timeout: 3))
+
+        let port = app.textFields["selected-edit-local-app-port"]
+        replaceText(in: port, with: "8081")
+        app.buttons["selected-update-destination"].click()
+        let selectedName = app.staticTexts["selected-portal-name"]
+        app.buttons["management-sidebar-portal-second-portal"].click()
+        XCTAssertTrue(waitForValue("second-portal", element: selectedName, timeout: 3))
+        XCTAssertTrue(waitForValue("8080", element: port, timeout: 3), app.debugDescription)
+
+        // Selecting again rebuilds the field from the snapshot, not from what was typed.
+        first.click()
+        XCTAssertTrue(waitForValue("first-portal", element: selectedName, timeout: 3))
+        XCTAssertTrue(waitForValue("8081", element: port, timeout: 3), app.debugDescription)
+        app.buttons["selected-start-stop"].click()
+        XCTAssertTrue(waitForValue("Stopped", element: desiredState, timeout: 3))
+        openMenuBarExtra(app)
+        let start = app.buttons["compact-start"]
+        XCTAssertTrue(start.waitForExistence(timeout: 3), app.debugDescription)
+        let row = app.descendants(matching: .any)["compact-portal-first-portal"]
+        XCTAssertLessThan(abs(start.frame.midY - row.frame.midY), 8)
+        XCTAssertTrue(start.isHittable)
+        start.click()
+        XCTAssertTrue(waitForValue("Enabled", element: desiredState, timeout: 3), app.debugDescription)
+
+        app = launch(scenario: "creation")
+        app.typeKey("o", modifierFlags: [.command, .shift])
+        XCTAssertTrue(app.buttons["overview-add-portal"].waitForExistence(timeout: 3))
+        app.buttons["overview-add-portal"].click()
+        app.buttons["add-portal-next"].click()
+        replaceText(in: app.textFields["portal-name-field"], with: "new-portal")
+        replaceText(in: app.textFields["local-app-port-field"], with: "4321")
+        app.buttons["add-portal"].click()
+        let authenticate = focused(app, "selected-authenticate")
+        XCTAssertTrue(authenticate.waitForExistence(timeout: 3), app.debugDescription)
+        XCTAssertTrue(app.buttons["selected-authenticate"].isHittable, app.debugDescription)
+        app.descendants(matching: .any)["management-sidebar-overview"].click()
+        app.buttons["management-sidebar-portal-new-portal"].click()
+        XCTAssertTrue(app.buttons["selected-authenticate"].waitForExistence(timeout: 3))
+        XCTAssertFalse(authenticate.waitForExistence(timeout: 1), app.debugDescription)
+    }
+
+    func testNativeDestructiveConfirmationAndRecoveryFocus() {
         var app = launch(scenario: "online")
         app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
+        let portal = app.buttons["management-sidebar-portal-portal-one"]
+        XCTAssertTrue(portal.waitForExistence(timeout: 3), app.debugDescription)
+        portal.click()
         app.buttons["selected-remove-portal"].click()
-        XCTAssertTrue(app.staticTexts["remove-confirmation-heading"].waitForExistence(timeout: 3))
+        let heading = app.staticTexts["remove-confirmation-heading"]
+        XCTAssertTrue(heading.waitForExistence(timeout: 3))
         XCTAssertTrue(app.staticTexts["remove-warning"].exists)
         XCTAssertTrue(app.links["How to remove a Tailscale device"].exists)
         app.typeKey(.escape, modifierFlags: [])
-        XCTAssertFalse(app.staticTexts["remove-confirmation-heading"].waitForExistence(timeout: 1))
-        let removePortal = app.buttons["selected-remove-portal"]
-        XCTAssertTrue(removePortal.exists)
-        XCTAssertTrue(
-            removePortal.waitForExistence(timeout: 3),
-            app.debugDescription
-        )
+        XCTAssertTrue(heading.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(focused(app, "selected-remove-portal").waitForExistence(timeout: 3), app.debugDescription)
         app.typeKey(.space, modifierFlags: [])
-        XCTAssertTrue(app.staticTexts["remove-confirmation-heading"].waitForExistence(timeout: 3))
-        app.typeKey(.escape, modifierFlags: [])
-
-        app.buttons["selected-remove-portal"].click()
-        XCTAssertTrue(app.buttons["remove-confirm"].waitForExistence(timeout: 3))
+        XCTAssertTrue(heading.waitForExistence(timeout: 3))
         app.typeKey(.return, modifierFlags: [])
         let removalComplete = app.descendants(matching: .any)["removal-complete"]
         XCTAssertTrue(removalComplete.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(app.descendants(matching: .any)["management-sidebar-overview"].exists)
-        XCTAssertTrue(app.buttons["removal-complete-dismiss"].exists)
         app.buttons["removal-complete-dismiss"].click()
-        XCTAssertFalse(removalComplete.waitForExistence(timeout: 3), app.debugDescription)
-
-        app = launch(scenario: "removing")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        XCTAssertTrue(app.descendants(matching: .any)["removing-portal"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.buttons["Retry Removal"].exists)
-        XCTAssertTrue(app.descendants(matching: .any)["removing-progress"].exists)
-        XCTAssertTrue(app.links["How to remove a Tailscale device"].exists)
-
-        app = launch(scenario: "removing-failure")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        app.buttons["management-sidebar-portal-portal-one"].click()
-        let retryRemoval = app.buttons["Retry Removal"]
-        XCTAssertTrue(retryRemoval.waitForExistence(timeout: 5), app.debugDescription)
-        XCTAssertTrue(retryRemoval.isEnabled)
-    }
-
-    func testOverviewRecoveryAndResetTailnet() {
-        var app = launch(scenario: "terminal-failure")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        XCTAssertTrue(waitForValue("Helper unavailable", element: app.staticTexts["overview-helper-state"], timeout: 3))
-        XCTAssertTrue(app.buttons["overview-retry-helper"].isEnabled)
-        openMenuBarExtra(app)
-        XCTAssertFalse(app.buttons["retry-helper"].exists)
-
-        app = launch(scenario: "recovery")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        XCTAssertTrue(app.descendants(matching: .any)["pending-portal-warning"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.descendants(matching: .any)["completed-warning"].exists)
-        XCTAssertTrue(app.buttons["completed-warning-dismiss"].exists)
-        XCTAssertFalse(app.buttons["overview-reset-tailnet"].exists)
-        app.buttons["completed-warning-dismiss"].click()
-        XCTAssertFalse(app.descendants(matching: .any)["completed-warning"].waitForExistence(timeout: 3))
+        XCTAssertTrue(removalComplete.waitForNonExistence(timeout: 3), app.debugDescription)
 
         app = launch(scenario: "reset-eligible")
         app.typeKey("o", modifierFlags: [.command, .shift])
         let reset = app.buttons["overview-reset-tailnet"]
         XCTAssertTrue(reset.waitForExistence(timeout: 3), app.debugDescription)
         reset.click()
-        XCTAssertTrue(app.staticTexts["Reset this installation's tailnet binding? This does not remove any remote Tailscale node."].waitForExistence(timeout: 3))
+        let confirm = app.buttons["overview-confirm-reset-tailnet"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
         app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(confirm.waitForNonExistence(timeout: 3))
         XCTAssertTrue(reset.exists)
         reset.click()
-        XCTAssertTrue(app.buttons["overview-confirm-reset-tailnet"].waitForExistence(timeout: 3))
-        app.buttons["overview-confirm-reset-tailnet"].click()
-        XCTAssertFalse(reset.waitForExistence(timeout: 3), app.debugDescription)
-
-        app = launch(scenario: "durable-management")
-        app.typeKey("o", modifierFlags: [.command, .shift])
-        XCTAssertFalse(app.buttons["overview-reset-tailnet"].exists)
+        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
+        confirm.click()
+        XCTAssertTrue(reset.waitForNonExistence(timeout: 3), app.debugDescription)
     }
 
-    func testDebugAppHasDevIdentityAndNoLaunchAtLoginUI() {
-        let app = launch(scenario: "login-offer")
+    func testNativeSettingsAccessibilityAndVariantIdentity() {
+        let app = launch(scenario: "online")
         openMenuBarExtra(app)
-        XCTAssertFalse(app.buttons["login-offer-reminder"].exists)
+        XCTAssertEqual(app.buttons["open-portico"].label, "Open Portico Dev")
+        XCTAssertEqual(app.buttons["quit"].label, "Quit Portico Dev")
         app.typeKey(",", modifierFlags: .command)
-        XCTAssertTrue(app.staticTexts["Portico Dev Settings"].waitForExistence(timeout: 3), app.debugDescription)
+        // XCUITest cannot see accessibility focus, only that its target is there.
+        XCTAssertTrue(waitForText("Portico Dev Settings", element: app.staticTexts["settings-heading"], timeout: 3))
+        assertOneFocusedManagementWindow(app)
+        XCTAssertTrue(app.radioButtons["Allow operational-support logging"].exists)
         for identifier in [
             "launch-at-login-status", "enable-launch-at-login", "disable-launch-at-login",
-            "open-login-items-settings", "retry-launch-at-login", "launch-at-login-error", "launch-at-login-unavailable",
-            "overview-launch-at-login-offer", "launch-at-login-offer",
+            "retry-launch-at-login", "launch-at-login-error", "launch-at-login-unavailable",
         ] {
             XCTAssertFalse(app.descendants(matching: .any)[identifier].exists, identifier)
         }
     }
 
-    private func launch(scenario: String, root: String? = nil) -> XCUIApplication {
+    private func launch(scenario: String) -> XCUIApplication {
         let app = XCUIApplication()
         app.terminate()
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 5))
         app.launchArguments = ["--ui-testing"]
         app.launchEnvironment = [
             "PORTICO_UI_TEST_SCENARIO": scenario,
-            "PORTICO_UI_TEST_ROOT": root ?? makeRoot(),
+            "PORTICO_UI_TEST_ROOT": "/private/tmp/PorticoUITests-\(UUID().uuidString)",
         ]
         app.launch()
         return app
-    }
-
-    private func makeRoot() -> String {
-        "/private/tmp/PorticoUITests-\(UUID().uuidString)"
-    }
-
-    private func waitForValue(_ value: String, element: XCUIElement, timeout: TimeInterval) -> Bool {
-        let predicate = NSPredicate(format: "value == %@", value)
-        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
-        return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
-    }
-
-    private func waitForText(_ text: String, element: XCUIElement, timeout: TimeInterval) -> Bool {
-        let predicate = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", text, text)
-        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
-        return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
-    }
-
-    private func helperStateDiagnostic(_ element: XCUIElement) -> String {
-        guard element.exists else { return "helper state missing" }
-        return "helper state label=\(element.label) value=\(String(describing: element.value))"
-    }
-
-    private func collapsedDebugDescription(_ element: XCUIElement) -> String {
-        return element.debugDescription.replacingOccurrences(of: "\n", with: " | ")
-    }
-
-    private func assertNoDetailedMenuControls(in app: XCUIApplication) {
-        XCTAssertFalse(app.buttons["copy-portal-url"].exists)
-        XCTAssertFalse(app.buttons["start-stop"].exists)
-        XCTAssertFalse(app.buttons["edit-destination-local"].exists)
-        XCTAssertFalse(app.buttons["edit-destination-remote"].exists)
-        XCTAssertFalse(app.buttons["portal-diagnostics"].exists)
-        XCTAssertFalse(app.textFields["edit-local-app-port"].exists)
-        XCTAssertFalse(app.staticTexts["portal-url"].exists)
     }
 
     private func openMenuBarExtra(_ app: XCUIApplication) {
         let item = app.statusItems.firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 5))
         item.click()
+    }
+
+    private func assertOneFocusedManagementWindow(_ app: XCUIApplication, line: UInt = #line) {
+        let windows = app.windows.matching(NSPredicate(format: "identifier == %@", "management"))
+        XCTAssertTrue(waitForManagementFocus(true, app), focusSummary(app), line: line)
+        XCTAssertEqual(windows.count, 1, focusSummary(app), line: line)
+    }
+
+    /// One line, because the CI log keeps only the first line of a failure.
+    private func focusSummary(_ app: XCUIApplication) -> String {
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true"))
+        func names(_ query: XCUIElementQuery) -> String {
+            query.allElementsBoundByIndex.map { "\($0.elementType.rawValue):\($0.identifier)" }.joined(separator: ", ")
+        }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none"
+        return "app state \(app.state.rawValue), frontmost \(frontmost), windows [\(names(app.windows))], focused [\(names(focused))]"
+    }
+
+    /// Whether the keyboard focus is on the window or on something in it, which is
+    /// only so while it is key. A reopened window gives it to the sidebar list.
+    /// Cells do not count: AppKit calls all cells of an enabled list focused.
+    private func waitForManagementFocus(_ expected: Bool, _ app: XCUIApplication) -> Bool {
+        let windows = app.windows.matching(NSPredicate(format: "identifier == %@", "management"))
+        let focus = NSPredicate(
+            format: "hasKeyboardFocus == true AND elementType != %lu", XCUIElement.ElementType.cell.rawValue
+        )
+        return wait(NSPredicate { _, _ in
+            expected == (windows.matching(focus).firstMatch.exists
+                || windows.descendants(matching: .any).matching(focus).firstMatch.exists)
+        }, app, 3)
+    }
+
+    private func focused(_ app: XCUIApplication, _ identifier: String) -> XCUIElement {
+        app.buttons.matching(
+            NSPredicate(format: "identifier == %@ AND hasKeyboardFocus == true", identifier)
+        ).firstMatch
+    }
+
+    private func replaceText(in field: XCUIElement, with text: String) {
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        field.click()
+        field.typeKey("a", modifierFlags: .command)
+        field.typeText(text)
+    }
+
+    private func waitForValue(_ value: String, element: XCUIElement, timeout: TimeInterval) -> Bool {
+        wait(NSPredicate(format: "value == %@", value), element, timeout)
+    }
+
+    private func waitForText(_ text: String, element: XCUIElement, timeout: TimeInterval) -> Bool {
+        wait(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", text, text), element, timeout)
+    }
+
+    private func wait(_ predicate: NSPredicate, _ element: XCUIElement, _ timeout: TimeInterval) -> Bool {
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
+        return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
     }
 }

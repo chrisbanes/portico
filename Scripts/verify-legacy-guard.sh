@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Proves the MIG-1 legacy-writer guard against every released reader: it
 # compiles Portico/PortalStore.swift and PortalConfiguration.swift from each
-# v* tag and HEAD with Scripts/legacy-guard-probe/main.swift, then runs
+# v* tag that has a reader, and from the last commit that had one, with Scripts/legacy-guard-probe/main.swift, then runs
 # TestLegacyReadersExcludedAtEveryPhase against those readers. The sources
 # come from git show into a temporary directory; nothing is checked out.
 set -euo pipefail
@@ -15,13 +15,19 @@ command -v swiftc >/dev/null || { echo "FAIL: swiftc is required" >&2; exit 1; }
 
 # macOS ships bash 3.2, which has no mapfile.
 versions=()
-while IFS= read -r tag; do versions+=("$tag"); done < <(git -C "$repo" tag -l 'v*')
+# The last reader before the app became a client of the service (#105).
+readonly LAST_READER=63a15de31d8bf6892b50111c01650e09ff86e506
+while IFS= read -r tag; do
+  # Later releases have no reader; a lost required one fails below.
+  [[ -z $(git -C "$repo" ls-tree --name-only "$tag" Portico/PortalStore.swift) ]] || versions+=("$tag")
+done < <(git -C "$repo" tag -l 'v*')
 # The releases pinned in test-legacy-exclusion-in-vm.sh must be among them, so
-# a clone without tags cannot pass on HEAD alone.
+# a clone without tags cannot pass on the last reader alone.
 for required in v0.0.1 v0.0.2; do
-  [[ " ${versions[*]} " == *" $required "* ]] || { echo "FAIL: no tag $required; fetch the tags" >&2; exit 1; }
+  [[ " ${versions[*]} " == *" $required "* ]] || { echo "FAIL: no reader at tag $required; fetch the tags" >&2; exit 1; }
 done
-versions+=(HEAD)
+git -C "$repo" cat-file -e "$LAST_READER^{commit}" || { echo "FAIL: no commit $LAST_READER; fetch the full history" >&2; exit 1; }
+versions+=("$LAST_READER")
 for version in "${versions[@]}"; do
   dir="$work/$version"
   mkdir -p "$dir/src"

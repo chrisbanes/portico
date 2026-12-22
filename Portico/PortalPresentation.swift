@@ -16,13 +16,14 @@ struct PortalPresentation {
     let localAppReachability: String
     let portalURLLabel: String
     let collisionExplanation: String?
+    let sidebarState: String
+    let compactState: String
 
     init(
-        portal: PortalConfiguration,
-        status: PortalStatusPayload?,
-        reachability: LocalAppReachabilityState,
+        portal: ServicePortal,
         isStale: Bool
     ) {
+        let status = portal.connection
         portalName = portal.name
         assignedName = status?.assignedName
         desiredState = portal.desiredState.title
@@ -32,12 +33,12 @@ struct PortalPresentation {
         case .private:
             publicAccessState = "Private — Off"
         case .public:
-            guard let status else {
+            guard let listener = status?.publicAccessStatus else {
                 publicAccessState = "Public — Status unavailable"
                 break
             }
             let listenerState: String
-            switch status.publicAccessStatus {
+            switch listener {
             case .off: listenerState = "Off"
             case .publishing: listenerState = "Publishing"
             case .enabled: listenerState = "Enabled"
@@ -46,12 +47,24 @@ struct PortalPresentation {
             publicAccessState = "Public — \(listenerState)"
                 + (isStale ? " — Last Known" : "")
         }
-        localAppReachability = reachability.title
+        localAppReachability = (portal.reachability ?? .unknown).title
         portalURLLabel = isStale ? "Portal URL — Last Known" : "Portal URL"
         if let assignedName = status?.assignedName, assignedName != portal.name {
             collisionExplanation = "Tailscale assigned “\(assignedName)” because “\(portal.name)” was unavailable. Portal Name remains “\(portal.name)”."
         } else {
             collisionExplanation = nil
+        }
+        switch portal.lifecycle {
+        case .active:
+            sidebarState = tailscaleState
+            compactState = "\(tailscaleState) • \(desiredState)"
+                + (portal.localAppPort == nil ? "" : " • \(localAppReachability)")
+        case .pendingRemoval:
+            sidebarState = "Removing"
+            compactState = sidebarState
+        case .pendingTailnetRejection:
+            sidebarState = "Cleanup in progress"
+            compactState = sidebarState
         }
     }
 
@@ -60,24 +73,103 @@ struct PortalPresentation {
     }
 }
 
-struct HelperStatusPresentation: Equatable {
-    let title: String
-    let symbolName: String
+/// What this app can say about the background service.
+enum ServiceStatus: Equatable {
+    case connecting
+    case starting
+    case awaitingLoggingChoice
+    case restarting
+    case connected
+    case runtimeUnavailable
+    case notRunning
+    case incompatible
+    case unsafeEndpoint
+    case persistenceUnavailable
+    case startupFailed
+    case waitingForPrevious
+    case previousStillRunning
+    case requiresApproval
+    case registrationFailed
+    case turningOff
+    case turnedOff
 
-    init(isInstallationAvailable: Bool, helperAvailability: HelperAvailability) {
-        guard isInstallationAvailable else {
-            title = "Saved configuration unavailable"
-            symbolName = "exclamationmark.triangle"
-            return
+    var isTerminalFailure: Bool {
+        switch self {
+        case .connecting, .starting, .awaitingLoggingChoice, .restarting, .connected,
+             .waitingForPrevious, .turningOff, .turnedOff: false
+        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint, .persistenceUnavailable, .startupFailed,
+             .previousStillRunning, .requiresApproval, .registrationFailed: true
         }
-        title = helperAvailability.title
-        symbolName = helperAvailability.symbolName
+    }
+
+    /// Whether asking again can help without the user fixing something first.
+    var isRetryable: Bool {
+        switch self {
+        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint, .previousStillRunning, .registrationFailed: true
+        default: false
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .connecting: "Connecting"
+        case .starting: "Starting"
+        case .awaitingLoggingChoice: "Awaiting logging choice"
+        case .restarting: "Restarting"
+        case .connected: "Connected"
+        case .runtimeUnavailable: "Service unavailable"
+        case .notRunning: "Service not running"
+        case .incompatible: "Service version mismatch"
+        case .unsafeEndpoint: "Service connection refused"
+        case .persistenceUnavailable: "Changes cannot be saved"
+        case .startupFailed: "Saved configuration unavailable"
+        case .waitingForPrevious: "Waiting for the previous Portico"
+        case .previousStillRunning: "Previous Portico still running"
+        case .requiresApproval: "Approval required"
+        case .registrationFailed: "Service could not be registered"
+        case .turningOff: "Turning off"
+        case .turnedOff: "Turned off"
+        }
+    }
+
+    /// Fixed guidance; it never repeats anything the service sent.
+    var guidance: String? {
+        switch self {
+        case .connecting, .starting, .awaitingLoggingChoice, .restarting, .connected, .runtimeUnavailable, .waitingForPrevious, .turningOff: nil
+        case .notRunning: "The background service is not answering. macOS restarts it by itself after a failure."
+        case .incompatible: "The running background service is from another version of Portico. Turn it off and on again in Settings."
+        case .unsafeEndpoint: "Portico did not connect because the service’s private folder does not belong only to you."
+        case .persistenceUnavailable: "The background service could not save its state, so changes are off. Check that the disk has free space, then turn the background service off and on again in Settings."
+        case .startupFailed: "Saved Portal configuration could not be loaded."
+        case .previousStillRunning: "Another copy of Portico is still running your Portals. Quit it, then retry."
+        case .requiresApproval: "macOS needs your approval to run Portico in the background. Allow Portico in Login Items. Your Portals are offline until then."
+        case .registrationFailed: "macOS did not accept the background service. Keep one copy of Portico in Applications, then retry."
+        case .turnedOff: "The background service is off, so your Portals are offline. Turn it on in Settings."
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .connecting, .starting, .awaitingLoggingChoice, .restarting, .waitingForPrevious, .turningOff: "ellipsis.circle"
+        case .turnedOff: "power.circle"
+        case .connected: "checkmark.circle"
+        case .runtimeUnavailable, .notRunning, .incompatible, .unsafeEndpoint, .persistenceUnavailable, .startupFailed,
+             .previousStillRunning, .requiresApproval, .registrationFailed:
+            "exclamationmark.triangle"
+        }
+    }
+}
+
+enum StartupPresentation {
+    /// Only an installation nobody has set up yet opens its window by itself.
+    static func opensManagementWindow(for snapshot: ServiceSnapshot) -> Bool {
+        snapshot.operationalLogging == .undecided && snapshot.portals.isEmpty
     }
 }
 
 enum PorticoAnnouncementEvent {
-    case helperConnected
-    case helperTerminalFailure
+    case serviceConnected
+    case serviceTerminalFailure
     case portalOnline
     case removalSucceeded
     case removalFailed
@@ -88,8 +180,8 @@ enum PorticoAnnouncementEvent {
 enum PorticoAnnouncement {
     static func text(for event: PorticoAnnouncementEvent) -> String {
         switch event {
-        case .helperConnected: "Helper connected."
-        case .helperTerminalFailure: "Helper unavailable."
+        case .serviceConnected: "Service connected."
+        case .serviceTerminalFailure: "Service unavailable."
         case .portalOnline: "Portal online."
         case .removalSucceeded: "Portal removal completed."
         case .removalFailed: "Portal removal failed."
@@ -127,40 +219,6 @@ extension PortalDesiredState {
         switch self {
         case .enabled: "Enabled"
         case .stopped: "Stopped"
-        }
-    }
-}
-
-extension HelperAvailability {
-    var isTerminalFailure: Bool {
-        switch self {
-        case .failed, .protocolMismatch, .ownershipFailure: true
-        default: false
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .awaitingLoggingChoice: "Awaiting logging choice"
-        case .restarting: "Restarting"
-        case .connecting: "Connecting"
-        case let .retrying(attempt, delay): "Retry \(attempt) in \(Int(delay))s"
-        case .connected: "Connected"
-        case .failed: "Helper unavailable"
-        case .requestDeadline: "Helper request deadline exceeded"
-        case .generationLost: "Helper generation lost"
-        case .protocolMismatch: "Helper protocol mismatch"
-        case .ownershipFailure: "Helper ownership failure"
-        case .shuttingDown: "Shutting down"
-        }
-    }
-
-    var symbolName: String {
-        switch self {
-        case .awaitingLoggingChoice, .restarting, .connecting, .retrying: "ellipsis.circle"
-        case .connected: "checkmark.circle"
-        case .failed, .requestDeadline, .generationLost, .protocolMismatch, .ownershipFailure: "exclamationmark.triangle"
-        case .shuttingDown: "stop.circle"
         }
     }
 }

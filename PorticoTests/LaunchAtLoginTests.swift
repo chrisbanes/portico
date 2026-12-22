@@ -3,130 +3,132 @@ import XCTest
 
 @MainActor
 final class LaunchAtLoginTests: XCTestCase {
-    func testUnavailableCompositionNeverConsultsServiceOrPersistence() {
+    func testUnavailableCompositionNeverConsultsServiceOrController() {
         let service = FakeLaunchAtLoginService(status: .notRegistered)
-        let store = FakeLaunchAtLoginOfferStore()
-        let composition = LaunchAtLoginComposition.unavailable
+        let portalController = makePortalController(FakeManagementClient())
 
-        XCTAssertNil(composition.makeController(
+        XCTAssertNil(LaunchAtLoginComposition.unavailable.makeController(
             service: service,
-            offerState: { store.state },
-            saveOfferState: { store.save($0) }
+            portalController: portalController
         ))
         XCTAssertEqual(service.statusReadCount, 0)
-        XCTAssertEqual(service.registerCount, 0)
-        XCTAssertEqual(service.unregisterCount, 0)
-        XCTAssertEqual(service.openSettingsCount, 0)
-        XCTAssertTrue(store.saved.isEmpty)
+        XCTAssertNil(portalController.onFreshPortalOnline)
+        XCTAssertNil(portalController.onLaunchAtLoginOfferCommitted)
     }
 
-    func testFirstFreshOnlineOfferPersistsPresentedBeforePresentation() {
-        let service = FakeLaunchAtLoginService(status: .notRegistered)
-        let store = FakeLaunchAtLoginOfferStore()
-        let controller = makeController(service: service, store: store)
+    func testFirstFreshOnlineOfferIsSavedBeforePresentation() {
+        let offers = FakeOffers()
+        let controller = makeController(FakeLaunchAtLoginService(status: .notRegistered), offers)
 
+        controller.offerStateChanged()
+        XCTAssertEqual(offers.requested, [])
         controller.considerOfferAfterFreshOnline()
+        XCTAssertEqual(offers.requested, [.presented])
+        XCTAssertFalse(controller.isOffering)
 
-        XCTAssertEqual(store.state, .presented)
-        XCTAssertEqual(store.saved, [.presented])
+        offers.commit(on: controller)
         XCTAssertTrue(controller.isOffering)
         controller.considerOfferAfterFreshOnline()
-        XCTAssertEqual(store.saved, [.presented])
+        XCTAssertEqual(offers.requested, [.presented])
     }
 
-    func testAlreadyEnabledAcceptsWithoutPrompt() {
-        let service = FakeLaunchAtLoginService(status: .enabled)
-        let store = FakeLaunchAtLoginOfferStore()
-        let controller = makeController(service: service, store: store)
-
+    func testAnOfferThatHadToWaitIsSentOnce() {
+        let offers = FakeOffers()
+        offers.canRequest = false
+        let controller = makeController(FakeLaunchAtLoginService(status: .notRegistered), offers)
         controller.considerOfferAfterFreshOnline()
+        XCTAssertEqual(offers.requested, [])
+        XCTAssertNil(controller.errorMessage)
 
-        XCTAssertEqual(store.state, .accepted)
+        offers.canRequest = true
+        controller.offerStateChanged()
+        controller.offerStateChanged()
+        XCTAssertEqual(offers.requested, [.presented])
+    }
+
+    func testAlreadyEnabledAcceptsWithoutPromptOrRegistration() {
+        for state in [LaunchAtLoginOfferState.notOffered, .presented] {
+            let service = FakeLaunchAtLoginService(status: .enabled)
+            let offers = FakeOffers(state)
+            let controller = makeController(service, offers)
+            controller.considerOfferAfterFreshOnline()
+            controller.offerStateChanged()
+            XCTAssertEqual(offers.requested.first, .accepted)
+            offers.commit(on: controller)
+            XCTAssertFalse(controller.isOffering)
+            XCTAssertEqual(service.registerCount, 0)
+        }
+    }
+
+    func testAnswersRestoreFromTheServiceAndDeclineNeverRegisters() {
+        let service = FakeLaunchAtLoginService(status: .notRegistered)
+        for (state, isOffering) in [(LaunchAtLoginOfferState.presented, true), (.declined, false), (.accepted, false)] {
+            let offers = FakeOffers(state)
+            let controller = makeController(service, offers)
+            controller.offerStateChanged()
+            XCTAssertEqual(controller.isOffering, isOffering)
+            XCTAssertEqual(offers.requested, [])
+        }
+
+        let offers = FakeOffers(.presented)
+        let controller = makeController(service, offers)
+        controller.offerStateChanged()
+        controller.declineOffer()
+        offers.commit(on: controller)
         XCTAssertFalse(controller.isOffering)
         XCTAssertEqual(service.registerCount, 0)
     }
 
-    func testPersistenceFailurePreventsPresentationAndRegistration() {
-        let service = FakeLaunchAtLoginService(status: .notRegistered)
-        let store = FakeLaunchAtLoginOfferStore(shouldSave: false)
-        let controller = makeController(service: service, store: store)
-
-        controller.considerOfferAfterFreshOnline()
-        controller.acceptOffer()
-
-        XCTAssertFalse(controller.isOffering)
-        XCTAssertEqual(service.registerCount, 0)
-        XCTAssertEqual(controller.errorMessage, "The launch at login choice could not be saved.")
-    }
-
-    func testPresentedStateRestoresWithoutSavingOrRegisteringAndDeclineIsDurable() {
-        let service = FakeLaunchAtLoginService(status: .notRegistered)
-        let presentedStore = FakeLaunchAtLoginOfferStore(state: .presented)
-        let relaunched = makeController(service: service, store: presentedStore)
-
-        relaunched.restorePresentedOffer()
-        XCTAssertTrue(relaunched.isOffering)
-        XCTAssertTrue(presentedStore.saved.isEmpty)
-        XCTAssertEqual(service.registerCount, 0)
-
-        let enabledService = FakeLaunchAtLoginService(status: .enabled)
-        let enabledStore = FakeLaunchAtLoginOfferStore(state: .presented)
-        let alreadyEnabled = makeController(service: enabledService, store: enabledStore)
-        alreadyEnabled.restorePresentedOffer()
-        XCTAssertFalse(alreadyEnabled.isOffering)
-        XCTAssertEqual(enabledStore.state, .accepted)
-        XCTAssertEqual(enabledStore.saved, [.accepted])
-        XCTAssertEqual(enabledService.registerCount, 0)
-
-        let declined = makeController(
-            service: service,
-            store: FakeLaunchAtLoginOfferStore(state: .declined)
-        )
-        declined.restorePresentedOffer()
-        XCTAssertFalse(declined.isOffering)
-
-        let accepted = makeController(
-            service: service,
-            store: FakeLaunchAtLoginOfferStore(state: .accepted)
-        )
-        accepted.restorePresentedOffer()
-        XCTAssertFalse(accepted.isOffering)
-
-        let offeredStore = FakeLaunchAtLoginOfferStore()
-        let offered = makeController(service: service, store: offeredStore)
-        offered.considerOfferAfterFreshOnline()
-        offered.declineOffer()
-        XCTAssertEqual(offeredStore.state, .declined)
-        XCTAssertFalse(offered.isOffering)
-    }
-
-    func testAcceptancePersistsBeforeRegistrationAndFailureHasExplicitRetry() {
+    func testRegistrationWaitsForTheCommitAndFailureHasExplicitRetry() {
         struct ExpectedFailure: Error {}
         let service = FakeLaunchAtLoginService(status: .notRegistered)
         service.registerError = ExpectedFailure()
-        let store = FakeLaunchAtLoginOfferStore()
-        var events: [String] = []
-        store.onSave = { events.append("saved-\($0.rawValue)") }
-        service.onRegister = { events.append("register") }
-        let controller = makeController(service: service, store: store)
-        controller.considerOfferAfterFreshOnline()
+        let offers = FakeOffers(.presented)
+        let controller = makeController(service, offers)
+        controller.offerStateChanged()
 
         controller.acceptOffer()
+        XCTAssertEqual(offers.requested, [.accepted])
+        XCTAssertEqual(service.registerCount, 0)
 
-        XCTAssertEqual(events.suffix(2), ["saved-accepted", "register"])
-        XCTAssertEqual(store.state, .accepted)
-        XCTAssertEqual(service.status, .notRegistered)
+        offers.commit(on: controller)
+        XCTAssertEqual(service.registerCount, 1)
         XCTAssertEqual(controller.status, .notRegistered)
         XCTAssertEqual(controller.errorMessage, "Launch at login could not be enabled.")
         service.registerError = nil
         controller.retryRegistration()
         XCTAssertEqual(service.registerCount, 2)
+        XCTAssertEqual(controller.status, .enabled)
+
+        controller.setEnabled(false)
+        XCTAssertEqual(service.unregisterCount, 1)
+        XCTAssertEqual(offers.requested, [.accepted], "disabling leaves the offer spent")
+        controller.setEnabled(true)
+        XCTAssertEqual(service.registerCount, 3)
+        XCTAssertEqual(offers.requested, [.accepted])
+    }
+
+    func testAChoiceThatCannotBeSavedNeverRegisters() {
+        let service = FakeLaunchAtLoginService(status: .notRegistered)
+        let offers = FakeOffers(.presented)
+        let controller = makeController(service, offers)
+        controller.offerStateChanged()
+
+        controller.acceptOffer()
+        controller.offerFailed()
+        XCTAssertEqual(controller.errorMessage, "The launch at login choice could not be saved.")
+        XCTAssertTrue(controller.isOffering)
+
+        offers.canRequest = false
+        controller.setEnabled(true)
+        XCTAssertEqual(controller.errorMessage, "The launch at login choice could not be saved.")
+        XCTAssertEqual(service.registerCount, 0)
     }
 
     func testApprovalAndUnavailableStatesExposeOnlyTheirFixedActions() {
         let service = FakeLaunchAtLoginService(status: .requiresApproval)
-        let store = FakeLaunchAtLoginOfferStore(state: .accepted)
-        let controller = makeController(service: service, store: store)
+        let offers = FakeOffers(.accepted)
+        let controller = makeController(service, offers)
 
         controller.refreshStatus()
         controller.openLoginItemsSettings()
@@ -151,10 +153,8 @@ final class LaunchAtLoginTests: XCTestCase {
         struct ExpectedFailure: Error {}
         let service = FakeLaunchAtLoginService(status: .notRegistered)
         service.registerError = ExpectedFailure()
-        let store = FakeLaunchAtLoginOfferStore()
-        let controller = makeController(service: service, store: store)
-        controller.considerOfferAfterFreshOnline()
-        controller.acceptOffer()
+        let controller = makeController(service, FakeOffers(.accepted))
+        controller.offerCommitted(.accepted)
 
         controller.refreshStatusAfterApplicationActivation()
 
@@ -166,9 +166,8 @@ final class LaunchAtLoginTests: XCTestCase {
         struct ExpectedFailure: Error {}
         let service = FakeLaunchAtLoginService(status: .notRegistered)
         service.registerError = ExpectedFailure()
-        let controller = makeController(service: service, store: FakeLaunchAtLoginOfferStore())
-        controller.considerOfferAfterFreshOnline()
-        controller.acceptOffer()
+        let controller = makeController(service, FakeOffers(.accepted))
+        controller.offerCommitted(.accepted)
 
         service.status = .enabled
         controller.refreshStatusAfterApplicationActivation()
@@ -181,8 +180,8 @@ final class LaunchAtLoginTests: XCTestCase {
         struct ExpectedFailure: Error {}
         let service = FakeLaunchAtLoginService(status: .enabled)
         service.unregisterError = ExpectedFailure()
-        let store = FakeLaunchAtLoginOfferStore(state: .accepted)
-        let controller = makeController(service: service, store: store)
+        let offers = FakeOffers(.accepted)
+        let controller = makeController(service, offers)
 
         controller.setEnabled(false)
 
@@ -191,42 +190,41 @@ final class LaunchAtLoginTests: XCTestCase {
         service.status = .notRegistered
         controller.refreshStatus()
         XCTAssertEqual(controller.status, .notRegistered)
-        XCTAssertTrue(store.saved.isEmpty)
+        XCTAssertTrue(offers.requested.isEmpty)
     }
 
-    private func makeController(
-        service: FakeLaunchAtLoginService,
-        store: FakeLaunchAtLoginOfferStore
-    ) -> LaunchAtLoginController {
+    private func makeController(_ service: FakeLaunchAtLoginService, _ offers: FakeOffers) -> LaunchAtLoginController {
         LaunchAtLoginController(
             service: service,
-            offerState: { store.state },
-            saveOfferState: { store.save($0) }
+            offerState: { offers.state },
+            requestOfferState: { offers.request($0) }
         )
     }
 }
 
-private final class FakeLaunchAtLoginOfferStore {
-    var state: LaunchAtLoginOfferState
-    var shouldSave: Bool
-    var saved: [LaunchAtLoginOfferState] = []
-    var onSave: ((LaunchAtLoginOfferState) -> Void)?
+@MainActor
+private final class FakeOffers {
+    private(set) var state: LaunchAtLoginOfferState
+    var canRequest = true
+    private(set) var requested: [LaunchAtLoginOfferState] = []
 
-    init(state: LaunchAtLoginOfferState = .notOffered, shouldSave: Bool = true) {
-        self.state = state
-        self.shouldSave = shouldSave
+    init(_ state: LaunchAtLoginOfferState = .notOffered) { self.state = state }
+
+    func request(_ state: LaunchAtLoginOfferState) -> Bool {
+        guard canRequest else { return false }
+        requested.append(state)
+        return true
     }
 
-    func save(_ state: LaunchAtLoginOfferState) -> Bool {
-        guard shouldSave else { return false }
-        self.state = state
-        saved.append(state)
-        onSave?(state)
-        return true
+    /// The service accepts the last request: its snapshot, then the receipt.
+    func commit(on controller: LaunchAtLoginController) {
+        state = requested.last!
+        controller.offerStateChanged()
+        controller.offerCommitted(state)
     }
 }
 
-private final class FakeLaunchAtLoginService: LaunchAtLoginServicing {
+final class FakeLaunchAtLoginService: LaunchAtLoginServicing {
     private var storedStatus: LaunchAtLoginStatus
     var status: LaunchAtLoginStatus {
         get {

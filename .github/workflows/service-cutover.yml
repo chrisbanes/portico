@@ -1,0 +1,180 @@
+name: Service cutover
+
+# Proofs that need a throwaway Mac with no Portico on it: the real released
+# apps against the legacy-writer guard, and a real SMAppService registration.
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  legacy-exclusion:
+    name: Legacy exclusion
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          # The v* tags name the pinned releases.
+          fetch-depth: 0
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.5'
+          cache-dependency-path: helper/go.sum
+
+      - name: Run the released apps against the guard
+        run: Scripts/test-legacy-exclusion-in-vm.sh --ci
+
+      - name: Redact the log
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          log=.build/test-results/legacy-exclusion-vm/summary.log
+          if [[ -f "$log" ]]; then
+            sed -e "s|$HOME|~|g" -e "s|$(hostname)|<host>|g" "$log" >"$RUNNER_TEMP/logs/legacy-exclusion.log"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: legacy-exclusion-log
+          path: ${{ runner.temp }}/logs
+
+  registration:
+    name: Service registration
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.5'
+          cache-dependency-path: helper/go.sum
+
+      - name: Build the Debug app
+        run: |
+          brew install xcodegen
+          ./Scripts/generate-xcode-project.sh
+          xcodebuild -project Portico.xcodeproj -scheme Portico -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build
+          # Moved, not copied: SMAppService may not resolve one of two copies.
+          mv ".build/xcode/Build/Products/Debug/Portico Dev.app" "/Applications/Portico Dev.app"
+
+      - name: Register, quit and unregister the bundled service
+        shell: bash
+        run: |
+          app="/Applications/Portico Dev.app"
+          service="$app/Contents/Helpers/portico-service"
+          bundle=dev.chrisbanes.Portico.Debug
+          job="gui/$(id -u)/$bundle.Service"
+          root="$HOME/Library/Application Support/Portico Dev"
+          mkdir -p "$RUNNER_TEMP/logs"
+          app_pid=""
+          started=$(date +%s)
+          job_loaded() { launchctl print "$job" >/dev/null 2>&1; }
+          job_unloaded() { ! job_loaded; }
+          service_pid() { launchctl print "$job" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3 }'; }
+          service_running() { [[ -n "$(service_pid)" ]]; }
+          exited() { ! kill -0 "$1" 2>/dev/null; }
+          fail() {
+            echo "FAIL: $*"
+            diagnose || true
+            exit 1
+          }
+          # Enough to tell "launchd refused to start it" from "it ran and exited".
+          diagnose() {
+            set +e
+            echo "--- launchd job"
+            # Never its environment.
+            launchctl print "$job" 2>&1 | sed '/environment = {/,/}/d' |
+              grep -iE 'state =|pid =|runs =|exit|reason|error|spawn|program|path =|bundle|properties|constraint|lwcr' ||
+              echo "job not loaded"
+            echo "--- background items"
+            sudo sfltool dumpbtm 2>/dev/null | grep -E "Identifier:.*$bundle|Disposition:.*" | grep -B1 "$bundle"
+            for code in "$app" "$service"; do
+              echo "--- signature of $code"
+              codesign --display --verbose=4 --requirements - "$code" 2>&1
+              codesign --verify --strict --verbose=2 "$code" 2>&1
+              echo "codesign --verify exit $?"
+            done
+            echo "--- system log"
+            sudo /usr/bin/log show --start "@$started" --info --style compact --predicate "
+              (process IN {'launchd', 'smd', 'backgroundtaskmanagementd', 'amfid', 'taskgated', 'syspolicyd', 'xpcproxy'}
+                OR (process == 'kernel' AND eventMessage CONTAINS 'AMFI'))
+              AND (subsystem CONTAINS '$bundle' OR category CONTAINS '$bundle'
+                OR eventMessage CONTAINS '$bundle' OR eventMessage CONTAINS 'portico-service')" 2>&1 |
+              grep -v '^Timestamp' | tail -n 300 | grep . || echo "no matching log lines"
+            echo "--- the service run directly"
+            # An unknown variant exits 2 before any state root is touched.
+            "$service" --variant none 2>&1
+            echo "exit $? (2 means it can run)"
+          }
+          wait_for() {
+            local what=$1 deadline=$((SECONDS + 60))
+            shift
+            until "$@"; do
+              ((SECONDS < deadline)) || fail "timed out waiting for $what"
+              sleep 0.5
+            done
+          }
+          start_app() {
+            "$app/Contents/MacOS/Portico Dev" >/dev/null 2>&1 &
+            app_pid=$!
+          }
+          quit_app() {
+            exited "$app_pid" && fail "the app exited by itself"
+            # A real quit, not a signal: applicationWillTerminate must run. This is
+            # how the app itself asks an older copy to quit; it needs no Automation consent.
+            osascript -l JavaScript -e 'function run(argv) {
+              ObjC.import("AppKit")
+              const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]))
+              if (app.isNil() || !app.terminate) throw new Error("the quit request was not sent")
+            }' "$app_pid" || fail "the app could not be asked to quit"
+            wait_for "the app to quit" exited "$app_pid"
+            wait "$app_pid" || fail "the app did not quit normally"
+          }
+
+          prove() {
+            trap '[[ -z "$app_pid" ]] || kill "$app_pid" 2>/dev/null || true' EXIT
+            job_loaded && fail "the service is already registered"
+            [[ ! -e "$root" ]] || fail "this machine already has a Dev root"
+
+            start_app
+            wait_for "the registered service" service_running
+            pid=$(service_pid)
+            running=$(lsof -a -p "$pid" -d txt -Fn | sed -n 's/^n//p' | grep '/portico-service$' || true)
+            [[ -n "$running" && "$running" -ef "$service" ]] || fail "the job does not run the bundled service: $running"
+            wait_for "the service to commit its state" test -f "$root/service/manifest.json"
+            echo "PASS: the app registered the bundled service, pid $pid"
+
+            quit_app
+            sleep 5
+            [[ "$(service_pid)" == "$pid" ]] || fail "the service did not survive the app's exit"
+            echo "PASS: the service kept pid $pid after the app quit"
+
+            # What an interrupted Turn Off leaves behind; the app finishes it.
+            defaults write "$bundle" BackgroundServiceTurnedOff -bool true
+            start_app
+            wait_for "the app to unregister the service" job_unloaded
+            wait_for "the service to exit" exited "$pid"
+            quit_app
+            echo "PASS: the app unregistered the service and it exited"
+          }
+          (set -e; prove) 2>&1 | sed -e "s|$HOME|~|g" -e "s|$(hostname)|<host>|g" | tee "$RUNNER_TEMP/logs/registration.log"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: registration-log
+          path: ${{ runner.temp }}/logs

@@ -12,12 +12,12 @@ final class PortalConfigurationTests: XCTestCase {
         }
     }
 
-    func testDestinationRejectsMissingExtraAndCrossKindJSONMembers() throws {
+    func testDestinationDecodingRejectsMissingMembersAndUnknownKindsAndSchemes() throws {
         for json in [
             #"{"kind":"localApp"}"#,
-            #"{"kind":"localApp","port":80,"host":"example.com"}"#,
-            #"{"kind":"remoteApp","scheme":"https","host":"example.com","port":443,"extra":true}"#,
             #"{"kind":"remoteApp","scheme":"https","host":"example.com"}"#,
+            #"{"kind":"socket","port":80}"#,
+            #"{"kind":"remoteApp","scheme":"ftp","host":"example.com","port":443}"#,
         ] {
             XCTAssertThrowsError(try JSONDecoder().decode(PortalDestination.self, from: Data(json.utf8)), json)
         }
@@ -27,14 +27,6 @@ final class PortalConfigurationTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(PortalDestination(localAppPort: 1)).localAppPort, 1)
         XCTAssertEqual(try XCTUnwrap(PortalDestination(localAppPort: 65535)).localAppPort, 65535)
         XCTAssertNil(PortalDestination(localAppPort: 0))
-    }
-
-    func testVersionFiveInstallationDefaultsRequireLoggingChoiceAndHaveNotOfferedLogin() {
-        let installation = InstallationRecord()
-
-        XCTAssertEqual(installation.version, 5)
-        XCTAssertEqual(installation.operationalLogging, .undecided)
-        XCTAssertEqual(installation.launchAtLoginOffer, .notOffered)
     }
 
     func testAcceptsDNSLabelAndPortBoundaries() throws {

@@ -3,8 +3,7 @@
 `portico-service` is the per-user Portal-management service from
 [the local service contract](local-service-contract.md). This page covers how
 it runs under launchd and `systemd --user`, where it keeps its state, and how
-its failures show up. Packaging the executable and unit belongs to #85, and
-registering the macOS LaunchAgent belongs to #105.
+its failures show up. Packaging the Linux executable and unit belongs to #85.
 
 ## Variants and roots
 
@@ -133,10 +132,12 @@ regular, 0600, immutable and unchanged before the runtime starts. Otherwise
 the start fails with `migrationGuardMissing`, and nothing re-guards the root
 automatically.
 
-`Scripts/verify-legacy-guard.sh` compiles the reader from every `v*` tag and
-from HEAD, and runs `TestLegacyReadersExcludedAtEveryPhase` against them. CI
+`Scripts/verify-legacy-guard.sh` compiles the reader from every `v*` tag that
+has one, and from `63a15de`, the last commit that had one, and runs `TestLegacyReadersExcludedAtEveryPhase` against them. CI
 runs it in the `Legacy guard` job. `Scripts/test-legacy-exclusion-in-vm.sh`
-repeats the proof with the real released apps in a Tart VM.
+repeats the proof with the real released apps, in a Tart VM or, with `--ci`,
+directly on a disposable GitHub runner. The `Service cutover` workflow runs it
+that way on macOS 26; macOS 27 is untested.
 
 **Uninstalling.** The guards keep the immutable flag after the service is
 removed. Deleting the Portico folder in `~/Library/Application Support`
@@ -148,9 +149,10 @@ fails with "Operation not permitted" until the flag is cleared:
 
 There is no automatic downgrade. To return a root to an older app:
 
-1. Stop the service and prevent its restart: `launchctl bootout
-   gui/$(id -u)/dev.chrisbanes.Portico.Service`, or `...Debug.Service` for Dev,
-   until #105 provides unregistration. Check that `launchctl print` no longer
+1. Stop the service and prevent its restart: turn it off under Background
+   Service in Portico's Settings, then quit Portico. If the app cannot be
+   opened, use `launchctl bootout gui/$(id -u)/dev.chrisbanes.Portico.Service`,
+   or `...Debug.Service` for Dev; that lasts only until the next login. Check that `launchctl print` no longer
    finds the job, and that `lsof` shows nothing holding
    `service-owner.lock`.
 2. Preserve the service state outside the root:
@@ -186,6 +188,52 @@ downgrade steps above; step 3 decides whether the originals can be restored.
 
 `Scripts/test-legacy-exclusion-in-vm.sh` follows these steps in its
 recovery phase.
+
+## Registration by the app (macOS)
+
+`Portico.app` embeds the service at `Contents/Helpers/portico-service` and its
+variant's LaunchAgent in `Contents/Library/LaunchAgents/`. The app registers
+the agent with `SMAppService` and is otherwise only a client: it never reads
+or writes the state root, and nothing replaces an absent service.
+
+**Cutover.** A guard excludes later launches of an older Portico, not one that
+is already running. So before registering, the app asks every other running
+copy with its bundle identifier to quit, and waits up to 20 seconds until those
+apps, and every `portico-helper` of this user for this variant's state root,
+have exited. It never kills either. If one stays, nothing is registered and the
+app says so, with Retry. Then it registers and connects.
+
+**Approval.** When macOS requires approval, the app shows that and opens Login
+Items. It keeps watching while it waits: an older Portico launched meanwhile
+makes it withdraw the registration and wait again, and quitting withdraws it
+too, because nobody would be watching when the approval arrives.
+
+The app cannot close two gaps alone. If it crashes or is force quit while
+approval is pending, the registration stays, so an approval given later starts
+the service even if an older Portico is running by then. And while it is
+watching, it looks every 2 seconds, so an older Portico launched just before
+the approval can overlap with the service for up to that long.
+
+**Status.** A registered agent is only eligible to run. The app shows it as
+connected only after its first snapshot, and as "Service not running" after 15
+seconds without one.
+
+**Turn Off.** Settings can turn the background service off, after a
+confirmation. That unregisters the agent, so every Portal goes offline, and the
+choice survives relaunches until Turn On, which repeats the cutover. It is
+separate from Launch at Login, which only opens the app. Quitting the app
+changes nothing: the service and its Portals keep running.
+
+The `Service registration` job of the `Service cutover` workflow is the proof
+for a Debug build: it registers, quits and unregisters with the real
+`SMAppService` on GitHub's macOS 26 runner. Treat Debug registration as working
+only while that job passes. In its first run macOS accepted and enabled the
+registration, but launchd could not start the service (`spawn failed`, exit 78)
+for a reason not yet known. A Developer ID build and macOS 27 are untested.
+
+**Updates.** A service that is already registered keeps running its old
+executable after the app is updated. Turning it off and on starts the new one;
+doing that automatically belongs to #85.
 
 ## macOS: launchd
 
