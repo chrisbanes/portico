@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/chrisbanes/portico/helper/internal/discovery"
 	"github.com/chrisbanes/portico/helper/internal/installation"
 	"github.com/chrisbanes/portico/helper/internal/ipc"
 	"github.com/chrisbanes/portico/helper/internal/management"
@@ -38,6 +39,13 @@ type fake struct {
 	onDrained func()
 	calls     []call
 	stream    chan service.Snapshot
+
+	// script, after subscribe, streams snapshots and enrolment events in
+	// order. An event waits for resumeEnrolment and takes its request ID.
+	script     []any
+	events     chan service.EnrolmentEvent
+	resumed    chan string
+	candidates []discovery.Candidate
 }
 
 func (f *fake) Call(_ context.Context, method string, m *management.Mutation, params, result any) error {
@@ -47,9 +55,19 @@ func (f *fake) Call(_ context.Context, method string, m *management.Mutation, pa
 	switch method {
 	case "getSnapshot":
 		value = f.snap
+	case "discoverLocalApps":
+		if f.reply != nil {
+			_, err := f.reply(c)
+			return err
+		}
+		value = management.DiscoverResult{Candidates: f.candidates}
 	case "getDiagnostics":
 		value = management.DiagnosticsResult{Report: f.report}
 	case "subscribe":
+		if f.script != nil {
+			f.play()
+			return nil
+		}
 		f.stream = make(chan service.Snapshot, len(f.updates))
 		for _, s := range f.updates {
 			f.stream <- s
@@ -61,12 +79,18 @@ func (f *fake) Call(_ context.Context, method string, m *management.Mutation, pa
 		}
 	default:
 		value = management.Receipt{RequestID: "r", AcceptedRevision: 8, Outcome: service.OutcomeAccepted}
+		if method == "createPortal" {
+			value = management.Receipt{RequestID: "r", AcceptedRevision: 8, PortalID: webID, Outcome: service.OutcomeAccepted}
+		}
 		if f.reply != nil {
 			v, err := f.reply(c)
 			if err != nil {
 				return err
 			}
 			value = v
+		}
+		if method == "resumeEnrolment" && f.resumed != nil {
+			f.resumed <- m.RequestID
 		}
 	}
 	if result == nil {
@@ -79,8 +103,40 @@ func (f *fake) Call(_ context.Context, method string, m *management.Mutation, pa
 	return json.Unmarshal(data, result)
 }
 
-func (f *fake) Snapshots() <-chan service.Snapshot { return f.stream }
-func (f *fake) Close() error                       { return nil }
+// play streams the script over unbuffered channels, so it arrives in order.
+func (f *fake) play() {
+	stream, events := make(chan service.Snapshot), make(chan service.EnrolmentEvent)
+	f.stream, f.events, f.resumed = stream, events, make(chan string, 8)
+	script, resumed := f.script, f.resumed
+	go func() {
+		var requestID string
+		for _, step := range script {
+			switch step := step.(type) {
+			case service.Snapshot:
+				stream <- step
+			case service.EnrolmentEvent:
+				if requestID == "" {
+					requestID = <-resumed
+				}
+				if step.RequestID == "" {
+					step.RequestID = requestID
+				}
+				events <- step
+			}
+		}
+		if f.hang {
+			if f.onDrained != nil {
+				f.onDrained()
+			}
+			return
+		}
+		close(stream)
+	}()
+}
+
+func (f *fake) Snapshots() <-chan service.Snapshot       { return f.stream }
+func (f *fake) Enrolment() <-chan service.EnrolmentEvent { return f.events }
+func (f *fake) Close() error                             { return nil }
 
 func (f *fake) methods() []string {
 	var names []string
@@ -135,7 +191,7 @@ func cli(f *fake, args ...string) outcome {
 
 func TestUsage(t *testing.T) {
 	for _, args := range [][]string{
-		{}, {"create"}, {"status"}, {"list", "web"}, {"list", "--wait"}, {"stop", "web", "--yes"},
+		{}, {"nope"}, {"status"}, {"list", "web"}, {"list", "--wait"}, {"stop", "web", "--yes"},
 		{"list", "--variant", "staging"}, {"list", "--variant", "test"}, {"list", "--variant", "test", "--runtime-dir", "rel"},
 		{"list", "--runtime-dir", "/tmp"}, {"list", "--nope"},
 		{"edit", "web", "localhost"}, {"edit", "web", "70000"}, {"edit", "web", "ftp://h:1"},

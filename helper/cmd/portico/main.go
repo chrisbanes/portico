@@ -1,4 +1,4 @@
-// portico is the command line client for Portals that already exist. It
+// portico is the command line client of a Portico installation. It
 // speaks management v1 to portico-service; the service owns every domain
 // rule. See docs/cli.md.
 package main
@@ -10,13 +10,17 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/chrisbanes/portico/helper/internal/installation"
 	"github.com/chrisbanes/portico/helper/internal/ipc"
 	"github.com/chrisbanes/portico/helper/internal/management"
 	"github.com/chrisbanes/portico/helper/internal/portal"
@@ -34,13 +38,23 @@ commands:
   stop <portal>
   edit <portal> <port | http(s)://host:port>
   remove <portal>
+  logging [enabled|disabled]
+  discover
+  create <name> <port | http(s)://host:port>
+  login <portal>
 
 <portal> is a UUID, or a Portal Name that only one Portal has.
+
+logging is one choice for all Portals: whether Tailscale's standard
+operational support logs are sent to Tailscale. It must be made before the
+first create.
 
 flags:
   --json          print one JSON document
   --wait          start, stop, remove: wait for the runtime to follow
                   edit: confirm only the saved destination
+                  create, login: follow sign-in until the Portal is online
+  --no-browser    login, create --wait: do not open the sign-in page
   --yes           remove: do not ask for confirmation
   --variant       production (default), dev or test
   --runtime-dir   test variant only: absolute directory of the management endpoint
@@ -63,6 +77,7 @@ const (
 type client interface {
 	Call(ctx context.Context, method string, mutation *management.Mutation, params, result any) error
 	Snapshots() <-chan service.Snapshot
+	Enrolment() <-chan service.EnrolmentEvent
 	Close() error
 }
 
@@ -71,6 +86,8 @@ type env struct {
 	stdin          io.Reader
 	terminal       bool // stdin is a terminal
 	stdout, stderr io.Writer
+	// openURL shows a page in the user's browser, where there is one.
+	openURL func(url string) error
 }
 
 func main() {
@@ -84,7 +101,43 @@ func main() {
 		terminal: err == nil && info.Mode()&os.ModeCharDevice != 0,
 		stdout:   os.Stdout,
 		stderr:   os.Stderr,
+		openURL: func(url string) error {
+			return openWith(opener(runtime.GOOS, os.Getenv), url)
+		},
 	}))
+}
+
+// opener is the command that opens a URL, or "" where the user would not see
+// a browser.
+func opener(goos string, getenv func(string) string) string {
+	switch {
+	case getenv("SSH_CONNECTION") != "":
+	case goos == "darwin":
+		return "open"
+	case goos == "linux" && (getenv("DISPLAY") != "" || getenv("WAYLAND_DISPLAY") != ""):
+		return "xdg-open"
+	}
+	return ""
+}
+
+// openWith runs name on url. xdg-open can last as long as the browser does,
+// so a command still running after a few seconds is left alone.
+func openWith(name, url string) error {
+	if name == "" {
+		return nil
+	}
+	cmd := exec.Command(name, url)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		return nil
+	}
 }
 
 func dialService(ctx context.Context, variant ipc.Variant, runtimeDir string) (client, error) {
@@ -109,6 +162,7 @@ type options struct {
 	command          string
 	args             []string
 	json, wait, yes  bool
+	noBrowser        bool
 	variant          ipc.Variant
 	runtimeDir       string
 	destinationInput portal.Destination
@@ -117,9 +171,10 @@ type options struct {
 var argCounts = map[string][2]int{
 	"list": {0, 0}, "status": {1, 1}, "url": {1, 1}, "diagnostics": {0, 1},
 	"start": {1, 1}, "stop": {1, 1}, "edit": {2, 2}, "remove": {1, 1},
+	"logging": {0, 1}, "discover": {0, 0}, "create": {2, 2}, "login": {1, 1},
 }
 
-var mutating = []string{"start", "stop", "edit", "remove"}
+var waitable = []string{"start", "stop", "edit", "remove", "create", "login"}
 
 // parse accepts flags before, between and after the positional arguments.
 func parse(args []string) (options, error) {
@@ -129,6 +184,7 @@ func parse(args []string) (options, error) {
 	flags.BoolVar(&o.json, "json", false, "")
 	flags.BoolVar(&o.wait, "wait", false, "")
 	flags.BoolVar(&o.yes, "yes", false, "")
+	flags.BoolVar(&o.noBrowser, "no-browser", false, "")
 	variant := flags.String("variant", "production", "")
 	flags.StringVar(&o.runtimeDir, "runtime-dir", "", "")
 	var positional []string
@@ -152,10 +208,15 @@ func parse(args []string) (options, error) {
 		return o, errors.New("unknown command " + strconv.Quote(o.command))
 	case len(o.args) < count[0] || len(o.args) > count[1]:
 		return o, errors.New("wrong number of arguments for " + o.command)
-	case o.wait && !slices.Contains(mutating, o.command):
+	case o.wait && !slices.Contains(waitable, o.command):
 		return o, errors.New("--wait does not apply to " + o.command)
 	case o.yes && o.command != "remove":
 		return o, errors.New("--yes applies only to remove")
+	case o.noBrowser && o.command != "login" && !(o.command == "create" && o.wait):
+		return o, errors.New("--no-browser applies only to login and create --wait")
+	case o.command == "logging" && len(o.args) == 1 &&
+		o.args[0] != string(installation.LoggingEnabled) && o.args[0] != string(installation.LoggingDisabled):
+		return o, errors.New("logging is enabled or disabled")
 	}
 	switch *variant {
 	case "production":
@@ -173,7 +234,7 @@ func parse(args []string) (options, error) {
 	if o.variant != ipc.Test && o.runtimeDir != "" {
 		return o, errors.New("--runtime-dir applies only to --variant test")
 	}
-	if o.command == "edit" {
+	if o.command == "edit" || o.command == "create" {
 		var err error
 		if o.destinationInput, err = parseDestination(o.args[1]); err != nil {
 			return o, err

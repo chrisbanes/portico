@@ -10,6 +10,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/chrisbanes/portico/helper/internal/discovery"
 	"github.com/chrisbanes/portico/helper/internal/installation"
 	"github.com/chrisbanes/portico/helper/internal/ipc"
 	"github.com/chrisbanes/portico/helper/internal/management"
@@ -28,6 +29,10 @@ type document struct {
 	Receipt *management.Receipt      `json:"receipt,omitempty"`
 	Wait    *waitResult              `json:"wait,omitempty"`
 	Error   *wireError               `json:"error,omitempty"`
+
+	Logging           installation.Logging  `json:"logging,omitempty"`
+	Candidates        []discovery.Candidate `json:"candidates,omitzero"`
+	AuthenticationURL string                `json:"authenticationURL,omitempty"`
 }
 
 type wireError struct {
@@ -64,6 +69,8 @@ func callFailure(err error) *failure {
 			f.exit = exitPortal
 		case service.CodeConfirmationRequired:
 			f.exit = exitConfirm
+		case service.CodeLoggingChoiceRequired:
+			f.message += ": " + loggingHint
 		case service.CodeRevisionConflict:
 			f.message += ": the state changed since it was read; check it and run the command again"
 		}
@@ -202,7 +209,7 @@ func (s *session) printReport(report string) {
 }
 
 // printAccepted tells a human the intent is in before any waiting starts.
-func (s *session) printAccepted(p service.PortalSnapshot, r management.Receipt) {
+func (s *session) printAccepted(subject string, r management.Receipt) {
 	if s.o.json {
 		return
 	}
@@ -210,7 +217,7 @@ func (s *session) printAccepted(p service.PortalSnapshot, r management.Receipt) 
 	if r.Outcome == service.OutcomeNoOp {
 		verb = "No change"
 	}
-	fmt.Fprintf(s.stdout, "%s: %s %s\n", verb, s.o.command, p.Name)
+	fmt.Fprintf(s.stdout, "%s: %s %s\n", verb, s.o.command, subject)
 }
 
 func (s *session) printReceipt(r management.Receipt, wait *waitResult) {

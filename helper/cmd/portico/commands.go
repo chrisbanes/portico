@@ -75,9 +75,16 @@ func (s *session) run(ctx context.Context) *failure {
 	if failed != nil {
 		return failed
 	}
-	if s.o.command == "list" {
+	switch s.o.command {
+	case "list":
 		s.printList(snap.Portals)
 		return nil
+	case "logging":
+		return s.logging(ctx, snap)
+	case "discover":
+		return s.discover(ctx)
+	case "create":
+		return s.create(ctx, snap.Revision)
 	}
 	p, failed := find(snap.Portals, s.o.args[0])
 	if failed != nil {
@@ -90,6 +97,8 @@ func (s *session) run(ctx context.Context) *failure {
 		return s.printURL(p)
 	case "diagnostics":
 		return s.diagnostics(ctx, p.ID)
+	case "login":
+		s.login(ctx, p.ID)
 	default:
 		return s.mutate(ctx, snap.Revision, p)
 	}
@@ -187,13 +196,19 @@ func (s *session) mutate(ctx context.Context, revision uint64, p service.PortalS
 	if failed != nil {
 		return failed
 	}
-	s.printAccepted(p, receipt)
+	s.printAccepted(p.Name, receipt)
 	if !s.o.wait {
 		s.printReceipt(receipt, nil)
 		return nil
 	}
 	outcome := s.await(ctx, p.ID, receipt)
 	s.printReceipt(receipt, &outcome)
+	s.finish(outcome)
+	return nil
+}
+
+// finish sets the exit status of a wait that printed its own result.
+func (s *session) finish(outcome waitResult) {
 	switch {
 	case outcome.Satisfied:
 	case outcome.Reason == reasonDetached:
@@ -201,7 +216,6 @@ func (s *session) mutate(ctx context.Context, revision uint64, p service.PortalS
 	default:
 		s.exit = exitUnsatisfied
 	}
-	return nil
 }
 
 // send makes one mutation and recovers an uncertain outcome under the same
@@ -244,18 +258,20 @@ type waitResult struct {
 
 const reasonDetached = "detached"
 
+// lost is why a wait ends when the connection does.
+func lost(ctx context.Context) waitResult {
+	if ctx.Err() != nil {
+		return waitResult{Reason: reasonDetached}
+	}
+	return waitResult{Reason: "disconnected"}
+}
+
 // await follows snapshots from the accepted revision until the runtime has
 // done what receipt asked, or evidently will not. Detaching leaves the
 // accepted intent in place.
 func (s *session) await(ctx context.Context, portalID string, receipt management.Receipt) waitResult {
-	lost := func() waitResult {
-		if ctx.Err() != nil {
-			return waitResult{Reason: reasonDetached}
-		}
-		return waitResult{Reason: "disconnected"}
-	}
 	if err := s.call(ctx, "subscribe", nil, nil, nil); err != nil {
-		return lost()
+		return lost(ctx)
 	}
 	for {
 		select {
@@ -263,7 +279,7 @@ func (s *session) await(ctx context.Context, portalID string, receipt management
 			return waitResult{Reason: reasonDetached}
 		case snap, ok := <-s.c.Snapshots():
 			if !ok {
-				return lost()
+				return lost(ctx)
 			}
 			if snap.Revision < receipt.AcceptedRevision {
 				continue
@@ -278,12 +294,7 @@ func (s *session) await(ctx context.Context, portalID string, receipt management
 // settled reports whether snap shows the command done, or why it will not be.
 // Neither means keep waiting.
 func (s *session) settled(snap service.Snapshot, portalID string) (bool, string) {
-	var p *service.PortalSnapshot
-	for i := range snap.Portals {
-		if snap.Portals[i].ID == portalID {
-			p = &snap.Portals[i]
-		}
-	}
+	p := portalIn(snap, portalID)
 	if p == nil {
 		if s.o.command == "remove" {
 			return true, ""
@@ -342,6 +353,15 @@ func (s *session) settled(snap service.Snapshot, portalID string) (bool, string)
 		return false, snap.Service.Runtime
 	}
 	return false, ""
+}
+
+func portalIn(snap service.Snapshot, id string) *service.PortalSnapshot {
+	for i := range snap.Portals {
+		if snap.Portals[i].ID == id {
+			return &snap.Portals[i]
+		}
+	}
+	return nil
 }
 
 func newRequestID() string {

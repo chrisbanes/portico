@@ -16,7 +16,6 @@ import (
 	"github.com/chrisbanes/portico/helper/internal/ipc"
 	"github.com/chrisbanes/portico/helper/internal/management"
 	"github.com/chrisbanes/portico/helper/internal/portal"
-	"github.com/chrisbanes/portico/helper/internal/service"
 )
 
 // The built CLI against the built service, on its fake runtime.
@@ -59,7 +58,7 @@ func TestAgainstService(t *testing.T) {
 			t.Log(log.String())
 		}
 	})
-	id := seed(t, run)
+	ready(t, run)
 
 	cli := func(args ...string) document {
 		t.Helper()
@@ -75,6 +74,18 @@ func TestAgainstService(t *testing.T) {
 		}
 		return d
 	}
+	if d := cli("logging"); d.Logging != installation.LoggingUndecided {
+		t.Fatalf("logging: %+v", d)
+	}
+	if d := cli("logging", "disabled"); d.Receipt == nil {
+		t.Fatalf("logging disabled: %+v", d)
+	}
+	created := cli("create", "web", "3000")
+	if created.Receipt == nil || created.Receipt.PortalID == "" {
+		t.Fatalf("create: %+v", created)
+	}
+	id := created.Receipt.PortalID
+	// The fake runtime reports no status, so sign-in is not reachable here.
 	if d := cli("list"); len(d.Portals) != 1 || d.Portals[0].ID != id {
 		t.Fatalf("list: %+v", d.Portals)
 	}
@@ -95,8 +106,8 @@ func TestAgainstService(t *testing.T) {
 	}
 }
 
-// seed waits for the service and creates a Portal, which the CLI cannot.
-func seed(t *testing.T, runtimeDir string) string {
+// ready waits for the service to answer.
+func ready(t *testing.T, runtimeDir string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -104,33 +115,15 @@ func seed(t *testing.T, runtimeDir string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var c *management.Client
 	for {
-		if c, err = management.Dial(ctx, endpoint); err == nil {
-			break
+		c, err := management.Dial(ctx, endpoint)
+		if err == nil {
+			c.Close()
+			return
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			t.Fatal("service never answered:", err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	defer c.Close()
-	mutate := func(method string, params any) management.Receipt {
-		var snap service.Snapshot
-		if err := c.Call(ctx, "getSnapshot", nil, nil, &snap); err != nil {
-			t.Fatal(err)
-		}
-		var receipt management.Receipt
-		m := &management.Mutation{RequestID: newRequestID(), IssuedAt: time.Now(), ExpectedRevision: snap.Revision}
-		if err := c.Call(ctx, method, m, params, &receipt); err != nil {
-			t.Fatal(method, err)
-		}
-		return receipt
-	}
-	mutate("setOperationalLogging", service.SetOperationalLoggingParams{Logging: installation.LoggingDisabled})
-	return mutate("createPortal", service.CreatePortalParams{
-		Name:         "web",
-		Destination:  portal.Destination{Kind: portal.DestinationLocalApp, Port: 3000},
-		PublicAccess: portal.PublicAccessModePrivate,
-	}).PortalID
 }
