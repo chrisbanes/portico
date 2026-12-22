@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import XCTest
 
 /// Only what needs a real window server: activation, scenes, keyboard, focus
@@ -238,8 +238,18 @@ final class PorticoUITests: XCTestCase {
 
     private func assertOneFocusedManagementWindow(_ app: XCUIApplication, line: UInt = #line) {
         let windows = app.windows.matching(NSPredicate(format: "identifier == %@", "management"))
-        XCTAssertTrue(focusedManagementWindow(app).waitForExistence(timeout: 3), app.debugDescription, line: line)
-        XCTAssertEqual(windows.count, 1, app.debugDescription, line: line)
+        XCTAssertTrue(focusedManagementWindow(app).waitForExistence(timeout: 3), focusSummary(app), line: line)
+        XCTAssertEqual(windows.count, 1, focusSummary(app), line: line)
+    }
+
+    /// One line, because the CI log keeps only the first line of a failure.
+    private func focusSummary(_ app: XCUIApplication) -> String {
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasKeyboardFocus == true"))
+        func names(_ query: XCUIElementQuery) -> String {
+            query.allElementsBoundByIndex.map { "\($0.elementType.rawValue):\($0.identifier)" }.joined(separator: ", ")
+        }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none"
+        return "app state \(app.state.rawValue), frontmost \(frontmost), windows [\(names(app.windows))], focused [\(names(focused))]"
     }
 
     private func focusedManagementWindow(_ app: XCUIApplication) -> XCUIElement {

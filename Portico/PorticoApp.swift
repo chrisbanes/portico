@@ -65,7 +65,7 @@ private struct MenuBarLabel: View {
             .onChange(of: managementRouting.presentsWindow, initial: true) { _, presentsWindow in
                 guard presentsWindow else { return }
                 managementRouting.presentsWindow = false
-                windowActivation.present { openWindow(id: "management") }
+                windowActivation.present("management") { openWindow(id: "management") }
             }
     }
 }
@@ -99,7 +99,7 @@ private struct PorticoCommands: Commands {
     }
 
     private func presentWindow(id: String) {
-        windowActivation.present {
+        windowActivation.present(id) {
             openWindow(id: id)
         }
     }
@@ -1073,7 +1073,7 @@ private struct PortalView: View {
     }
 
     private func presentWindow(id: String) {
-        windowActivation.present {
+        windowActivation.present(id) {
             openWindow(id: id)
         }
     }
