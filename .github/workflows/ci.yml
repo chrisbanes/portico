@@ -58,7 +58,7 @@ jobs:
             packages: ./...
           # cmd/portico-helper is darwin-only.
           - os: ubuntu-24.04
-            packages: ./internal/... ./cmd/portico-service
+            packages: ./internal/... ./cmd/portico-service ./cmd/portico
     runs-on: ${{ matrix.os }}
     env:
       CGO_ENABLED: '1'
@@ -77,10 +77,11 @@ jobs:
         if: runner.os == 'macOS'
         run: go build ./cmd/portico-helper
 
-      - name: Build Go service
+      - name: Build Go service and CLI
         run: |
           go build -o "$RUNNER_TEMP/portico-service" ./cmd/portico-service
           go build -tags porticofake -o "$RUNNER_TEMP/portico-service-fake" ./cmd/portico-service
+          go build -o "$RUNNER_TEMP/portico" ./cmd/portico
 
       - name: Test Go helper
         run: go test -race ${{ matrix.packages }}
