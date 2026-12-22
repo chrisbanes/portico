@@ -3,8 +3,8 @@
 Design contract for [#102](https://github.com/chrisbanes/portico/issues/102),
 implementing the approved architecture in [#81](https://github.com/chrisbanes/portico/issues/81)
 and [#82](https://github.com/chrisbanes/portico/issues/82).
-This document specifies future behaviour. It does not claim a working service,
-a completed migration, or actual tailnet qualification. Baseline inspected:
+The service (#103, #104) and the SwiftUI client (#105) implement it on macOS.
+It does not claim actual tailnet qualification. Baseline inspected:
 `6266f94579664ec860151bafc33f9985ca5352e9` (installation v5, private helper protocol v7,
 Tailscale v1.102.0). See the [coverage map](ui-coverage-migration.md) and
 [superseding ADR](adr/0009-local-go-management-service.md).
@@ -512,6 +512,8 @@ evidence holds:
   after it is installed, not a legacy UI and helper already running. Before
   registering the service, #105's upgrade orchestration must ask the old UI
   to quit and await its helper's termination.
+  [Registration by the app](service-lifecycle.md#registration-by-the-app-macos)
+  describes how it does.
 - **Uninstall.** The guards keep `uchg` after the service is removed, so
   removing the state root needs `chflags -R nouchg` first. The uninstaller
   (#85) must clear it.
@@ -602,8 +604,12 @@ claimed by #102. Enrolment resumption has the separate AUTH-1 gate.
 | `fastlane/Fastfile`, `.github/workflows/ci.yml`, release workflow, README/release instructions and Homebrew cask generator/tap | Add Linux Go build/race CI, service lifecycle lanes, signing/artifact/cask tests; no unreviewed release mutation here (#104/#85) |
 | ADRs 0001–0008; old #82 plan | Supersession/retention in ADR 0009; no reuse of obsolete Swift/XPC-only plan |
 
+The Swift files above name the baseline; #105 deleted `PortalStore`,
+`HelperSupervisor`, `ProcessHelperLauncher`, `HelperProtocol` and
+`LocalAppReachability`, and the private v7 helper has no production caller.
+
 Resolved here: command/observation/retry semantics, platform privilege boundary,
 coverage allocation, migration phases and downgrade limits. Still unproved:
-AUTH-1 enrolment resumption, MIG-1 legacy exclusion, actual installed platform lifecycle,
-packaged artifacts and real-tailnet continuity. They are downstream acceptance
-gates, not grounds to relabel implementation ready merely because docs merge.
+AUTH-1 enrolment resumption, MIG-1 exclusion of the real released apps, actual
+installed platform lifecycle with real `SMAppService` registration, packaged
+artifacts and real-tailnet continuity. They are downstream acceptance gates, not grounds to relabel implementation ready merely because docs merge.

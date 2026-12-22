@@ -1,5 +1,9 @@
 # Require exact helper protocol versions
 
+**Status:** historical. Since #105 no shipped app uses the helper protocol; it
+still describes v0.0.1 and v0.0.2. The app and service use management v1 from
+the [service contract](../local-service-contract.md).
+
 The macOS app and bundled helper support only exact-matching protocol versions.
 Full desired-set reconciliation introduces protocol version 2 because it
 replaces imperative lifecycle commands and a new app must not pass a version-1
