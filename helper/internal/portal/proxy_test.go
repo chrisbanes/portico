@@ -2015,6 +2015,97 @@ func TestProxyServerHijackTracking(t *testing.T) {
 	waitForSignal(t, exited, "second hijacked handler exit")
 }
 
+func TestProxyCloseHonorsDeadlineWhenHijackedCloseStalls(t *testing.T) {
+	rawListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseClose) }) }
+	t.Cleanup(release)
+
+	listener := &stalledConnCloseListener{
+		Listener:     rawListener,
+		closeEntered: closeEntered,
+		releaseClose: releaseClose,
+	}
+	hijacked := make(chan struct{}, 1)
+	handler := http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := http.NewResponseController(writer).Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n\r\n")
+		_ = rw.Flush()
+		hijacked <- struct{}{}
+		_, _ = io.Copy(io.Discard, rw)
+		_ = conn.Close()
+	})
+	proxy := startProxyServer(context.Background(), listener, handler, nil)
+	t.Cleanup(func() {
+		release()
+		_ = proxy.close(context.Background())
+	})
+
+	client, err := net.Dial("tcp", rawListener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: example\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitForSignal(t, hijacked, "hijacked connection")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = proxy.close(ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("proxy.close = %v, want DeadlineExceeded", err)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("proxy.close took %v, exceeded deadline", elapsed)
+	}
+	waitForSignal(t, closeEntered, "stalled hijacked conn Close")
+}
+
+type stalledConnCloseListener struct {
+	net.Listener
+	closeEntered chan struct{}
+	releaseClose chan struct{}
+	enterOnce    sync.Once
+}
+
+func (l *stalledConnCloseListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &stalledCloseConn{
+		Conn:         conn,
+		closeEntered: l.closeEntered,
+		releaseClose: l.releaseClose,
+		enterOnce:    &l.enterOnce,
+	}, nil
+}
+
+type stalledCloseConn struct {
+	net.Conn
+	closeEntered chan struct{}
+	releaseClose chan struct{}
+	enterOnce    *sync.Once
+}
+
+func (c *stalledCloseConn) Close() error {
+	c.enterOnce.Do(func() { close(c.closeEntered) })
+	<-c.releaseClose
+	return c.Conn.Close()
+}
+
 type flakyCloseListener struct {
 	net.Listener
 	failuresRemaining atomic.Int32

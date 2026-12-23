@@ -469,9 +469,13 @@ func (p *proxyServer) close(ctx context.Context) error {
 		}()
 		return ctx.Err()
 	}
-	p.handler.closeHijacked()
+	// ReverseProxy half-closes and waits for the client; close hijacked conns inside the wait goroutine so stalled closes honor ctx.
 	waitDone := make(chan struct{})
-	go func() { p.handler.wait(); close(waitDone) }()
+	go func() {
+		p.handler.closeHijacked()
+		p.handler.wait()
+		close(waitDone)
+	}()
 	select {
 	case <-waitDone:
 	case <-ctx.Done():
@@ -589,10 +593,6 @@ type hijackTrackingResponseWriter struct {
 
 func (w *hijackTrackingResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
-}
-
-func (w *hijackTrackingResponseWriter) Flush() {
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *hijackTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {

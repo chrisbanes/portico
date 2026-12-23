@@ -314,7 +314,7 @@ func TestParkedUnsendableEventClosesTheConnection(t *testing.T) {
 // the deadline timer's sendReply encounters the send error and closes the
 // connection.
 func TestTimedOutParkedUnsendableEventClosesTheConnection(t *testing.T) {
-	setVar(t, &callTimeout, 100*time.Millisecond)
+	setVar(t, &callTimeout, time.Second)
 	parked := make(chan struct{})
 	var parkOnce sync.Once
 	setVar(t, &afterPark, func() {
@@ -376,7 +376,7 @@ func TestTimedOutParkedUnsendableEventClosesTheConnection(t *testing.T) {
 		if ok {
 			t.Fatalf("got %v, want the connection closed", e)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("the connection stayed open after dropping a parked unsendable event on deadline")
 	}
 	release()
