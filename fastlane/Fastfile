@@ -9,6 +9,7 @@ REPOSITORY = "chrisbanes/portico"
 ROOT = File.expand_path("..", __dir__)
 PROJECT = File.join(ROOT, "Portico.xcodeproj")
 ARCHITECTURES = %w[arm64].freeze
+LINUX_ARCHITECTURES = %w[amd64 arm64].freeze
 ENV["HOMEBREW_NO_AUTO_UPDATE"] ||= "1"
 
 def script(name)
@@ -33,6 +34,14 @@ end
 
 def release_asset_name(version, architecture)
   "Portico-#{version}-#{architecture}.dmg"
+end
+
+def linux_release_asset_name(version, architecture)
+  "portico-#{version}-linux-#{architecture}.tar.gz"
+end
+
+def linux_release_checksum_name(version, architecture)
+  "#{linux_release_asset_name(version, architecture)}.sha256"
 end
 
 def build_release_dmg(version:, architecture:, output_directory:, signing_identity:, api_key:)
@@ -157,7 +166,10 @@ platform :mac do
     tap_token = require_environment("HOMEBREW_TAP_TOKEN")
     tag = "v#{version}"
     asset_names = ARCHITECTURES.to_h { |architecture| [architecture, release_asset_name(version, architecture)] }
+    linux_asset_names = LINUX_ARCHITECTURES.to_h { |architecture| [architecture, linux_release_asset_name(version, architecture)] }
+    linux_checksum_names = LINUX_ARCHITECTURES.to_h { |architecture| [architecture, linux_release_checksum_name(version, architecture)] }
     output_directory = File.join(require_environment("RUNNER_TEMP"), "release")
+    linux_output_directory = File.join(output_directory, "linux")
     download_directory = File.join(require_environment("RUNNER_TEMP"), "release-download")
 
     # The list endpoint includes drafts; the by-tag endpoint returns only published releases.
@@ -183,11 +195,22 @@ platform :mac do
     missing_architectures = asset_names.filter_map do |architecture, asset_name|
       architecture unless existing_asset_names.include?(asset_name)
     end
+    # Archives are not reproducible, so if either the archive or its checksum is
+    # missing on a retry, rebuild and upload both together with --clobber.
+    missing_linux_architectures = LINUX_ARCHITECTURES.reject do |architecture|
+      existing_asset_names.include?(linux_asset_names[architecture]) &&
+        existing_asset_names.include?(linux_checksum_names[architecture])
+    end
     built_dmgs = if missing_architectures.empty?
                    {}
                  else
                    build(version: version, output_directory: output_directory, architectures: missing_architectures)
                  end
+    unless missing_linux_architectures.empty?
+      FileUtils.rm_rf(linux_output_directory)
+      FileUtils.mkdir_p(linux_output_directory)
+      sh(script("package-linux.sh"), version, linux_output_directory, *missing_linux_architectures)
+    end
 
     if release.nil?
       release = set_github_release(
@@ -203,6 +226,11 @@ platform :mac do
     built_dmgs.each_value do |dmg_path|
       sh("gh", "release", "upload", tag, dmg_path, "--repo", REPOSITORY)
     end
+    missing_linux_architectures.each do |architecture|
+      archive_path = File.join(linux_output_directory, linux_asset_names[architecture])
+      checksum_path = File.join(linux_output_directory, linux_checksum_names[architecture])
+      sh("gh", "release", "upload", tag, archive_path, checksum_path, "--repo", REPOSITORY, "--clobber")
+    end
 
     FileUtils.rm_rf(download_directory)
     FileUtils.mkdir_p(download_directory)
@@ -213,6 +241,21 @@ platform :mac do
       sh("cmp", "--silent", built_dmg, downloaded_dmg) unless built_dmg.nil?
       sh(script("verify-release-artifact.sh"), version, architecture, downloaded_dmg)
       [architecture, downloaded_dmg]
+    end
+    LINUX_ARCHITECTURES.each do |architecture|
+      archive_name = linux_asset_names[architecture]
+      checksum_name = linux_checksum_names[architecture]
+      sh("gh", "release", "download", tag, "--repo", REPOSITORY, "--pattern", archive_name, "--dir", download_directory)
+      sh("gh", "release", "download", tag, "--repo", REPOSITORY, "--pattern", checksum_name, "--dir", download_directory)
+      downloaded_archive = File.join(download_directory, archive_name)
+      downloaded_checksum = File.join(download_directory, checksum_name)
+      if missing_linux_architectures.include?(architecture)
+        sh("cmp", "--silent", File.join(linux_output_directory, archive_name), downloaded_archive)
+        sh("cmp", "--silent", File.join(linux_output_directory, checksum_name), downloaded_checksum)
+      end
+      expected_checksum = "#{Digest::SHA256.file(downloaded_archive).hexdigest}  #{archive_name}\n"
+      actual_checksum = File.read(downloaded_checksum)
+      UI.user_error!("Checksum mismatch for #{archive_name}") unless actual_checksum == expected_checksum
     end
     checksums = downloaded_dmgs.transform_values { |dmg_path| Digest::SHA256.file(dmg_path).hexdigest }
     begin
