@@ -63,10 +63,31 @@ window without leaving the menu bar.
 Access remains governed by your Tailscale tailnet policy. Portico provides the
 private doorway; it does not add a second application-level authorization layer.
 
+### The background service
+
+Your Portals run in `portico-service`, a per-user background service bundled
+with the app. The app registers it with macOS, which starts it when you log in
+and restarts it after a failure. The app and the
+[`portico` command line client](docs/cli.md) are only its clients:
+
+- Quitting Portico does not stop your Portals. Logging out or shutting down
+  does.
+- macOS may ask you to approve the service in Login Items first. The app shows
+  this, with a button that opens those settings.
+- **Turn Off…** under **Background Service** in Settings stops the service and
+  takes every Portal offline until you turn it on again.
+- **Launch at Login** is separate and only opens the app.
+
+Releases up to v0.0.2 predate the service: their Portals stop when you quit the
+app. Once the service has taken over their data, those versions can no longer
+use it, and there is no automatic downgrade. [Service
+lifecycle](docs/service-lifecycle.md) covers the takeover, updates, recovery and
+uninstalling.
+
 ## Current status
 
 Portico is in active development. The repository is the source of truth for
-the current executable and helper behaviour. For current product terminology
+the current app and service behaviour. For current product terminology
 and direction, see the [domain language](CONTEXT.md), [roadmap](docs/roadmap.md),
 [architectural decisions](docs/adr/), and [ADR 0007: Route destination
 connections through the Mac](docs/adr/0007-route-destination-connections-through-the-mac.md).
@@ -111,25 +132,42 @@ xcodebuild \
 open ".build/xcode/Build/Products/Debug/Portico Dev.app"
 ```
 
-Run the Swift unit tests, native UI tests, and Go helper tests:
+Opening Portico Dev registers its own background service, which keeps running
+after you quit. It has separate state from the production app and no Launch at
+Login. After a rebuild, turn the service off and on in Settings to run the new
+one.
+
+Run the Swift unit tests and the Go tests:
 
 ```shell
-bundle install
-bundle exec fastlane mac test
-(cd helper && go build ./cmd/portico-helper && go test ./...)
+xcodebuild \
+  -project Portico.xcodeproj \
+  -scheme Portico \
+  -destination 'platform=macOS' \
+  -derivedDataPath .build/xcode \
+  test
+(cd helper && go test ./...)
 ```
 
-For the generated-project check and local app smoke test, see the scripts in
-[`Scripts/`](Scripts/).
+Run the native UI tests in a disposable VM with `./Scripts/test-ui-in-vm.sh`,
+which needs [Tart](https://tart.run) and an image of about 81 GB. On your own
+Mac they close a running Portico Dev and take over the keyboard and mouse. CI
+runs them with `bundle exec fastlane mac test`, together with the unit tests and
+the local app smoke test, so do not use that lane on a Mac you are working on.
 
-The [`portico` command line client](docs/cli.md) manages existing Portals
-through `portico-service`. It is built from source and not yet packaged.
+For the generated-project check, the local app smoke test, and the service
+lifecycle check, see the scripts in [`Scripts/`](Scripts/).
+
+The [`portico` command line client](docs/cli.md) creates, signs in and manages
+Portals through `portico-service`. It is built from source and not yet packaged.
 
 ## Releases
 
 Each release has one macOS 14+ DMG, `Portico-<version>-arm64.dmg`, for Apple
-Silicon Macs. It contains an arm64 app and embedded helper, signed, notarized,
-and stapled. Intel Macs are not supported from 0.0.3 onward
+Silicon Macs. It contains an arm64 app with the embedded `portico-service` and
+its LaunchAgent, signed, notarized, and stapled. Releases up to v0.0.2 contain
+the older helper instead, and registering the service from a Developer ID build
+is untested. Intel Macs are not supported from 0.0.3 onward
 ([ADR 0008](docs/adr/0008-ship-arm64-only-releases.md)). The Homebrew cask
 installs the DMG on Apple Silicon only; Portico does not check for, download,
 or install updates itself.
@@ -169,7 +207,7 @@ bundle exec fastlane mac build version:0.1.0
 
 Keep the Developer ID certificate and App Store Connect team API key outside
 the repository. Before configuring credentials, the arm64
-helper build can be verified locally with:
+service build can be verified locally with:
 
 ```shell
 ./Scripts/verify-helper-architectures.sh
@@ -186,8 +224,9 @@ helper build can be verified locally with:
 
 ## Local service design
 
-The approved Go service architecture is specified in the
+The app and the command line client manage Portals through the Go service. Its
+design and tests are described in the
 [management contract](docs/local-service-contract.md),
+[service lifecycle](docs/service-lifecycle.md),
 [native UI coverage migration](docs/ui-coverage-migration.md), and
 [architecture decision](docs/adr/0009-local-go-management-service.md).
-These describe the planned migration; the current app still owns Portal management.

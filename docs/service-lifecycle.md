@@ -92,11 +92,11 @@ the `persistenceUnavailable` exit, does.
 
 ## Legacy-writer guard (macOS)
 
-Portico v0.0.1 and v0.0.2 read `installation-v4.json` first, and the current
-app reads `installation-v5.json` first. Neither takes the service's lock. On
-macOS the service's first import therefore replaces both files with the
-guard: the bytes `{"version":2147483647,"porticoServiceGuard":1}`, mode 0600,
-with the owner's immutable flag (`uchg`). No reader accepts that version,
+Portico v0.0.1 and v0.0.2 read `installation-v4.json` first, and the last app
+before the service, at `63a15de`, reads `installation-v5.json` first. None takes
+the service's lock. On macOS the service's first import therefore replaces both
+files with the guard: the bytes `{"version":2147483647,"porticoServiceGuard":1}`,
+mode 0600, with the owner's immutable flag (`uchg`). No reader accepts that version,
 and none can save over an immutable file, so an old app fails to load and
 to save, and so starts no Portal. The flag needs no root to set or clear.
 
@@ -227,9 +227,11 @@ changes nothing: the service and its Portals keep running.
 The `Service registration` job of the `Service cutover` workflow is the proof
 for a Debug build: it registers, quits and unregisters with the real
 `SMAppService` on GitHub's macOS 26 runner. Treat Debug registration as working
-only while that job passes. In its first run macOS accepted and enabled the
-registration, but launchd could not start the service (`spawn failed`, exit 78)
-for a reason not yet known. A Developer ID build and macOS 27 are untested.
+only while that job passes. During #120 it failed at `bad406f`: macOS accepted
+and enabled the service, but launchd could not start it (`spawn failed`, exit
+78). It passed at `df2f1e3`, after `b67173d` signed the embedded service with an
+explicit identifier. That is one failure and one pass, so the cause is not
+proven. A Developer ID build and macOS 27 are untested.
 
 **Updates.** A service that is already registered keeps running its old
 executable after the app is updated. Turning it off and on starts the new one;
