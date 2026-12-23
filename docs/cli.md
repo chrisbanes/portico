@@ -181,10 +181,10 @@ while the outcome is uncertain exits 130, and the JSON error code is still
 
 - **`brew uninstall --cask portico`** quits `Portico.app`, removes the `portico`
   symlink, and boots out `dev.chrisbanes.Portico.Service`.
-- **`brew upgrade --cask portico`** also runs the cask's `uninstall` stanza: it
-  stops `dev.chrisbanes.Portico.Service` and quits `Portico.app`, then reopens
-  `Portico.app` only if it was running when the upgrade started. If Portico was
-  not running, your Portals stay offline until you open Portico or log in again.
+- **`brew upgrade --cask portico`** also runs the cask's `uninstall` stanza,
+  which stops `dev.chrisbanes.Portico.Service` and quits `Portico.app`
+  (Homebrew reopens `Portico.app` only if it was running). Open Portico
+  afterwards; if your Portals are still offline, log in again.
 - **Direct download:** turn off **Background Service** in Portico's Settings (or
   run `launchctl bootout gui/$(id -u)/dev.chrisbanes.Portico.Service`), quit
   Portico, and remove `Portico.app` along with any `portico` symlink you created.

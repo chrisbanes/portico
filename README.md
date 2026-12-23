@@ -129,10 +129,10 @@ for commands, flags, and exit codes.
 
 - `brew uninstall --cask portico` quits `Portico.app`, removes the `portico`
   symlink, and boots out `dev.chrisbanes.Portico.Service`.
-- `brew upgrade --cask portico` also runs the cask's uninstall step: it stops
-  `dev.chrisbanes.Portico.Service` and quits `Portico.app`, then reopens
-  `Portico.app` only if it was running when the upgrade started. If Portico was
-  not running, your Portals stay offline until you open Portico or log in again.
+- `brew upgrade --cask portico` also runs the cask's uninstall step, which
+  stops `dev.chrisbanes.Portico.Service` and quits `Portico.app` (Homebrew
+  reopens `Portico.app` only if it was running). Open Portico afterwards; if
+  your Portals are still offline, log in again.
 - For a direct-download uninstall, turn off **Background Service** in Settings
   (or run `launchctl bootout gui/$(id -u)/dev.chrisbanes.Portico.Service`), quit
   Portico, and remove `Portico.app` and any `portico` symlink you created.

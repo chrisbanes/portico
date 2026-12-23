@@ -27,7 +27,7 @@ def update_homebrew_tap(version:, checksums:, tap_token:, app_directory:, &publi
 
       url "https://github.com/chrisbanes/portico/releases/download/v\#{version}/Portico-\#{version}-arm64.dmg"
       name "Portico"
-      desc "Make a web service on your Mac reachable on your tailnet"
+      desc "Make local web services reachable on your tailnet"
       homepage "https://github.com/chrisbanes/portico"
 
       depends_on arch: :arm64

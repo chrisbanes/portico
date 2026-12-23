@@ -26,7 +26,7 @@ trap cleanup EXIT
 
 mkdir -p "$(dirname -- "$output_path")" "$go_build_cache" "$go_mod_cache"
 
-service_architectures=()
+helper_architectures=()
 for architecture in $architectures; do
   case "$architecture" in
     arm64)
@@ -36,13 +36,13 @@ for architecture in $architectures; do
       go_architecture="amd64"
       ;;
     *)
-      echo "Unsupported service architecture: $architecture" >&2
+      echo "Unsupported helper architecture: $architecture" >&2
       exit 1
       ;;
   esac
 
-  service_architectures+=("$architecture")
-  service_slice="$work_dir/portico-service-$architecture"
+  helper_architectures+=("$architecture")
+  helper_slice="$work_dir/helper-$architecture"
   (
     cd "$helper_root"
     CC="$clang -arch $architecture -isysroot $macos_sdk" \
@@ -52,14 +52,14 @@ for architecture in $architectures; do
       MACOSX_DEPLOYMENT_TARGET=14.0 \
       GOCACHE="$go_build_cache" \
       GOMODCACHE="$go_mod_cache" \
-      go build -trimpath -o "$service_slice" "$go_package"
+      go build -trimpath -o "$helper_slice" "$go_package"
   )
 done
 
-if [[ ${#service_architectures[@]} -eq 1 ]]; then
-  cp "$work_dir/portico-service-${service_architectures[0]}" "$output_path"
+if [[ ${#helper_architectures[@]} -eq 1 ]]; then
+  cp "$work_dir/helper-${helper_architectures[0]}" "$output_path"
 else
-  lipo -create "$work_dir"/portico-service-* -output "$output_path"
+  lipo -create "$work_dir"/helper-* -output "$output_path"
 fi
 
 chmod 755 "$output_path"
