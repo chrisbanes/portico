@@ -8,6 +8,13 @@ skill's defaults.
 - Tracker and code host: GitHub `chrisbanes/portico`
 - User GitHub login: `chrisbanes`
 
+## Settings
+
+| Fact | Value |
+| --- | --- |
+| Merge | on |
+| Triage | on |
+
 ## Board binding
 
 - Project: owner `chrisbanes`, number `8`, node ID `PVT_kwHOAAN4ns4BfQWZ`
