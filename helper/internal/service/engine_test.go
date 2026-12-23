@@ -744,6 +744,23 @@ func TestSnapshotFactsAndAvailability(t *testing.T) {
 		t.Fatalf("authenticating Portal = %+v", p)
 	}
 
+	// Non-online states with a current URL allow copy, but never open.
+	for _, state := range []portal.State{portal.StateAuthenticating, portal.StateAwaitingApproval, portal.StateConnecting} {
+		rt.emitStatus(id, portal.StatusEvent{
+			State:          state,
+			AssignedName:   "hermes",
+			PortalURL:      "https://hermes.one.ts.net/",
+			MagicDNSSuffix: "one.ts.net",
+		})
+		p = h.portal(id)
+		if p.Connection == nil || p.Connection.State != state || p.Connection.Freshness != freshnessCurrent || p.Connection.PortalURL != "https://hermes.one.ts.net/" {
+			t.Fatalf("%s Portal with URL = %+v", state, p.Connection)
+		}
+		if !p.Availability[OpCopyPortalURL].Available || p.Availability[OpOpenPortalURL].Available {
+			t.Fatalf("%s Portal with URL availability = %+v, want copy available and open unavailable", state, p.Availability)
+		}
+	}
+
 	rt.emitStatus(id, online("hermes", "one.ts.net", "opaque-tailnet"))
 	p = h.portal(id)
 	c := p.Connection
