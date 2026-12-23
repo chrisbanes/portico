@@ -1,17 +1,33 @@
 package service
 
 import (
+	"bufio"
+	"encoding/binary"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/chrisbanes/portico/helper/internal/installation"
 )
+
+const standInHelperEnv = "PORTICO_TEST_LEGACY_HELPER"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(standInHelperEnv) == "1" {
+		_, _ = os.Stdout.Write([]byte("ready\n"))
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 var guarded = Options{LegacyGuard: true}
 
@@ -522,5 +538,201 @@ func TestLegacyGuardCoversBothTargetsForEveryVersion(t *testing.T) {
 			}
 			mustOpenGuarded(t, dir).Close()
 		})
+	}
+}
+
+func copyExecutable(t *testing.T, src, dst string) {
+	t.Helper()
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startStandInHelper(t *testing.T, args ...string) func() {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), legacyHelperName)
+	copyExecutable(t, exe, bin)
+
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(os.Environ(), standInHelperEnv+"=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		_ = stdin.Close()
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+		}
+	}
+	t.Cleanup(stop)
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		stop()
+		t.Fatalf("stand-in helper did not become ready: %q, %v", line, err)
+	}
+	return stop
+}
+
+func TestLegacyHelperBlocksFirstImportUntilExit(t *testing.T) {
+	t.Run("matching state root blocks then recovers after exit", func(t *testing.T) {
+		dir := guardTemp(t)
+		guardedSource(t, dir)
+		before := originals(t, dir)
+		want := importOriginals(t, dir)
+
+		stop := startStandInHelper(t, "--state-root", filepath.Join(dir, identitiesDir))
+		if _, err := Open(dir, guarded); !errors.Is(err, ErrPersistenceUnavailable) || errors.Is(err, ErrUnsupportedState) {
+			t.Fatalf("Open() error = %v, want persistenceUnavailable", err)
+		}
+		assertGone(t, dir, serviceDir)
+		assertNotFlagged(t, dir)
+		if after := originals(t, dir); !reflect.DeepEqual(after, before) {
+			t.Fatalf("originals changed: %v -> %v", before, after)
+		}
+
+		stop()
+		s := mustOpenGuarded(t, dir)
+		defer s.Close()
+		assertGuarded(t, dir)
+		if !reflect.DeepEqual(s.State().Installation, want) {
+			t.Fatalf("imported installation = %+v, want %+v", s.State().Installation, want)
+		}
+	})
+
+	t.Run("symlinked parent and case-folded tsnet match", func(t *testing.T) {
+		dir := guardTemp(t)
+		guardedSource(t, dir)
+		link := filepath.Join(t.TempDir(), "portico-root-link")
+		if err := os.Symlink(dir, link); err != nil {
+			t.Fatal(err)
+		}
+
+		stop := startStandInHelper(t, "--state-root", filepath.Join(link, "TSNET"))
+		if _, err := Open(dir, guarded); !errors.Is(err, ErrPersistenceUnavailable) {
+			t.Fatalf("Open() error = %v, want persistenceUnavailable", err)
+		}
+		assertGone(t, dir, serviceDir)
+		assertNotFlagged(t, dir)
+
+		stop()
+		mustOpenGuarded(t, dir).Close()
+		assertGuarded(t, dir)
+	})
+
+	t.Run("different state root does not block", func(t *testing.T) {
+		dir := guardTemp(t)
+		guardedSource(t, dir)
+		other := t.TempDir()
+
+		stop := startStandInHelper(t, "--state-root", filepath.Join(other, identitiesDir))
+		defer stop()
+
+		s := mustOpenGuarded(t, dir)
+		s.Close()
+		assertGuarded(t, dir)
+	})
+}
+
+func TestIsLegacyHelper(t *testing.T) {
+	dir := t.TempDir()
+	other := t.TempDir()
+	rootInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readCalled := false
+	if isLegacyHelper("portico-service", rootInfo, func() ([]string, bool) {
+		readCalled = true
+		return nil, false
+	}) {
+		t.Fatal("non-helper process matched")
+	}
+	if readCalled {
+		t.Fatal("readArgs called for non-helper process")
+	}
+
+	if !isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) { return nil, false }) {
+		t.Fatal("portico-helper with unreadable arguments must count as running")
+	}
+	if !isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) {
+		return []string{"/path/to/portico-helper", "--state-root=" + filepath.Join(dir, identitiesDir)}, true
+	}) {
+		t.Fatal("--state-root= form did not match")
+	}
+	if isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) {
+		return []string{"/path/to/portico-helper", "--state-root", filepath.Join(other, identitiesDir)}, true
+	}) {
+		t.Fatal("other root matched")
+	}
+	if isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) {
+		return []string{"/path/to/portico-helper"}, true
+	}) {
+		t.Fatal("helper without state-root matched")
+	}
+}
+
+func TestParseProcArgs(t *testing.T) {
+	encode := func(argc int32, payload string) []byte {
+		buf := make([]byte, 4+len(payload))
+		binary.NativeEndian.PutUint32(buf[:4], uint32(argc))
+		copy(buf[4:], payload)
+		return buf
+	}
+
+	got, ok := parseProcArgs(encode(3, "/usr/local/bin/portico-helper\x00\x00\x00portico-helper\x00--state-root\x00/tmp/root/tsnet\x00ENV=1\x00"))
+	want := []string{"portico-helper", "--state-root", "/tmp/root/tsnet"}
+	if !ok || !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseProcArgs() = %v, %v; want %v, true", got, ok, want)
+	}
+
+	for _, bad := range [][]byte{
+		nil,
+		{1, 2, 3},
+		encode(0, "/bin/x\x00x\x00"),
+		encode(-1, "/bin/x\x00x\x00"),
+		encode(1, "/bin/x"),
+		encode(1, "/bin/x\x00\x00"),
+		encode(3, "/bin/x\x00a\x00"),
+	} {
+		if got, ok := parseProcArgs(bad); ok {
+			t.Fatalf("parseProcArgs(%q) = %v, true; want false", bad, got)
+		}
 	}
 }

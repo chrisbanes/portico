@@ -256,6 +256,9 @@ func (s *Store) migrate() (err error) {
 	var recorded *guardCheckpoint
 	importRoot := s.root
 	if s.opts.LegacyGuard {
+		if err := ensureNoLegacyHelper(s.root); err != nil {
+			return err
+		}
 		if recorded, err = s.resumeGuard(); err != nil {
 			return err
 		}

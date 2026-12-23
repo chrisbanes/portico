@@ -1,15 +1,133 @@
 package service
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
+const (
+	legacyHelperName = "portico-helper"
+	// SZOMB in <sys/proc.h>.
+	procStatusZombie = 5
+)
+
 func guardSupported() error { return nil }
+
+// ensureNoLegacyHelper fails with ErrPersistenceUnavailable while a released
+// portico-helper for root's state directory is running, or when processes
+// cannot be inspected. It never signals or stops the helper.
+func ensureNoLegacyHelper(root *os.Root) error {
+	rootInfo, err := root.Stat(".")
+	if err != nil {
+		return persistenceErr(err)
+	}
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid())
+	if err != nil {
+		return persistenceErr(err)
+	}
+	self := int32(os.Getpid())
+	for _, p := range procs {
+		if p.Proc.P_stat == procStatusZombie || p.Proc.P_pid == self {
+			continue
+		}
+		name := unix.ByteSliceToString(p.Proc.P_comm[:])
+		if isLegacyHelper(name, rootInfo, func() ([]string, bool) {
+			return processArgs(p.Proc.P_pid)
+		}) {
+			return persistenceErr(errors.New("legacy portico-helper is still running"))
+		}
+	}
+	return nil
+}
+
+// isLegacyHelper reports whether a process is a released portico-helper for
+// rootInfo's state root. A portico-helper whose arguments cannot be read
+// counts as running, because it may be.
+func isLegacyHelper(name string, rootInfo fs.FileInfo, readArgs func() ([]string, bool)) bool {
+	if name != legacyHelperName {
+		return false
+	}
+	args, ok := readArgs()
+	if !ok {
+		return true
+	}
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
+		if value, ok := strings.CutPrefix(arg, "--state-root="); ok {
+			arg = value
+		} else if value, ok := strings.CutPrefix(arg, "-state-root="); ok {
+			arg = value
+		}
+		if matchesLegacyStateRoot(arg, rootInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesLegacyStateRoot reports whether arg names <state root>/tsnet for
+// rootInfo, comparing the parent directory by file identity so symlinks and
+// case differences resolve to the same root.
+func matchesLegacyStateRoot(arg string, rootInfo fs.FileInfo) bool {
+	if arg == "" {
+		return false
+	}
+	cleaned := filepath.Clean(arg)
+	if !filepath.IsAbs(cleaned) || !strings.EqualFold(filepath.Base(cleaned), identitiesDir) {
+		return false
+	}
+	parentInfo, err := os.Stat(filepath.Dir(cleaned))
+	if err != nil {
+		return false
+	}
+	return os.SameFile(rootInfo, parentInfo)
+}
+
+func processArgs(pid int32) ([]string, bool) {
+	raw, err := unix.SysctlRaw("kern.procargs2", int(pid))
+	if err != nil {
+		return nil, false
+	}
+	return parseProcArgs(raw)
+}
+
+// parseProcArgs decodes a KERN_PROCARGS2 buffer: int32 argc, executable path,
+// NUL padding, then NUL-terminated argv strings.
+func parseProcArgs(raw []byte) ([]string, bool) {
+	if len(raw) <= 4 {
+		return nil, false
+	}
+	argc := int(int32(binary.NativeEndian.Uint32(raw[:4])))
+	if argc <= 0 {
+		return nil, false
+	}
+	rest := raw[4:]
+	i := bytes.IndexByte(rest, 0)
+	if i < 0 {
+		return nil, false
+	}
+	rest = bytes.TrimLeft(rest[i:], "\x00")
+	if len(rest) == 0 {
+		return nil, false
+	}
+	parts := bytes.Split(rest, []byte{0})
+	if len(parts) < argc {
+		return nil, false
+	}
+	args := make([]string, argc)
+	for i := range argc {
+		args[i] = string(parts[i])
+	}
+	return args, true
+}
 
 // setImmutable sets or clears name's UF_IMMUTABLE (uchg) flag, which its
 // owner may change without root, and verifies the result.
