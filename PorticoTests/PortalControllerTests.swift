@@ -234,8 +234,23 @@ final class PortalControllerTests: XCTestCase {
         start(.fixture(portals: all))
 
         XCTAssertEqual(all.map(controller.isStale), [false, true, false, true, false, false])
+        XCTAssertEqual(all.map { controller.actionAvailability(for: $0).copyPortalURL }, [true, true, true, true, true, false])
         XCTAssertEqual(all.map { controller.actionAvailability(for: $0).authenticate }, [false, false, true, false, false, false])
         XCTAssertEqual(all.map { controller.actionAvailability(for: $0).openPortalURL }, [true, false, false, false, false, false])
+        XCTAssertEqual(
+            all.map { PortalPresentation(portal: $0, isStale: controller.isStale($0)).tailscaleState },
+            [
+                "Online",
+                "Online — Last Known",
+                "Authentication required",
+                "Authentication required — Last Known",
+                "Awaiting approval",
+                "Unknown",
+            ]
+        )
+        XCTAssertEqual(PortalPresentation(portal: first, isStale: false).portalURLLabel, "Portal URL")
+        XCTAssertEqual(PortalPresentation(portal: stale, isStale: true).portalURLLabel, "Portal URL — Last Known")
+        XCTAssertEqual(first.connection?.addresses, ["100.64.0.10"])
         XCTAssertEqual(controller.message, "Some Portals could not be reconciled.")
 
         all.forEach { controller.copyPortalURL(id: $0.id) }
@@ -348,14 +363,38 @@ final class PortalControllerTests: XCTestCase {
         XCTAssertEqual(controller.message, "Make this Portal private before choosing a Remote App.")
         XCTAssertEqual(client.sent, [])
 
+        controller.updateDestination(id: published.id, edit: PortalDestinationEdit(kind: .localApp, localAppPort: "8081"))
+        client.accept(revision: 2)
+        var publishedMoved = published
+        publishedMoved.destination = .localApp(port: 8081)
+        push(.fixture(sequence: 2, revision: 2, portals: [first, remotePortal, publishedMoved]))
+        XCTAssertEqual(portal(published.id).destination, .localApp(port: 8081))
+
         controller.updateDestination(id: first.id, edit: remoteEdit)
-        client.accept(revision: 1, outcome: .noOp)
+        client.accept(revision: 3)
+        var firstAsRemote = first
+        firstAsRemote.destination = remote
+        push(.fixture(sequence: 3, revision: 3, portals: [firstAsRemote, remotePortal, publishedMoved]))
+        XCTAssertEqual(portal(first.id).id, first.id)
+        XCTAssertEqual(PortalDestinationEdit(destination: portal(first.id).destination).kind, .remoteApp)
+        XCTAssertTrue(controller.actionAvailability(for: portal(first.id)).stop)
+
         controller.updateDestination(id: remotePortal.id, edit: PortalDestinationEdit(kind: .localApp, localAppPort: "80"))
+        client.accept(revision: 4)
+        var remoteAsLocal = remotePortal
+        remoteAsLocal.destination = .localApp(port: 80)
+        remoteAsLocal.desiredState = .stopped
+        remoteAsLocal.connection?.state = .stopped
+        push(.fixture(sequence: 4, revision: 4, portals: [firstAsRemote, remoteAsLocal, publishedMoved]))
+        XCTAssertEqual(portal(remotePortal.id).id, remotePortal.id)
+        XCTAssertEqual(PortalDestinationEdit(destination: portal(remotePortal.id).destination).kind, .localApp)
+        XCTAssertTrue(controller.actionAvailability(for: portal(remotePortal.id)).start)
+
         XCTAssertEqual(client.mutations, [
+            .setDestination(portalID: published.id, destination: .localApp(port: 8081)),
             .setDestination(portalID: first.id, destination: remote),
             .setDestination(portalID: remotePortal.id, destination: .localApp(port: 80)),
         ])
-        XCTAssertTrue(PortalDestinationEdit(destination: remote).kind == .remoteApp)
     }
 
     func testRemovalPresentationAndDispatch() {
@@ -451,17 +490,23 @@ final class PortalControllerTests: XCTestCase {
     func testCompactCommandsAndAttention() {
         start(.fixture(portals: [first]))
         XCTAssertFalse(controller.requiresAttention)
+        let alert = InstallationAlert(
+            id: UUID(), kind: .crossTailnetRejection, portalName: "old", assignedName: "old-1",
+            expectedMagicDNSSuffix: "a.ts.net", rejectedMagicDNSSuffix: "b.ts.net", createdAt: Date()
+        )
         let attention: [ServiceSnapshot] = [
             .fixture(sequence: 2, runtime: .unavailable, portals: [first]),
             .fixture(sequence: 4, portals: [.fixture(lifecycle: .pendingRemoval)]),
             .fixture(sequence: 6, portals: [.fixture(lifecycle: .pendingTailnetRejection)]),
             .fixture(sequence: 8, portals: [.fixture(lifecycle: .pendingRemoval, problem: .removalFailed)]),
+            .fixture(sequence: 10, alerts: [alert], portals: [first]),
         ]
         for snapshot in attention {
             push(snapshot)
             XCTAssertTrue(controller.requiresAttention)
             var calm = snapshot
             calm.sequence += 1
+            calm.alerts = []
             calm.portals = [first]
             calm.service.runtime = .running
             push(calm)
@@ -485,6 +530,19 @@ final class PortalControllerTests: XCTestCase {
         client.drop()
         client.connect(.fixture(epoch: "b", logging: .undecided))
         XCTAssertEqual(firstSnapshots, 1)
+
+        // A startup failure never auto-opens the overview, even when undecided and empty.
+        let failedClient = FakeManagementClient()
+        let failedController = makeController(failedClient)
+        var failedFirstSnapshots = 0
+        failedController.onFirstSnapshot = { _ in failedFirstSnapshots += 1 }
+        var failure = ServiceSnapshot.fixture(sequence: 0, runtime: .unavailable, logging: .undecided)
+        failure.service.startupFailure = .persistenceUnavailable
+        failure.availability = [:]
+        failedClient.connect(failure)
+        XCTAssertEqual(failedFirstSnapshots, 0)
+        XCTAssertTrue(failedController.requiresAttention)
+        XCTAssertFalse(failedController.invitesFirstPortal)
     }
 
     func testPersistenceFailureRouting() {
@@ -533,6 +591,23 @@ final class PortalControllerTests: XCTestCase {
         XCTAssertFalse(controller.invitesFirstPortal)
         controller.stopPortal(id: first.id)
         XCTAssertNil(controller.message, "a new action replaces the old message")
+
+        // Even with zero Portals, a failure message suppresses the empty-state invitation.
+        let emptyClient = FakeManagementClient()
+        let emptyController = makePortalController(
+            emptyClient,
+            store: FakePendingRequestStore(),
+            scheduler: FakePorticoScheduler(),
+            openURL: { _ in }
+        )
+        emptyController.connect()
+        emptyClient.connect(.fixture(suffix: nil))
+        XCTAssertTrue(emptyController.invitesFirstPortal)
+        emptyController.setOperationalLogging(.disabled)
+        emptyClient.reply(.rejected(ManagementError(code: .notAvailable)))
+        XCTAssertEqual(emptyController.message, "The operational-support logging setting could not be saved.")
+        XCTAssertTrue(emptyController.requiresAttention)
+        XCTAssertFalse(emptyController.invitesFirstPortal)
     }
 
     func testRuntimeRecoveryProjection() {

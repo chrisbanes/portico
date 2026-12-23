@@ -165,6 +165,14 @@ final class UITestManagementClient: ManagementClient {
             snapshot = .fixture(portals: [
                 .fixture(name: "first-portal"),
                 .fixture(name: "second-portal", state: .connecting),
+                .fixture(
+                    name: "removing-portal",
+                    lifecycle: .pendingRemoval,
+                    state: nil,
+                    problem: .removalFailed,
+                    removalAssignedName: "removing-portal-1"
+                ),
+                .fixture(name: "rejected-portal", lifecycle: .pendingTailnetRejection, state: nil),
             ])
         case .online:
             snapshot = .fixture(portals: [.fixture()])
@@ -206,10 +214,15 @@ final class UITestManagementClient: ManagementClient {
                 }
             case let .setDestination(_, destination):
                 index.map { snapshot.portals[$0].destination = destination }
-            case .removePortal, .retryRemoval:
+            case .removePortal:
                 index.map {
                     snapshot.portals[$0].lifecycle = .pendingRemoval
                     snapshot.portals[$0].removalAssignedName = snapshot.portals[$0].connection?.assignedName
+                }
+            case .retryRemoval:
+                index.map {
+                    snapshot.portals[$0].lifecycle = .pendingRemoval
+                    snapshot.portals[$0].problem = nil
                 }
             case let .dismissAlert(id):
                 snapshot.alerts.removeAll { $0.id == id }
