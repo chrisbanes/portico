@@ -1,11 +1,42 @@
 # `portico` command line client
 
 `portico` creates, signs in and manages Portals through the running
-[`portico-service`](service-lifecycle.md). It is not packaged yet:
+[`portico-service`](service-lifecycle.md).
 
-```shell
-cd helper && go build ./cmd/portico
-```
+## Getting `portico`
+
+- **Homebrew (macOS, Apple Silicon):** `brew install --cask chrisbanes/tap/portico`
+  installs `Portico.app` and links `portico` onto your `PATH`.
+- **Direct download (macOS, Apple Silicon):** the release DMG bundles `portico`
+  inside the app at `/Applications/Portico.app/Contents/Helpers/portico`. Run it
+  by full path or symlink it onto your `PATH`, for example:
+
+  ```shell
+  ln -s /Applications/Portico.app/Contents/Helpers/portico /usr/local/bin/portico
+  ```
+
+- **From source:** building the Xcode app embeds `Contents/Helpers/portico`, or
+  build the binary directly:
+
+  ```shell
+  cd helper && go build ./cmd/portico
+  ```
+
+`portico` is a client of `portico-service`; on macOS, open `Portico.app` once to
+register and start the background service.
+
+## Access and security
+
+`portico` connects to `portico-service` over a private Unix domain socket
+(`portico/management.sock`, mode `0600` in a `0700` directory) in the user's
+Darwin temporary directory (`_CS_DARWIN_USER_TEMP_DIR`, not `TMPDIR`) on macOS,
+or `$XDG_RUNTIME_DIR` on Linux. Both client and service refuse to run as root
+and verify that the peer's kernel-reported UID matches their own effective UID
+(`getpeereid` on macOS) before exchanging any frames.
+
+Because access is same-user, any process running as your user can control your
+Portals through `portico` or the management socket, while other local users and
+root are rejected.
 
 ## Commands
 
@@ -26,8 +57,9 @@ cd helper && go build ./cmd/portico
 `<portal>` is a UUID, or a Portal Name that only one Portal has.
 
 `remove` deletes only local state. The Tailscale device may remain in your
-tailnet. It asks you to type `yes`; without a terminal, or with `--json`, pass
-`--yes`.
+tailnet and must be removed manually in your Tailscale admin console if you no
+longer want it. `remove` asks you to type `yes`; without a terminal, or with
+`--json`, pass `--yes`.
 
 ## Logging choice
 
@@ -144,3 +176,25 @@ A `persistenceUnavailable` error from a change does not prove it was lost: it
 may have been saved, so check the Portal before assuming it failed. Interrupting
 while the outcome is uncertain exits 130, and the JSON error code is still
 `uncertain`.
+
+## Upgrading and uninstalling (macOS)
+
+- **`brew uninstall --cask portico`** quits `Portico.app`, removes the `portico`
+  symlink, and boots out `dev.chrisbanes.Portico.Service`.
+- **`brew upgrade --cask portico`** also runs the cask's `uninstall` stanza: it
+  stops `dev.chrisbanes.Portico.Service` and quits `Portico.app`, then reopens
+  `Portico.app` only if it was running when the upgrade started. If Portico was
+  not running, your Portals stay offline until you open Portico or log in again.
+- **Direct download:** turn off **Background Service** in Portico's Settings (or
+  run `launchctl bootout gui/$(id -u)/dev.chrisbanes.Portico.Service`), quit
+  Portico, and remove `Portico.app` along with any `portico` symlink you created.
+- **Deleting local state and tailnet devices:** uninstalling leaves
+  `~/Library/Application Support/Portico` on disk and leaves existing Tailscale
+  devices in your tailnet for manual cleanup. Because `portico-service` sets the
+  user immutable flag (`uchg`) on its legacy-writer guard files, deleting that
+  folder fails with `Operation not permitted` until you clear the flag first:
+
+  ```shell
+  chflags -R nouchg ~/Library/Application\ Support/Portico
+  rm -rf ~/Library/Application\ Support/Portico
+  ```

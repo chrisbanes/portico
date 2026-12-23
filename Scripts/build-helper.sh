@@ -2,12 +2,13 @@
 
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 <output-path>" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "Usage: $0 <output-path> [go-package]" >&2
   exit 64
 fi
 
 output_path="$1"
+go_package="${2:-./cmd/portico-service}"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/.." && pwd)"
 helper_root="$repo_root/helper"
@@ -51,7 +52,7 @@ for architecture in $architectures; do
       MACOSX_DEPLOYMENT_TARGET=14.0 \
       GOCACHE="$go_build_cache" \
       GOMODCACHE="$go_mod_cache" \
-      go build -trimpath -o "$service_slice" ./cmd/portico-service
+      go build -trimpath -o "$service_slice" "$go_package"
   )
 done
 

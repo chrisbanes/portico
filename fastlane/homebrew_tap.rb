@@ -34,6 +34,9 @@ def update_homebrew_tap(version:, checksums:, tap_token:, app_directory:, &publi
       depends_on macos: :sonoma
 
       app "Portico.app"
+      binary "\#{appdir}/Portico.app/Contents/Helpers/portico"
+
+      uninstall launchctl: "dev.chrisbanes.Portico.Service", quit: "dev.chrisbanes.Portico"
     end
   CASK
 
