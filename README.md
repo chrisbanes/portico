@@ -156,7 +156,8 @@ runs them with `bundle exec fastlane mac test`, together with the unit tests and
 the local app smoke test, so do not use that lane on a Mac you are working on.
 
 For the generated-project check, the local app smoke test, and the service
-lifecycle check, see the scripts in [`Scripts/`](Scripts/).
+lifecycle check, see the scripts in [`Scripts/`](Scripts/). [CI job
+selection](docs/ci.md) says which jobs a pull request runs.
 
 The [`portico` command line client](docs/cli.md) creates, signs in and manages
 Portals through `portico-service`. It is built from source and not yet packaged.

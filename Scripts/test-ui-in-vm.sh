@@ -3,7 +3,7 @@
 # Runs the native UI tests in a disposable Tart macOS VM so they cannot
 # terminate the host's Portico Dev or take over its keyboard and mouse.
 # Extra arguments go to the guest's xcodebuild, e.g.
-#   -only-testing:PorticoUITests/PorticoUITests/testSettingsHasInitialAccessibilityFocusTarget
+#   -only-testing:PorticoUITests/PorticoUITests/testNativeSettingsAccessibilityAndVariantIdentity
 
 set -euo pipefail
 

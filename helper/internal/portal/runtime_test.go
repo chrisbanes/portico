@@ -1464,7 +1464,7 @@ func TestAuthenticateEmitsTransientURLFromFreshNotification(t *testing.T) {
 }
 
 // TestAuthenticateAttemptLabelsItsURL: a URL answers the latest attempt, and
-// plain Authenticate (the v7 helper path) still emits URLs with no attempt.
+// plain Authenticate still emits URLs with no attempt.
 func TestAuthenticateAttemptLabelsItsURL(t *testing.T) {
 	factory := newFakeFactory()
 	events := make(chan Event, 8)

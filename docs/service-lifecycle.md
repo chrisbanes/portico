@@ -193,8 +193,9 @@ recovery phase.
 
 `Portico.app` embeds the service at `Contents/Helpers/portico-service` and its
 variant's LaunchAgent in `Contents/Library/LaunchAgents/`. The app registers
-the agent with `SMAppService` and is otherwise only a client: it never reads
-or writes the state root, and nothing replaces an absent service.
+the agent with `SMAppService` and is otherwise only a client: at launch it
+checks whether the state root exists, but never reads its contents or writes
+it, and nothing replaces an absent service.
 
 **Cutover.** A guard excludes later launches of an older Portico, not one that
 is already running. So before registering, the app asks every other running

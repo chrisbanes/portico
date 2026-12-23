@@ -515,10 +515,14 @@ final class PortalControllerTests: XCTestCase {
     // MARK: Startup and service state
 
     func testStartupPresentationDecisions() {
-        XCTAssertTrue(StartupPresentation.opensManagementWindow(for: .fixture(logging: .undecided)))
-        XCTAssertFalse(StartupPresentation.opensManagementWindow(for: .fixture()))
-        XCTAssertFalse(StartupPresentation.opensManagementWindow(for: .fixture(portals: [first])))
-        XCTAssertFalse(StartupPresentation.opensManagementWindow(for: .fixture(logging: .undecided, portals: [first])))
+        func opens(_ snapshot: ServiceSnapshot, brandNew: Bool = true) -> Bool {
+            StartupPresentation.opensManagementWindow(for: snapshot, isBrandNewInstall: brandNew)
+        }
+        XCTAssertTrue(opens(.fixture(logging: .undecided)))
+        XCTAssertFalse(opens(.fixture(logging: .undecided), brandNew: false), "existing state, logging undecided")
+        XCTAssertFalse(opens(.fixture()))
+        XCTAssertFalse(opens(.fixture(portals: [first])))
+        XCTAssertFalse(opens(.fixture(logging: .undecided, portals: [first])))
 
         var firstSnapshots = 0
         controller.onFirstSnapshot = { _ in firstSnapshots += 1 }
@@ -975,6 +979,19 @@ final class PortalControllerTests: XCTestCase {
         login.acceptOffer()
         XCTAssertEqual(client.sent.count, 1)
         XCTAssertEqual(native.registerCount, 0)
+    }
+
+    func testBrandNewInstallIsAnAbsentStateDirectory() throws {
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: support) }
+        XCTAssertTrue(StartupPresentation.isBrandNewInstall(.production, applicationSupport: support))
+
+        try FileManager.default.createDirectory(
+            at: support.appendingPathComponent("Portico", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        XCTAssertFalse(StartupPresentation.isBrandNewInstall(.production, applicationSupport: support))
+        XCTAssertTrue(StartupPresentation.isBrandNewInstall(.dev, applicationSupport: support), "each variant has its own")
     }
 
     func testVariantStartupPresentation() {
