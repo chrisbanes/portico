@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -14,19 +15,26 @@ func header(n uint32) []byte {
 }
 
 func TestReadFrameRejectsLengthsBeforeAllocating(t *testing.T) {
+	const measurements = 10
 	for _, n := range []uint32{0, MaxFrame + 1, 0xFFFFFFFF} {
-		reader := bytes.NewReader(header(n))
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		_, err := ReadFrame(reader, MaxFrame)
-		runtime.ReadMemStats(&after)
-		if !errors.Is(err, ErrInvalidFrame) {
-			t.Fatalf("length %d: ReadFrame = %v", n, err)
+		hdr := header(n)
+		minAllocated := uint64(math.MaxUint64)
+		for range measurements {
+			reader := bytes.NewReader(hdr)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := ReadFrame(reader, MaxFrame)
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("length %d: ReadFrame = %v", n, err)
+			}
+			minAllocated = min(minAllocated, after.TotalAlloc-before.TotalAlloc)
 		}
-		// Only the four-byte header may be allocated; 1 KiB allows for
-		// unrelated background allocation.
-		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<10 {
-			t.Errorf("length %d: %d bytes allocated before rejecting", n, allocated)
+		// Only the four-byte header may be allocated; taking the minimum
+		// across several measurements filters out unrelated background
+		// allocation while keeping the 1 KiB bound.
+		if minAllocated > 1<<10 {
+			t.Errorf("length %d: %d bytes allocated before rejecting (min of %d)", n, minAllocated, measurements)
 		}
 	}
 	payload := bytes.Repeat([]byte("x"), MaxFrame)

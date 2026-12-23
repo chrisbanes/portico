@@ -2408,6 +2408,37 @@ func TestRuntimeCloseClosesTrustedHTTPSRemoteAppWebSocket(t *testing.T) {
 	}
 }
 
+func TestRuntimeCloseClosesHalfClosedRemoteAppWebSocket(t *testing.T) {
+	handlerExited := make(chan struct{})
+	remote := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		connection, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		_ = connection.CloseNow()
+		close(handlerExited)
+	}))
+	t.Cleanup(remote.Close)
+	runtime, proxyURL, _, _ := newOnlineRuntimeWithRemoteApp(t, remote, func(Event) {})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(proxyURL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.CloseNow()
+	waitForSignal(t, handlerExited, "trusted HTTPS Remote App WebSocket immediate close")
+	if _, _, err := connection.Read(ctx); err == nil {
+		t.Fatal("client WebSocket read succeeded after remote closed")
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- runtime.Close(context.Background()) }()
+	if err := waitForRuntimeClose(t, closeDone); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRemoteAppPortalsKeepTrafficAndFailuresIsolated(t *testing.T) {
 	firstRemote := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/fail" {
