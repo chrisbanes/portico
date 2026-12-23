@@ -111,15 +111,17 @@ verify_and_extract() {
 service_pid() {
   local pid
   pid="$(systemctl --user show -p MainPID --value portico-service)"
-  [[ "$pid" != "0" && -n "$pid" ]] && printf '%s\n' "$pid"
+  if [[ "$pid" != "0" && -n "$pid" ]]; then
+    printf '%s\n' "$pid"
+  fi
 }
 
 portal_ids() {
   "$bin_dir/portico" list --json | python3 -c '
 import json, sys
 doc = json.load(sys.stdin)
-for p in sorted(doc.get("portals", []), key=lambda x: x["id"]):
-    print(f"{p[\"id\"]} {p[\"name\"]} {p[\"desiredState\"]}")
+for p in sorted(doc.get("portals") or [], key=lambda x: x["id"]):
+    print(p["id"], p["name"], p["desiredState"])
 '
 }
 
