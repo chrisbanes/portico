@@ -4,6 +4,8 @@ name: Service cutover
 # apps against the legacy-writer guard, and a real SMAppService registration.
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -14,8 +16,32 @@ permissions:
   contents: read
 
 jobs:
+  # Picks the macOS jobs this change can affect; the rules are in docs/ci.md.
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    outputs:
+      exclusion: ${{ steps.select.outputs.exclusion }}
+      registration: ${{ steps.select.outputs.registration }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          # A pull request checks out its merge commit; HEAD^1 is the base.
+          fetch-depth: 2
+      - name: Select jobs
+        id: select
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git diff --name-only --no-renames HEAD^1 HEAD | python3 Scripts/select-ci.py
+          else
+            python3 Scripts/select-ci.py --all
+          fi | tee -a "$GITHUB_OUTPUT"
+
   legacy-exclusion:
     name: Legacy exclusion
+    needs: changes
+    if: needs.changes.outputs.exclusion == 'true'
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -49,6 +75,8 @@ jobs:
 
   registration:
     name: Service registration
+    needs: changes
+    if: needs.changes.outputs.registration == 'true'
     runs-on: macos-26
     timeout-minutes: 30
     env:

@@ -13,8 +13,42 @@ permissions:
   contents: read
 
 jobs:
-  swift:
-    name: Swift
+  # Picks the macOS jobs this change can affect; the rules are in docs/ci.md.
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    outputs:
+      swift: ${{ steps.select.outputs.swift }}
+      guard: ${{ steps.select.outputs.guard }}
+      go: ${{ steps.select.outputs.go }}
+      lifecycle: ${{ steps.select.outputs.lifecycle }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          # A pull request checks out its merge commit; HEAD^1 is the base.
+          fetch-depth: 2
+
+      - name: Test the job selection rules
+        run: python3 Scripts/test-select-ci.py
+
+      # Here, not in a macOS job, so README and script changes are checked too.
+      - name: Test release contract
+        run: python3 Scripts/test-release.py
+
+      - name: Select jobs
+        id: select
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git diff --name-only --no-renames HEAD^1 HEAD | python3 Scripts/select-ci.py
+          else
+            python3 Scripts/select-ci.py --all
+          fi | tee -a "$GITHUB_OUTPUT"
+
+  swift-macos:
+    name: Swift macos-26
+    needs: changes
+    if: needs.changes.outputs.swift == 'true'
     runs-on: macos-26
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -27,9 +61,6 @@ jobs:
         with:
           ruby-version: '3.3'
           bundler-cache: true
-
-      - name: Test release contract
-        run: python3 Scripts/test-release.py
 
       - name: Setup Go 1.26.5 for embedded helper
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
@@ -50,15 +81,11 @@ jobs:
 
   go-matrix:
     name: Go ${{ matrix.os }}
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-26
-            packages: ./...
-          # cmd/portico-helper is darwin-only.
-          - os: ubuntu-24.04
-            packages: ./internal/... ./cmd/portico-service ./cmd/portico
+        os: ${{ fromJSON(needs.changes.outputs.go) }}
     runs-on: ${{ matrix.os }}
     env:
       CGO_ENABLED: '1'
@@ -84,7 +111,8 @@ jobs:
           go build -o "$RUNNER_TEMP/portico" ./cmd/portico
 
       - name: Test Go helper
-        run: go test -race ${{ matrix.packages }}
+        # cmd/portico-helper is darwin-only.
+        run: go test -race ${{ matrix.os == 'macos-26' && './...' || './internal/... ./cmd/portico-service ./cmd/portico' }}
 
       # Runs the IPC probe as nobody and as root, and fails if it was skipped.
       - name: Test IPC peer rejection across users
@@ -100,10 +128,11 @@ jobs:
   # bounded proof of hosted-runner service managers, so not part of "Go".
   service-lifecycle:
     name: Service lifecycle ${{ matrix.os }}
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, ubuntu-24.04]
+        os: ${{ fromJSON(needs.changes.outputs.lifecycle) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -134,6 +163,8 @@ jobs:
   # excludes each. Not part of "Go": it is the guard's own proof.
   legacy-guard:
     name: Legacy guard
+    needs: changes
+    if: needs.changes.outputs.guard == 'true'
     runs-on: macos-26
     timeout-minutes: 20
     env:
@@ -152,11 +183,26 @@ jobs:
       - name: Verify the legacy-writer guard
         run: Scripts/verify-legacy-guard.sh
 
-  # The required "Go" check: passes only when every matrix leg passes.
-  go:
-    name: Go
-    needs: go-matrix
+  # The required "Swift" check: the macOS job passed, or was not needed.
+  swift:
+    name: Swift
+    needs: [changes, swift-macos]
     if: always()
     runs-on: ubuntu-24.04
     steps:
-      - run: test "${{ needs.go-matrix.result }}" = success
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          SELECTED: ${{ needs.changes.outputs.swift }}
+          RESULT: ${{ needs.swift-macos.result }}
+        run: |
+          test "$CHANGES" = success
+          test "$RESULT" = success || test "$SELECTED,$RESULT" = false,skipped
+
+  # The required "Go" check: passes only when every selected matrix leg passes.
+  go:
+    name: Go
+    needs: [changes, go-matrix]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "${{ needs.changes.result }},${{ needs.go-matrix.result }}" = success,success
