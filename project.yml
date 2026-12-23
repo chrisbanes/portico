@@ -63,13 +63,16 @@ targets:
         shell: /bin/bash
         outputFiles:
           - "$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/portico-service"
+          - "$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/portico"
           - "$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/$(PRODUCT_BUNDLE_IDENTIFIER).Service.plist"
         script: |
           set -euo pipefail
           contents="${BUILT_PRODUCTS_DIR}/${CONTENTS_FOLDER_PATH}"
           PORTICO_GO_BUILD_CACHE="${DERIVED_FILE_DIR}/go-build-cache" PORTICO_GO_MOD_CACHE="${SRCROOT}/helper/.build/go-mod-cache" ARCHS="${ARCHS}" CURRENT_ARCH="${CURRENT_ARCH}" "${SRCROOT}/Scripts/build-helper.sh" "${contents}/Helpers/portico-service"
-          # Go's linker signs it only as "a.out". Xcode seals the app after this.
+          PORTICO_GO_BUILD_CACHE="${DERIVED_FILE_DIR}/go-build-cache" PORTICO_GO_MOD_CACHE="${SRCROOT}/helper/.build/go-mod-cache" ARCHS="${ARCHS}" CURRENT_ARCH="${CURRENT_ARCH}" "${SRCROOT}/Scripts/build-helper.sh" "${contents}/Helpers/portico" ./cmd/portico
+          # Go's linker signs them only as "a.out". Xcode seals the app after this.
           codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" --timestamp=none --identifier "${PRODUCT_BUNDLE_IDENTIFIER}.Service" "${contents}/Helpers/portico-service"
+          codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY:--}" --timestamp=none --identifier "${PRODUCT_BUNDLE_IDENTIFIER}.CLI" "${contents}/Helpers/portico"
           mkdir -p "${contents}/Library/LaunchAgents"
           cp "${SRCROOT}/helper/packaging/macos/${PRODUCT_BUNDLE_IDENTIFIER}.Service.plist" "${contents}/Library/LaunchAgents/"
 

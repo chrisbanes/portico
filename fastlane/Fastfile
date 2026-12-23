@@ -41,6 +41,7 @@ def build_release_dmg(version:, architecture:, output_directory:, signing_identi
   app_path = File.join(archive_path, "Products/Applications/Portico.app")
   app_executable = File.join(app_path, "Contents/MacOS/Portico")
   service_path = File.join(app_path, "Contents/Helpers/portico-service")
+  cli_path = File.join(app_path, "Contents/Helpers/portico")
   derived_data_path = File.join(architecture_output_directory, "DerivedData")
   staging_directory = File.join(architecture_output_directory, "dmg-root")
   dmg_path = File.join(output_directory, release_asset_name(version, architecture))
@@ -64,16 +65,18 @@ def build_release_dmg(version:, architecture:, output_directory:, signing_identi
 
   UI.user_error!("Packaged app executable is missing") unless File.executable?(app_executable)
   UI.user_error!("Packaged service is missing") unless File.executable?(service_path)
+  UI.user_error!("Packaged CLI is missing") unless File.executable?(cli_path)
   packaged_version = sh("/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", File.join(app_path, "Contents/Info.plist")).strip
   UI.user_error!("Expected app version #{version}, found #{packaged_version}") unless packaged_version == version
 
-  [app_executable, service_path].each do |binary|
+  [app_executable, service_path, cli_path].each do |binary|
     binary_architecture = sh("lipo", "-archs", binary).strip
     UI.user_error!("Expected #{architecture} binary at #{binary}, found: #{binary_architecture}") unless binary_architecture == architecture
   end
 
-  # Without --identifier, codesign would name it after its file.
+  # Without --identifier, codesign would name them after their files.
   sh("codesign", "--force", "--options", "runtime", "--timestamp", "--identifier", "dev.chrisbanes.Portico.Service", "--sign", signing_identity, service_path)
+  sh("codesign", "--force", "--options", "runtime", "--timestamp", "--identifier", "dev.chrisbanes.Portico.CLI", "--sign", signing_identity, cli_path)
   sh("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", signing_identity, app_path)
   sh("codesign", "--verify", "--deep", "--strict", "--verbose=2", app_path)
 

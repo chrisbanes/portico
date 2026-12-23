@@ -104,11 +104,47 @@ Portico is a selected working name and has not yet been legally cleared.
 
 ## Install with Homebrew
 
-Install Portico on macOS 14 or later with:
+Install Portico on Apple Silicon Macs running macOS 14 or later with:
 
 ```shell
 brew install --cask chrisbanes/tap/portico
 ```
+
+This installs `Portico.app` and links the [`portico` command line client](docs/cli.md)
+onto your `PATH`. If you install from the GitHub release DMG directly, the CLI is
+bundled at `/Applications/Portico.app/Contents/Helpers/portico` and can be run
+there or symlinked onto your `PATH`.
+
+`portico` talks to `portico-service` over a private same-user Unix socket: any
+process running as your macOS user can control your Portals, while other users
+and root are refused. Before creating your first Portal from the CLI, set your
+Tailscale operational support logging preference (`portico logging enabled` or
+`portico logging disabled`). `portico login <portal>` (or `portico create … --wait`)
+prints and opens the Tailscale sign-in URL in your browser. Removing a Portal
+deletes only local state; delete the Tailscale device manually in your tailnet
+admin console if you no longer want it. See [the `portico` CLI guide](docs/cli.md)
+for commands, flags, and exit codes.
+
+### Upgrading and uninstalling
+
+- `brew uninstall --cask portico` quits `Portico.app`, removes the `portico`
+  symlink, and boots out `dev.chrisbanes.Portico.Service`.
+- `brew upgrade --cask portico` also runs the cask's uninstall step, which
+  stops `dev.chrisbanes.Portico.Service` and quits `Portico.app` (Homebrew
+  reopens `Portico.app` only if it was running). Open Portico afterwards; if
+  your Portals are still offline, log in again.
+- For a direct-download uninstall, turn off **Background Service** in Settings
+  (or run `launchctl bootout gui/$(id -u)/dev.chrisbanes.Portico.Service`), quit
+  Portico, and remove `Portico.app` and any `portico` symlink you created.
+- Uninstalling leaves local state in `~/Library/Application Support/Portico` and
+  leaves existing Tailscale devices in your tailnet for manual cleanup. Because
+  the service sets the user immutable flag (`uchg`) on its legacy-writer guard
+  files, clear that flag before deleting the state directory:
+
+  ```shell
+  chflags -R nouchg ~/Library/Application\ Support/Portico
+  rm -rf ~/Library/Application\ Support/Portico
+  ```
 
 ## Build from source
 
@@ -160,18 +196,21 @@ lifecycle check, see the scripts in [`Scripts/`](Scripts/). [CI job
 selection](docs/ci.md) says which jobs a pull request runs.
 
 The [`portico` command line client](docs/cli.md) creates, signs in and manages
-Portals through `portico-service`. It is built from source and not yet packaged.
+Portals through `portico-service`. It is bundled at `Contents/Helpers/portico`
+inside the built app, and can also be built directly with
+`cd helper && go build ./cmd/portico`.
 
 ## Releases
 
 Each release has one macOS 14+ DMG, `Portico-<version>-arm64.dmg`, for Apple
-Silicon Macs. It contains an arm64 app with the embedded `portico-service` and
-its LaunchAgent, signed, notarized, and stapled. Releases up to v0.0.2 contain
-the older helper instead, and registering the service from a Developer ID build
-is untested. Intel Macs are not supported from 0.0.3 onward
+Silicon Macs. It contains an arm64 app with the embedded `portico-service`,
+`portico` CLI, and service LaunchAgent, signed, notarized, and stapled. Releases
+up to v0.0.2 contain the older helper instead, and registering the service from
+a Developer ID build is untested. Intel Macs are not supported from 0.0.3 onward
 ([ADR 0008](docs/adr/0008-ship-arm64-only-releases.md)). The Homebrew cask
-installs the DMG on Apple Silicon only; Portico does not check for, download,
-or install updates itself.
+installs the DMG on Apple Silicon only, links `portico` onto `PATH`, and stops
+the app and background service on uninstall or upgrade; Portico does not check
+for, download, or install updates itself.
 
 The **Publish release** workflow is the only publishing path. It runs the
 Fastlane `mac release` lane and must be dispatched from `main` manually with a

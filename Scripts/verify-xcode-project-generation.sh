@@ -97,8 +97,10 @@ assert_info_value "$release_info" PorticoSupportDirectory Portico
 assert_info_value "$release_info" PorticoLaunchAtLoginAvailable YES
 for info in "$debug_info" "$release_info"; do
   contents="$(dirname -- "$info")"
-  agent="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$info").Service.plist"
+  bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$info")"
+  agent="${bundle_id}.Service.plist"
   [[ -x "$contents/Helpers/portico-service" ]] || { echo "$contents is missing its portico-service" >&2; exit 1; }
+  [[ -x "$contents/Helpers/portico" ]] || { echo "$contents is missing its portico CLI" >&2; exit 1; }
   # Exactly this variant's LaunchAgent, never another variant's or the test template.
   [[ "$(ls "$contents/Library/LaunchAgents")" == "$agent" ]] || { echo "$contents must embed only $agent" >&2; exit 1; }
   cmp "$repo_root/helper/packaging/macos/$agent" "$contents/Library/LaunchAgents/$agent"
@@ -109,6 +111,11 @@ for info in "$debug_info" "$release_info"; do
   signature="$(codesign --display --verbose=4 "$contents/Helpers/portico-service" 2>&1)"
   if ! grep -Fxq "Identifier=${agent%.plist}" <<<"$signature" || grep -Fq linker-signed <<<"$signature"; then
     echo "The service in $contents must be signed as ${agent%.plist}, not by the linker" >&2
+    exit 1
+  fi
+  cli_signature="$(codesign --display --verbose=4 "$contents/Helpers/portico" 2>&1)"
+  if ! grep -Fxq "Identifier=${bundle_id}.CLI" <<<"$cli_signature" || grep -Fq linker-signed <<<"$cli_signature"; then
+    echo "The CLI in $contents must be signed as ${bundle_id}.CLI, not by the linker" >&2
     exit 1
   fi
   codesign --verify --deep --strict "$(dirname -- "$contents")"

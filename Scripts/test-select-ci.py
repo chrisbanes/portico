@@ -25,7 +25,8 @@ APP = {"swift", "registration"}
 SHARED = APP | {"go", "lifecycle"}
 
 for paths, expected in (
-    (["helper/cmd/portico/main.go", "helper/cmd/portico/main_test.go"], set()),
+    (["helper/cmd/portico/main.go"], APP),
+    (["helper/cmd/portico/main_test.go"], set()),
     (["README.md", "docs/ci.md", "website/index.html", "LICENSE"], set()),
     (["helper/internal/ipc/endpoint_linux.go", "helper/internal/service/guard_other_test.go"], set()),
     (["Portico/PorticoApp.swift"], APP),

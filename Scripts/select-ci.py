@@ -19,13 +19,14 @@ RULES = (
     (
         r"(docs|website|Brand)/.*|[^/]*\.md|LICENSE"
         r"|Scripts/(test-release\.py|verify-website\.py|test-ui-in-vm\.sh)"
-        r"|helper/(cmd/portico|packaging/linux)/.*"
+        r"|helper/cmd/portico/.*_test\.go|helper/packaging/linux/.*"
         r"|helper/.*_(linux|other)(_test)?\.go",
         set(),
     ),
     (
         r"(Portico|PorticoLauncher|fastlane)/.*|project\.yml|Gemfile(\.lock)?"
-        r"|Scripts/(generate-xcode-project|verify-xcode-project-generation|build-helper)\.sh",
+        r"|Scripts/(generate-xcode-project|verify-xcode-project-generation|build-helper)\.sh"
+        r"|helper/cmd/portico/.*",
         {"swift", "registration"},
     ),
     # The project generation check requires .gitignore to cover the project.

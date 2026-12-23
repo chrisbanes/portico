@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 RELEASE = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+PROJECT_YML = (ROOT / "project.yml").read_text(encoding="utf-8")
 FASTFILE = (ROOT / "fastlane" / "Fastfile").read_text(encoding="utf-8")
 HOMEBREW_TAP = (ROOT / "fastlane" / "homebrew_tap.rb").read_text(encoding="utf-8")
 LOCAL_SMOKE_TEST = (ROOT / "Scripts" / "smoke-test-local-app.sh").read_text(encoding="utf-8")
@@ -45,12 +46,26 @@ for required in (
     "set_github_release(",
     'script("verify-release-artifact.sh")',
     'script("smoke-test-local-app.sh")',
-    "Contents/Helpers/portico-service",
+    '"Contents/Helpers/portico-service"',
+    '"Contents/Helpers/portico"',
+    "[app_executable, service_path, cli_path]",
+    'sh("codesign", "--force", "--options", "runtime", "--timestamp", "--identifier", "dev.chrisbanes.Portico.CLI", "--sign", signing_identity, cli_path)',
     'ARCHITECTURES = %w[arm64].freeze',
     '"Portico-#{version}-#{architecture}.dmg"',
     "architectures: missing_architectures",
 ):
     assert required in FASTFILE, required
+
+assert FASTFILE.index("dev.chrisbanes.Portico.CLI") < FASTFILE.index(
+    'sh("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", signing_identity, app_path)'
+)
+
+for required in (
+    '"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/portico"',
+    "./cmd/portico",
+    "${PRODUCT_BUNDLE_IDENTIFIER}.CLI",
+):
+    assert required in PROJECT_YML, required
 
 assert '"repos/#{REPOSITORY}/releases?per_page=100"' in FASTFILE
 assert "tag_name" in FASTFILE
@@ -70,6 +85,8 @@ for required in (
     'sha256 "#{arm64_checksum}"',
     "https://github.com/chrisbanes/portico/releases/download/v\\#{version}/Portico-\\#{version}-arm64.dmg",
     "depends_on arch: :arm64",
+    'binary "\\#{appdir}/Portico.app/Contents/Helpers/portico"',
+    'uninstall launchctl: "dev.chrisbanes.Portico.Service", quit: "dev.chrisbanes.Portico"',
     '"brew", "audit", "--cask", "--strict"',
     '"operationalLogging":"disabled"',
     '"push", "origin", "HEAD:main"',
@@ -118,6 +135,9 @@ assert '"dev.chrisbanes.Portico"' in INSTALLED_SMOKE_TEST
 assert '"YES"' in INSTALLED_SMOKE_TEST
 assert "LABEL=dev.chrisbanes.Portico.Service\n" in INSTALLED_SMOKE_TEST
 assert '"$service_file" -ef "$service"' in INSTALLED_SMOKE_TEST
+assert 'cli="$app/Contents/Helpers/portico"' in INSTALLED_SMOKE_TEST
+assert '[[ -x "$cli" ]]' in INSTALLED_SMOKE_TEST
+assert '"$cli" list' in INSTALLED_SMOKE_TEST
 assert '[[ "$(service_pid)" == "$pid" ]]' in INSTALLED_SMOKE_TEST
 assert 'launchctl bootout "$job"' in INSTALLED_SMOKE_TEST
 assert "sleep 3.5" in INSTALLED_SMOKE_TEST
@@ -131,6 +151,10 @@ assert "-configuration Debug" in (ROOT / "README.md").read_text(encoding="utf-8"
 assert "Portico Dev.app" in (ROOT / "README.md").read_text(encoding="utf-8")
 assert "Usage: $0 <version> <architecture> <dmg-path>" in ARTIFACT_VERIFIER
 assert '[[ "$architectures" == "$architecture" ]]' in ARTIFACT_VERIFIER
+assert 'cli_path="$app_path/Contents/Helpers/portico"' in ARTIFACT_VERIFIER
+assert '[[ -x "$cli_path" ]]' in ARTIFACT_VERIFIER
+assert 'for binary in "$app_executable" "$service_path" "$cli_path"; do' in ARTIFACT_VERIFIER
+assert "Identifier=dev.chrisbanes.Portico.CLI" in ARTIFACT_VERIFIER
 assert 'ARCHS="$architecture"' in HELPER_VERIFIER
 assert '[[ "$architectures" == "$architecture" ]]' in HELPER_VERIFIER
 

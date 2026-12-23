@@ -41,9 +41,11 @@ mounted_volume="$(hdiutil attach -readonly -nobrowse "$dmg_path" | awk -F '\t' '
 app_path="$mounted_volume/Portico.app"
 app_executable="$app_path/Contents/MacOS/Portico"
 service_path="$app_path/Contents/Helpers/portico-service"
+cli_path="$app_path/Contents/Helpers/portico"
 launch_agent="$app_path/Contents/Library/LaunchAgents/dev.chrisbanes.Portico.Service.plist"
 [[ -x "$app_executable" ]] || { echo "Mounted DMG is missing Portico.app" >&2; exit 1; }
 [[ -x "$service_path" ]] || { echo "Mounted app is missing the embedded service" >&2; exit 1; }
+[[ -x "$cli_path" ]] || { echo "Mounted app is missing the embedded CLI" >&2; exit 1; }
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "$launch_agent")" == Contents/Helpers/portico-service ]] || {
   echo "Mounted app is missing its service LaunchAgent" >&2
   exit 1
@@ -55,7 +57,7 @@ packaged_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionStrin
   exit 1
 }
 
-for binary in "$app_executable" "$service_path"; do
+for binary in "$app_executable" "$service_path" "$cli_path"; do
   architectures="$(lipo -archs "$binary")"
   [[ "$architectures" == "$architecture" ]] || {
     echo "Expected $architecture binary at $binary, found: $architectures" >&2
@@ -70,6 +72,10 @@ done
 
 codesign --display --verbose=4 "$service_path" 2>&1 | grep -x 'Identifier=dev.chrisbanes.Portico.Service' >/dev/null || {
   echo "The embedded service has the wrong signing identifier" >&2
+  exit 1
+}
+codesign --display --verbose=4 "$cli_path" 2>&1 | grep -x 'Identifier=dev.chrisbanes.Portico.CLI' >/dev/null || {
+  echo "The embedded CLI has the wrong signing identifier" >&2
   exit 1
 }
 codesign --verify --deep --strict --verbose=2 "$app_path"
