@@ -1,6 +1,7 @@
 package portal
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -468,6 +469,7 @@ func (p *proxyServer) close(ctx context.Context) error {
 		}()
 		return ctx.Err()
 	}
+	p.handler.closeHijacked()
 	waitDone := make(chan struct{})
 	go func() { p.handler.wait(); close(waitDone) }()
 	select {
@@ -504,6 +506,8 @@ type trackedHandler struct {
 	current     *handlerGeneration
 	generations []*handlerGeneration
 	isAccepting bool
+	hijacked    map[net.Conn]struct{}
+	closed      bool
 }
 
 type handlerGeneration struct {
@@ -531,8 +535,86 @@ func (h *trackedHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	generation := h.current
 	generation.active.Add(1)
 	h.mu.Unlock()
-	defer generation.active.Done()
-	generation.handler.ServeHTTP(writer, request)
+	trackedWriter := &hijackTrackingResponseWriter{
+		ResponseWriter: writer,
+		handler:        h,
+	}
+	defer func() {
+		trackedWriter.untrackAll()
+		generation.active.Done()
+	}()
+	generation.handler.ServeHTTP(trackedWriter, request)
+}
+
+func (h *trackedHandler) trackHijacked(conn net.Conn) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	if h.hijacked == nil {
+		h.hijacked = make(map[net.Conn]struct{})
+	}
+	h.hijacked[conn] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *trackedHandler) untrackHijacked(conn net.Conn) {
+	h.mu.Lock()
+	delete(h.hijacked, conn)
+	h.mu.Unlock()
+}
+
+func (h *trackedHandler) closeHijacked() {
+	h.mu.Lock()
+	h.closed = true
+	conns := make([]net.Conn, 0, len(h.hijacked))
+	for conn := range h.hijacked {
+		conns = append(conns, conn)
+	}
+	clear(h.hijacked)
+	h.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+type hijackTrackingResponseWriter struct {
+	http.ResponseWriter
+	handler *trackedHandler
+	mu      sync.Mutex
+	conns   []net.Conn
+}
+
+func (w *hijackTrackingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *hijackTrackingResponseWriter) Flush() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *hijackTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	w.mu.Lock()
+	w.conns = append(w.conns, conn)
+	w.mu.Unlock()
+	w.handler.trackHijacked(conn)
+	return conn, rw, nil
+}
+
+func (w *hijackTrackingResponseWriter) untrackAll() {
+	w.mu.Lock()
+	conns := w.conns
+	w.conns = nil
+	w.mu.Unlock()
+	for _, conn := range conns {
+		w.handler.untrackHijacked(conn)
+	}
 }
 
 func (h *trackedHandler) replace(handler http.Handler) {

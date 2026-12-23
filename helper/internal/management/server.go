@@ -32,6 +32,10 @@ var afterDeadline func()
 // and before the subscribe reply is sent.
 var afterSubscribe func()
 
+// afterPark, for tests only, runs once an enrolment event is parked behind
+// an unanswered resumeEnrolment reply.
+var afterPark func()
+
 // Serve answers management v1 on listener until listener.Close, which waits
 // for every connection's in-flight engine work.
 func Serve(listener *ipc.Listener, engine *service.Engine) error {
@@ -388,7 +392,9 @@ func (c *conn) run(id, held string, m method, req service.Request, params jsonte
 		}
 		if m.mutating {
 			payload, _ := json.Marshal(replyFrame{Type: "reply", CallID: id, Uncertain: true})
-			c.sendReply(held, payload)
+			if err := c.sendReply(held, payload); err != nil {
+				c.failed(err)
+			}
 		} else {
 			c.replyError(id, &service.Error{Code: service.CodeRuntimeUnavailable})
 		}
@@ -407,7 +413,10 @@ func (c *conn) run(id, held string, m method, req service.Request, params jsonte
 }
 
 func (c *conn) reply(id, held string, result any, err error) {
-	c.sendReply(held, c.replyFrames(id, result, err)...)
+	if sendErr := c.sendReply(held, c.replyFrames(id, result, err)...); sendErr != nil {
+		c.failed(sendErr)
+		return
+	}
 	if _, ok := result.(subscribed); ok && err == nil {
 		close(c.ready)
 	}
@@ -455,10 +464,13 @@ func (c *conn) hold(requestID string) {
 // park keeps back an event whose resumeEnrolment reply is still to come.
 func (c *conn) park(e service.EnrolmentEvent) bool {
 	c.heldMu.Lock()
-	defer c.heldMu.Unlock()
 	h := c.held[e.RequestID]
 	if h != nil {
 		h.events = append(h.events, e)
+	}
+	c.heldMu.Unlock()
+	if h != nil && afterPark != nil {
+		afterPark()
 	}
 	return h != nil
 }
@@ -518,7 +530,7 @@ func (c *conn) sendLocked(frames ...[]byte) error {
 	return nil
 }
 
-// failed handles a pump send failure. slowConsumer and a closed or ending
+// failed handles a send failure. slowConsumer and a closed or ending
 // connection are already closing in the transport; closing here would cut
 // their final frame. Anything else must not leave the stream silently dead.
 func (c *conn) failed(err error) {

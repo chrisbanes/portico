@@ -1920,6 +1920,101 @@ func TestProxyCloseClosesRemoteTransportIdleConnections(t *testing.T) {
 	}
 }
 
+func TestProxyServerHijackTracking(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hijacked := make(chan struct{}, 2)
+	exited := make(chan struct{}, 2)
+	handler := http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := http.NewResponseController(writer).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() {
+			_ = conn.Close()
+			exited <- struct{}{}
+		}()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n\r\n")
+		_ = rw.Flush()
+		hijacked <- struct{}{}
+		buf := make([]byte, 64)
+		for {
+			n, err := rw.Read(buf)
+			if n > 0 {
+				_, _ = conn.Write(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+	proxy := startProxyServer(context.Background(), listener, handler, nil)
+
+	dialHijacked := func() net.Conn {
+		t.Helper()
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example\r\n\r\n"); err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		waitForSignal(t, hijacked, "hijacked connection")
+		buf := make([]byte, len("HTTP/1.1 101 Switching Protocols\r\n\r\n"))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	// A finished hijacked connection must be untracked without leaking.
+	first := dialHijacked()
+	_ = first.Close()
+	waitForSignal(t, exited, "first hijacked handler exit")
+	deadline := time.Now().Add(time.Second)
+	for {
+		proxy.handler.mu.Lock()
+		leaked := len(proxy.handler.hijacked)
+		proxy.handler.mu.Unlock()
+		if leaked == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tracked hijacked connections after close = %d, want 0", leaked)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Replacing the handler must not drop a live hijacked connection.
+	second := dialHijacked()
+	defer second.Close()
+	proxy.replaceHandler(http.NotFoundHandler())
+	if _, err := io.WriteString(second, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(second, reply); err != nil || string(reply) != "ping" {
+		t.Fatalf("hijacked connection after replaceHandler = %q, %v; want ping", reply, err)
+	}
+
+	// Shutting down the proxy server must close the live hijacked connection.
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- proxy.close(context.Background()) }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("proxy.close: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("proxy.close blocked on live hijacked connection")
+	}
+	waitForSignal(t, exited, "second hijacked handler exit")
+}
+
 type flakyCloseListener struct {
 	net.Listener
 	failuresRemaining atomic.Int32

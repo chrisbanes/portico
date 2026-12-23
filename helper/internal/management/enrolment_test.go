@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,4 +254,130 @@ func TestUnsendableEventClosesTheConnection(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the connection stayed open with its stream dead")
 	}
+}
+
+// TestParkedUnsendableEventClosesTheConnection forces an oversized enrolment
+// event to be parked behind the resumeEnrolment reply, so sendReply (not pump)
+// encounters the send error and must close the connection.
+func TestParkedUnsendableEventClosesTheConnection(t *testing.T) {
+	parked := make(chan struct{})
+	var parkOnce sync.Once
+	setVar(t, &afterPark, func() {
+		parkOnce.Do(func() { close(parked) })
+	})
+	var armed atomic.Bool
+	var h *harness
+	var id string
+	setVar(t, &afterMutation, func() {
+		if !armed.CompareAndSwap(true, false) {
+			return
+		}
+		rt := h.factory.runtime()
+		deadline := time.Now().Add(5 * time.Second)
+		for rt.attempt(id) == "" {
+			if time.Now().After(deadline) {
+				t.Error("timed out waiting for the login attempt")
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		rt.url(id, rt.attempt(id), "https://login.example.com/"+strings.Repeat("a", 16<<10))
+		select {
+		case <-parked:
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for the enrolment event to be parked")
+		}
+	})
+
+	h = newHarness(t, func(h *harness) { h.limits.MaxFrame = 8 << 10 })
+	setup := h.dial()
+	chooseLogging(t, setup)
+	id = createPortal(t, setup, "web")
+	authenticating(t, h, setup, id)
+
+	c := h.dial()
+	m := newMutation(t, c)
+	armed.Store(true)
+	_ = c.Call(ctx(t), "resumeEnrolment", m, service.ResumeEnrolmentParams{PortalID: id}, nil)
+	select {
+	case e, ok := <-c.Enrolment():
+		if ok {
+			t.Fatalf("got %v, want the connection closed", e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the connection stayed open after dropping a parked unsendable event")
+	}
+}
+
+// TestTimedOutParkedUnsendableEventClosesTheConnection forces an oversized
+// enrolment event to be parked behind a timed-out resumeEnrolment reply, so
+// the deadline timer's sendReply encounters the send error and closes the
+// connection.
+func TestTimedOutParkedUnsendableEventClosesTheConnection(t *testing.T) {
+	setVar(t, &callTimeout, 100*time.Millisecond)
+	parked := make(chan struct{})
+	var parkOnce sync.Once
+	setVar(t, &afterPark, func() {
+		parkOnce.Do(func() { close(parked) })
+	})
+	releaseMutation := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseMutation) }) }
+
+	var armedMutation, armedDeadline atomic.Bool
+	var h *harness
+	var id string
+	setVar(t, &afterMutation, func() {
+		if !armedMutation.CompareAndSwap(true, false) {
+			return
+		}
+		rt := h.factory.runtime()
+		deadline := time.Now().Add(5 * time.Second)
+		for rt.attempt(id) == "" {
+			if time.Now().After(deadline) {
+				t.Error("timed out waiting for the login attempt")
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		rt.url(id, rt.attempt(id), "https://login.example.com/"+strings.Repeat("a", 16<<10))
+		select {
+		case <-parked:
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for the enrolment event to be parked")
+		}
+		<-releaseMutation
+	})
+	setVar(t, &afterDeadline, func() {
+		if !armedDeadline.CompareAndSwap(true, false) {
+			return
+		}
+		select {
+		case <-parked:
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for the enrolment event to be parked before deadline reply")
+		}
+	})
+
+	h = newHarness(t, func(h *harness) { h.limits.MaxFrame = 8 << 10 })
+	t.Cleanup(release)
+	setup := h.dial()
+	chooseLogging(t, setup)
+	id = createPortal(t, setup, "web")
+	authenticating(t, h, setup, id)
+
+	c := h.dial()
+	m := newMutation(t, c)
+	armedMutation.Store(true)
+	armedDeadline.Store(true)
+	_ = c.Call(ctx(t), "resumeEnrolment", m, service.ResumeEnrolmentParams{PortalID: id}, nil)
+	select {
+	case e, ok := <-c.Enrolment():
+		if ok {
+			t.Fatalf("got %v, want the connection closed", e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the connection stayed open after dropping a parked unsendable event on deadline")
+	}
+	release()
 }
