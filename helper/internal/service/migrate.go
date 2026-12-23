@@ -84,8 +84,9 @@ type Options struct {
 	// that filesystem operation had failed. Tests use it to inject faults.
 	Hook func(Phase) error
 	// LegacyGuard installs and then requires the MIG-1 guard, which keeps
-	// older Portico apps from loading or saving this root. Only macOS has
-	// such readers; elsewhere Open refuses it.
+	// older Portico apps from loading or saving this root, and refuses the
+	// first import while a legacy portico-helper for this root is still
+	// running. Only macOS has such readers; elsewhere Open refuses it.
 	LegacyGuard bool
 }
 

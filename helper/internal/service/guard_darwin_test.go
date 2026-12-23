@@ -676,35 +676,55 @@ func TestIsLegacyHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	noRecheck := func() (bool, error) {
+		t.Fatal("recheck should not be called")
+		return false, nil
+	}
 
 	readCalled := false
 	if isLegacyHelper("portico-service", rootInfo, func() ([]string, bool) {
 		readCalled = true
 		return nil, false
-	}) {
+	}, noRecheck) {
 		t.Fatal("non-helper process matched")
 	}
 	if readCalled {
 		t.Fatal("readArgs called for non-helper process")
 	}
 
-	if !isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) { return nil, false }) {
-		t.Fatal("portico-helper with unreadable arguments must count as running")
-	}
-	if !isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) {
-		return []string{"/path/to/portico-helper", "--state-root=" + filepath.Join(dir, identitiesDir)}, true
-	}) {
-		t.Fatal("--state-root= form did not match")
-	}
 	if isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) {
 		return []string{"/path/to/portico-helper", "--state-root", filepath.Join(other, identitiesDir)}, true
-	}) {
+	}, noRecheck) {
 		t.Fatal("other root matched")
 	}
 	if isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) {
 		return []string{"/path/to/portico-helper"}, true
-	}) {
+	}, noRecheck) {
 		t.Fatal("helper without state-root matched")
+	}
+
+	// Unreadable arguments trigger a recheck: an exited helper does not block,
+	// while a live unreadable helper, a lookup failure, or one whose arguments
+	// now match does.
+	unreadable := func() ([]string, bool) { return nil, false }
+	if isLegacyHelper(legacyHelperName, rootInfo, unreadable, func() (bool, error) { return false, nil }) {
+		t.Fatal("exited helper after recheck must not block")
+	}
+	if !isLegacyHelper(legacyHelperName, rootInfo, unreadable, func() (bool, error) { return true, nil }) {
+		t.Fatal("live unreadable helper after recheck must block")
+	}
+	if !isLegacyHelper(legacyHelperName, rootInfo, unreadable, func() (bool, error) { return false, errInjected }) {
+		t.Fatal("recheck lookup failure must block")
+	}
+	calls := 0
+	if !isLegacyHelper(legacyHelperName, rootInfo, func() ([]string, bool) {
+		calls++
+		if calls == 1 {
+			return nil, false
+		}
+		return []string{"/path/to/portico-helper", "--state-root", filepath.Join(dir, identitiesDir)}, true
+	}, func() (bool, error) { return true, nil }) {
+		t.Fatal("helper matching on recheck must block")
 	}
 }
 
