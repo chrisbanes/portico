@@ -76,7 +76,8 @@ log adds the specific reason: `startup failure: unsupportedState
   stopped. Recovery is manual: fix or restore the state root, then restart
   the service.
 - `persistenceUnavailable` may clear by itself, for example once a volume is
-  mounted again. The service serves it for 30 seconds, then exits 1, so the
+  mounted again or a legacy `portico-helper` exits. The service serves it for
+  30 seconds, then exits 1, so the
   service manager's back-off loads the state again. The failure stays
   visible: in the snapshot while it is served, and in the manager's status
   and log between runs. Under systemd the start limit below ends the retries
@@ -214,6 +215,14 @@ approval is pending, the registration stays, so an approval given later starts
 the service even if an older Portico is running by then. And while it is
 watching, it looks every 2 seconds, so an older Portico launched just before
 the approval can overlap with the service for up to that long.
+
+The service narrows both. Before its first import it looks for this user's
+running `portico-helper` for its state root. While one is running, or if it
+cannot list processes, it imports and guards nothing, starts no runtime and
+reports the startup failure `persistenceUnavailable`, then exits to be retried
+(see Startup failures). It never signals the helper. It does not check again
+once the import has committed, so a helper that starts after the check is still
+not caught.
 
 **Status.** A registered agent is only eligible to run. The app shows it as
 connected only after its first snapshot, and as "Service not running" after 15
