@@ -17,9 +17,11 @@ Baseline: **22 XCTest methods** (**46 scenario app launches**) in
 Several methods launch multiple scenario variants; 22 is not a count of all
 states/assertions. #105 replaced them with the **5 native UI scenarios**
 (**9 scenario app launches**) below, consolidated from the baseline methods,
-and #106 audited every row, added coverage for the testable gaps without adding
-scenarios or app launches, and recorded the remaining rendering gaps and the
-pristine-v2 startup behaviour change. The baseline table keeps the old names as
+and #106 audited every row, added coverage for testable gaps without adding
+scenarios or app launches, and recorded the startup behaviour change alongside
+representative rendering checks intentionally left at lower layers (state
+matrices and selected-detail rendering across multiple rows stay below desktop
+UI automation). The baseline table keeps the old names as
 history; read them at `63a15de`. Timing measurements from GitHub’s hosted macOS 26
 runners are reported in [Measurement and counts](#measurement-and-counts); no
 speed claim is made beyond those numbers.
@@ -69,7 +71,7 @@ is insufficient.
 | `testSelectedPortalDetailTracksDestinationChangesFromManagementWindow` | Initial 8080 edit to 8081 updates displayed committed value; unchanged submit disabled | S `TestDestinationCommit`; C `testDestinationDraftRebasesOnSnapshot` with accepted versus pending snapshots and no-op availability; U3 updates `8080` to `8081`, verifies `selected-update-destination` disables once committed and `8081` persists across reselection |
 | `testAddPortalSheetPreservesDiscoveryAndDiscardsOnlyUncommittedDrafts` | Discovered port 9342 ungrouped, safe label and suggested name; invalid name/port Return retains focus; Escape has no enrolment side effect; reopen clean; Back returns to discovery; manual override 4321 commits/selects Portal; authenticate focus once and hittability, not refocused on later selection | S `TestDiscoveryAndManualCreate` and `TestNoCreateBeforeSubmit`; C `testDiscoveryDraftBackCancelAndCommit` for the suggestion, manual override and discard, and `testCreationDraftLifecycle` for the created Portal the sheet opens; U2 ungrouped `localhost:9342` label (no `9,342`), actual field focus/Return/Escape/Back and manual override, then U3 `selected-authentication-guidance` and one-time authenticate focus/hittability; I `Scripts/test-service-lifecycle.sh` and `TestLostReplyRecoversTheOriginalReceiptAfterRestart` retain records across disconnect/restart; M actual enrolment separate |
 | `testOpenPorticoRaisesTheManagementWindowAndClosingItKeepsTheMenuBarAppRunning` | Menu and Cmd-Shift-O raise one focused management window; no duplicate; Cmd-W leaves status item alive | U1 retains OS window activation/single focused management window/Cmd-Shift-O/Cmd-W/menu lifetime. C `testManagementRouteRequestsAndSettingsRoute` checks routing intent and `PortalPresentationTests.testFirstRunGuidance` hides first-run guidance once Portals exist. I (`Scripts/smoke-test-local-app.sh`, `Scripts/test-service-lifecycle.sh`, CI `Service registration`) additionally proves service/Portal survives **UI exit**, which this test never proved |
-| `testOnlyFreshInstallationAutoOpensOverviewAndPersistenceFailureIsSanitized` | Fresh auto-opens; existing creation and migrated fixtures do not; initial-save failure shows attention without leaking overview message into compact menu | **Behaviour change since #105**: a pristine empty v2 installation (`v2-pristine.json`) imports as logging-undecided with no Portals (`TestImportVersionsOneThroughFive/testPristineVersionTwoMigrationRequiresLoggingChoice`, per `docs/portico-mvp-spec.md`), so `StartupPresentation.opensManagementWindow` now returns `true` and auto-opens Overview (`testStartupPresentationDecisions`), reversing the baseline `migrated` assertion; non-pristine v1/v2 migrations (logging enabled, or existing Portals) still do not auto-open (`testStartupPresentationDecisions`, `TestImportNonPristineVersionTwoKeepsLoggingEnabled`). `testStartupPresentationDecisions` also verifies a `startupFailure` snapshot never invokes `onFirstSnapshot` while setting `requiresAttention`; S `TestInitialSaveFailure`; U1 one fresh launch plus `service-unavailable` non-auto-open route. That the compact menu does not leak `Saved Portal configuration could not be loaded.` is not asserted natively because no retained scenario launches with `startupFailure` (adding one would add an app launch); `PortalView` renders only `serviceStatus.title`, never `guidance`. Do not infer same-root restart persistence: original test uses separate fixtures |
+| `testOnlyFreshInstallationAutoOpensOverviewAndPersistenceFailureIsSanitized` | Fresh auto-opens; existing creation and migrated fixtures do not; initial-save failure shows attention without leaking overview message into compact menu | **Behaviour change since #105**: a pristine empty v2 installation (`v2-pristine.json`) imports as logging-undecided with no Portals (`TestImportVersionsOneThroughFive/testPristineVersionTwoMigrationRequiresLoggingChoice`, per `docs/portico-mvp-spec.md`), and any v3+ installation that is still logging-undecided with no Portals likewise preserves `LoggingUndecided` (`helper/internal/installation/import.go`); `StartupPresentation.opensManagementWindow` returns `true` for that state (`testStartupPresentationDecisions`), reversing the baseline `migrated` assertion. Non-pristine v1/v2 migrations (logging enabled, or existing Portals) still do not auto-open (`testStartupPresentationDecisions`, `TestImportNonPristineVersionTwoKeepsLoggingEnabled`). `testStartupPresentationDecisions` also verifies a `startupFailure` snapshot never invokes `onFirstSnapshot` while setting `requiresAttention`; S `TestInitialSaveFailure`; U1 one fresh launch plus `service-unavailable` non-auto-open route. That the compact menu does not leak `Saved Portal configuration could not be loaded.` is not asserted natively because no retained scenario launches with `startupFailure` (adding one would add an app launch); `PortalView` renders only `serviceStatus.title`, never `guidance`. Do not infer same-root restart persistence: original test uses separate fixtures |
 | `testCompactAttentionRoutesConfiguredPersistenceFailureToOverviewMessage` | Configured failure does not auto-open; menu attention shows actual safe overview message rather than No Portals | C `testConfiguredFailureRouting` (populated and zero-Portal failure messages suppress `invitesFirstPortal` and raise `requiresAttention`); U1 representative non-auto-open menu attention route (rendering of `overview-message` text is not asserted natively) |
 | `testCompactMenuPortalActionMatrix` | Online open-only; Stopped start; authenticating auth; stale/approval hide unsafe actions; Removing/rejected records show status without active commands; detailed controls absent | S `TestAuthoritativeOperationMatrix`; C `testCompactMenuProjection` for all six variants (plus failed removal), the at most one action each offers and one command’s exact UUID; U3 representative compact action wiring, alignment, hittability and durable `Removing`/`Cleanup in progress` compact statuses; U5 verifies the compact menu excludes detailed Portal controls (`selected-*` actions, destination editor fields, `selected-portal-url`) with no management window open; no desktop state matrix |
 | `testLocalAndRemoteDestinationEditorsSupportCrossKindChanges` | Local→Remote and Remote→Local fields and valid submit; start/stop remains available | S `TestDestinationKindTransitions` (both directions, preserved Portal identity/UUID); C `testDestinationEditorKinds` for both directions and Start/Stop availability; U3 switches Local→Remote→Local natively and verifies the Portal stays selected and `selected-start-stop` remains enabled |
@@ -175,18 +177,19 @@ These cases are new acceptance, not secretly covered by the original 22:
 ## Passing CI evidence and unexecuted checks
 
 The passing CI runs below were recorded on `cbc0db7` (identical tree to `main`
-at `1b964a5`; PR #121) before this #106 PR’s own `Swift` run:
+at `1b964a5`; PR #121), plus the #106 `Swift` job on `91ede1b` (PR #125) covering
+the new assertions:
 
 | Layer | Suite / job | Runner | Passing CI pointer |
 | --- | --- | --- | --- |
 | **S** + darwin **I** | `Go macos-26` (`go test -race ./...`, `TestCrossUserPeersAreRejected`, `TestDarwinDiscoveryFindsALoopbackListener`, darwin guard unit tests) | `macos-26-arm64` | [CI 51203745758 / Go macos-26](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188084146) |
-| **S** + linux **I** | `Go ubuntu-24.04` (`go test -race ./internal/... ./cmd/portico-service ./cmd/portico`, `TestCrossUserPeersAreRejected`, `TestLinuxDiscoveryIsUnavailableAndExplicitPortsWork`) | `ubuntu-24.04` | [CI 51203745758 / Go ubuntu-24.04](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188086399) |
+| **S** + linux **I** | `Go ubuntu-24.04` (`go test -race ./internal/... ./cmd/portico-service ./cmd/portico`, `TestCrossUserPeersAreRejected`, `TestLinuxDiscoveryIsUnavailableAndExplicitPortsWork`) | `ubuntu-24.04` | [CI 51203745758 / Go ubuntu-24.04](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188086399) (also [PR #125 / Go ubuntu-24.04](https://github.com/chrisbanes/portico/actions/runs/51220795448/job/158210053434) with the #106 Go test) |
 | **I** | `Service lifecycle macos-26` (`Scripts/test-service-lifecycle.sh` under launchd) | `macos-26-arm64` | [CI 51203745758 / Service lifecycle macos-26](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188085502) |
-| **I** | `Service lifecycle ubuntu-24.04` (`Scripts/test-service-lifecycle.sh` under `systemd --user`) | `ubuntu-24.04` | [CI 51203745758 / Service lifecycle ubuntu-24.04](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188086814) |
+| **I** | `Service lifecycle ubuntu-24.04` (`Scripts/test-service-lifecycle.sh` under `systemd --user`) | `ubuntu-24.04` | [CI 51203745758 / Service lifecycle ubuntu-24.04](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188086814) (also [PR #125 / Service lifecycle ubuntu-24.04](https://github.com/chrisbanes/portico/actions/runs/51220795448/job/158210053612)) |
 | **I** | `Legacy guard` (`Scripts/verify-legacy-guard.sh` / `TestLegacyReadersExcludedAtEveryPhase`) | `macos-26-arm64` | [CI 51203745758 / Legacy guard](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188136261) |
 | **I** | `Legacy exclusion` (`Scripts/test-legacy-exclusion-in-vm.sh --ci`, real v0.0.1/v0.0.2 apps) | `macos-26-arm64` | [Service cutover 51203745699 / Legacy exclusion](https://github.com/chrisbanes/portico/actions/runs/51203745699/job/158170579683) |
 | **I** | `Service registration` (real `SMAppService` registration, survival across UI quit, unregistration) | `macos-26-arm64` | [Service cutover 51203745699 / Service registration](https://github.com/chrisbanes/portico/actions/runs/51203745699/job/158170582458) |
-| **C** + **I** + **U1–U5** | `Swift` (`Scripts/smoke-test-local-app.sh`, `PorticoTests`, `PorticoUITests`) | `macos-26-arm64` | [CI 51203745758 / Swift](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188138438) |
+| **C** + **I** + **U1–U5** | `Swift` (`Scripts/smoke-test-local-app.sh`, `PorticoTests`, `PorticoUITests`) | `macos-26-arm64` | [CI 51203745758 / Swift](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188138438) (#105) and [CI 51220795448 / Swift](https://github.com/chrisbanes/portico/actions/runs/51220795448/job/158210053400) (#106 at `91ede1b`) |
 
 Not run in CI (disclosed):
 
@@ -207,8 +210,10 @@ Not run in CI (disclosed):
 #104 supplied real OS IPC/lifecycle and exclusive-owner evidence. #105 supplied
 fake-client presentation/dispatch checks and the five retained native scenarios.
 #106 reconciled every assertion row to committed tests/results, added coverage
-for the testable gaps without adding native scenarios or app launches, and
-disclosed the remaining rendering gaps and the pristine-v2 behaviour change.
+for testable gaps without adding native scenarios or app launches, and recorded
+the startup behaviour change alongside checks intentionally left below desktop
+UI automation (selected-detail and other rendering views across multiple rows
+are not asserted natively).
 AUTH-1 (revised) and MIG-1 remain explicit proof categories for affected
 acceptance. Preserve native issue dependencies #102 → #103 → #104 → #105 → #106
 (additional earlier blockers remain recorded).
@@ -231,7 +236,7 @@ in `PorticoUITests/PorticoUITests.swift`):
 | --- | --- | --- | --- |
 | Baseline (`63a15de`, `c4db08c`, `6266f94`) | 22 | 46 | `e19da6685920267c2d4182cb9d93c16b7970305d` |
 | After #105 (`1639ac7`, `cbc0db7`, `df2f1e3`) | 5 | 9 (U1: 3, U2: 1, U3: 2, U4: 2, U5: 1) | `a658b80ff261d023e31f2afd8b2be586ea6ce37e` |
-| After #106 (this PR) | 5 | 9 (U1: 3, U2: 1, U3: 2, U4: 2, U5: 1) | Updated with gap-closing assertions; PR `Swift` run sample pending |
+| After #106 (`91ede1b`, PR #125) | 5 | 9 (U1: 3, U2: 1, U3: 2, U4: 2, U5: 1) | `b6dccb76053eab71f0e3efb9907aafdc05e75f13` |
 
 Three successful `Swift` job samples per suite (XCTest execution time excludes
 build and setup; `Swift` job wall time is `startedAt` to `completedAt` and
@@ -248,6 +253,7 @@ tests, and in post-#105 runs also `Scripts/smoke-test-local-app.sh`):
 | After #105 (5 methods, 9 launches) | `cbc0db7` | [51203745758 / 158188138438](https://github.com/chrisbanes/portico/actions/runs/51203745758/job/158188138438) | `macos-26-arm64` `20261215.0569.1` (macOS 26.7.3) | `Xcode_26.3.app` | 159.144 s | 2.225 s (121 tests) | 876 s (14m 36s) |
 | After #105 (5 methods, 9 launches) | `df2f1e3` | [51074181745 / 157783483875](https://github.com/chrisbanes/portico/actions/runs/51074181745/job/157783483875) | `macos-26-arm64` `20261215.0569.1` (macOS 26.7.3) | `Xcode_26.3.app` | 164.926 s | 2.476 s (121 tests) | 1013 s (16m 53s) |
 | **After #105 median** | — | — | — | — | **164.926 s** | **2.225 s** | **933 s (15m 33s)** |
+| After #106 (5 methods, 9 launches; new assertions) | `91ede1b` | [51220795448 / 158210053400](https://github.com/chrisbanes/portico/actions/runs/51220795448/job/158210053400) | `macos-26-arm64` `20261215.0569.1` (macOS 26.7.3) | `Xcode_26.3.app` | 212.785 s | 2.383 s (121 tests) | 1031 s (17m 11s) |
 
 Conditions and caveats: hosted GitHub runner hardware and load vary between
 runs, runner image patch versions differ across the baseline dates, and the
@@ -257,6 +263,6 @@ embeds `portico-service` rather than `portico-helper`). No speed claim is made
 beyond the observed numbers above. (In runs `51039662425`, `51203320029`, and
 `51074181745`, the `Swift` job itself passed while other jobs in the same
 workflow run were cancelled or failed: `Legacy guard` was cancelled in
-`51039662425`, and `Go` failed in `51203320029` and `51074181745`.) Once this
-PR’s `Swift` job completes, its timing will be recorded here as the sample for
-the #106 assertions.
+`51039662425`, and `Go` failed in `51203320029` and `51074181745`.) The `91ede1b`
+row is a single passing sample for the #106 assertion additions rather than a
+three-sample median.
