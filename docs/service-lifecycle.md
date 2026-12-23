@@ -234,9 +234,17 @@ and enabled the service, but launchd could not start it (`spawn failed`, exit
 explicit identifier. That is one failure and one pass, so the cause is not
 proven. A Developer ID build and macOS 27 are untested.
 
-**Updates.** A service that is already registered keeps running its old
-executable after the app is updated. Turning it off and on starts the new one;
-doing that automatically belongs to #85.
+**Updates.** When the app registers the service, it records the SHA-256 hash of
+its bundled `Contents/Helpers/portico-service` executable in `UserDefaults`. On
+launch, an enabled service whose recorded hash matches the bundled executable is
+left running. If the hash differs or no hash is recorded, the app runs the
+normal cutover: it unregisters the service, waits for it to stop, and registers
+the bundled one, leaving Portals and intent untouched. If the app quits, or
+another copy never exits, between unregister and register, the service stays
+unregistered until the next launch or Retry. If unregistering fails, the new
+hash is not recorded and the next launch retries. A service that is Turned Off
+stays off across updates. Unit tests cover the state machine; real
+`SMAppService` bundle replacement is untested.
 
 ## macOS: launchd
 

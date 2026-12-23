@@ -178,6 +178,7 @@ final class BackgroundServiceTests: XCTestCase {
 
     func testEnabledIsNotShownAsRunning() {
         agent.status = .enabled
+        defaults.set(agent.bundledServiceIdentity, forKey: BackgroundService.registeredIdentityKey)
         service.start()
         XCTAssertEqual(agent.log, [])
         XCTAssertEqual(controller.serviceStatus, .connecting)
@@ -186,6 +187,157 @@ final class BackgroundServiceTests: XCTestCase {
         controller.retryService()
         XCTAssertEqual(client.startCount, 2)
         XCTAssertEqual(agent.log, [])
+    }
+
+    func testChangedBundledIdentityRestartsServiceAfterUnregisterCompletes() {
+        agent.bundledServiceIdentity = "service-v1"
+        service.start()
+        XCTAssertEqual(agent.log, ["register"])
+        XCTAssertEqual(defaults.string(forKey: BackgroundService.registeredIdentityKey), "service-v1")
+
+        agent.bundledServiceIdentity = "service-v2"
+        makeService()
+        service.start()
+        XCTAssertEqual(service.state, .waitingForPrevious)
+        XCTAssertEqual(agent.log, ["register", "unregister"])
+        XCTAssertEqual(client.startCount, 1)
+
+        agent.finishUnregister()
+        XCTAssertEqual(agent.log, ["register", "unregister", "register"])
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertEqual(client.startCount, 2)
+        XCTAssertEqual(defaults.string(forKey: BackgroundService.registeredIdentityKey), "service-v2")
+
+        makeService()
+        service.start()
+        XCTAssertEqual(agent.log, ["register", "unregister", "register"])
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertEqual(client.startCount, 3)
+    }
+
+    func testSameBundledIdentityDoesNotRestart() {
+        agent.bundledServiceIdentity = "service-v1"
+        service.start()
+        XCTAssertEqual(agent.log, ["register"])
+
+        makeService()
+        service.start()
+        XCTAssertEqual(agent.log, ["register"])
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertEqual(client.startCount, 2)
+    }
+
+    func testMissingRecordedIdentityRestartsOnce() {
+        agent.status = .enabled
+        agent.bundledServiceIdentity = "service-v1"
+        service.start()
+        XCTAssertEqual(service.state, .waitingForPrevious)
+        XCTAssertEqual(agent.log, ["unregister"])
+        XCTAssertEqual(client.startCount, 0)
+
+        agent.finishUnregister()
+        XCTAssertEqual(agent.log, ["unregister", "register"])
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertEqual(client.startCount, 1)
+        XCTAssertEqual(defaults.string(forKey: BackgroundService.registeredIdentityKey), "service-v1")
+
+        makeService()
+        service.start()
+        XCTAssertEqual(agent.log, ["unregister", "register"])
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertEqual(client.startCount, 2)
+    }
+
+    func testTurnedOffStaysOffAcrossBundledIdentityChange() {
+        agent.bundledServiceIdentity = "service-v1"
+        service.start()
+        service.turnOff()
+        agent.finishUnregister()
+        XCTAssertEqual(service.state, .turnedOff)
+
+        agent.bundledServiceIdentity = "service-v2"
+        makeService()
+        service.start()
+        XCTAssertEqual(service.state, .turnedOff)
+        XCTAssertEqual(agent.log, ["register", "unregister"])
+        XCTAssertEqual(client.startCount, 1)
+    }
+
+    func testFailedUnregisterDoesNotRecordNewIdentityAndRetriesNextLaunch() {
+        agent.bundledServiceIdentity = "service-v1"
+        service.start()
+        XCTAssertEqual(agent.log, ["register"])
+
+        agent.bundledServiceIdentity = "service-v2"
+        agent.registerFails = true
+        makeService()
+        service.start()
+        XCTAssertEqual(agent.log, ["register", "unregister"])
+
+        agent.finishUnregister(succeeds: false)
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertEqual(agent.log, ["register", "unregister", "register"])
+        XCTAssertEqual(defaults.string(forKey: BackgroundService.registeredIdentityKey), "service-v1")
+        XCTAssertEqual(client.startCount, 2)
+
+        agent.registerFails = false
+        makeService()
+        service.start()
+        XCTAssertEqual(service.state, .waitingForPrevious)
+        XCTAssertEqual(agent.log, ["register", "unregister", "register", "unregister"])
+
+        agent.finishUnregister(succeeds: true)
+        XCTAssertEqual(agent.log, ["register", "unregister", "register", "unregister", "register"])
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertEqual(defaults.string(forKey: BackgroundService.registeredIdentityKey), "service-v2")
+        XCTAssertEqual(client.startCount, 3)
+    }
+
+    func testFailedUnregisterWhileApprovalPendingStaysRequiresApproval() {
+        agent.status = .requiresApproval
+        agent.statusAfterRegister = .requiresApproval
+        agent.registerFails = true
+        service.start()
+        XCTAssertEqual(service.state, .waitingForPrevious)
+        XCTAssertEqual(agent.log, ["unregister"])
+
+        agent.finishUnregister(succeeds: false)
+        XCTAssertEqual(service.state, .requiresApproval)
+        XCTAssertEqual(agent.log, ["unregister", "register"])
+        XCTAssertEqual(controller.serviceStatus, .requiresApproval)
+    }
+
+    func testThrowingRegisterOnlyRecordsIdentityWhenApprovalIsRequired() {
+        agent.bundledServiceIdentity = "service-v1"
+        agent.registerFails = true
+        agent.statusAfterRegister = .enabled
+        service.start()
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertNil(defaults.string(forKey: BackgroundService.registeredIdentityKey))
+
+        agent.status = .notRegistered
+        agent.statusAfterRegister = .requiresApproval
+        makeService()
+        service.start()
+        XCTAssertEqual(service.state, .requiresApproval)
+        XCTAssertEqual(defaults.string(forKey: BackgroundService.registeredIdentityKey), "service-v1")
+    }
+
+    func testFileSHA256HashesBundledExecutableAndDetectsChanges() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = dir.appendingPathComponent("portico-service")
+        XCTAssertNil(ServiceManagementBackgroundServiceAgent.fileSHA256(at: file))
+
+        try Data("v1".utf8).write(to: file)
+        let v1Hash = try XCTUnwrap(ServiceManagementBackgroundServiceAgent.fileSHA256(at: file))
+        XCTAssertEqual(v1Hash, ServiceManagementBackgroundServiceAgent.fileSHA256(at: file))
+
+        try Data("v2".utf8).write(to: file)
+        let v2Hash = try XCTUnwrap(ServiceManagementBackgroundServiceAgent.fileSHA256(at: file))
+        XCTAssertNotEqual(v1Hash, v2Hash)
     }
 
     func testApprovalWithdrawnInSystemSettingsIsNoticed() {
@@ -302,6 +454,7 @@ final class BackgroundServiceTests: XCTestCase {
 @MainActor
 private final class FakeBackgroundServiceAgent: BackgroundServiceAgent {
     var status = LaunchAtLoginStatus.notRegistered
+    var bundledServiceIdentity: String? = "test-service-identity"
     var statusAfterRegister = LaunchAtLoginStatus.enabled
     var registerFails = false
     private(set) var log: [String] = []
