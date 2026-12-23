@@ -70,7 +70,7 @@ an explicit local port or remote URL works as usual:
 
 ```sh
 portico create web 3000
-portico create api http://127.0.0.1:8080
+portico create api http://192.168.1.20:8080
 ```
 
 ### Signing in without a desktop

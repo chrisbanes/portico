@@ -91,10 +91,10 @@ verify_and_extract() {
   archive_dir="$(cd -- "$(dirname -- "$archive")" && pwd)"
   archive_base="$(basename -- "$archive")"
 
-  (cd "$archive_dir" && sha256sum -c "${archive_base}.sha256") >&2
+  (cd "$archive_dir" && sha256sum -c "${archive_base}.sha256") >&2 || fail "checksum verification failed for $archive"
 
   mkdir -p "$dest"
-  tar -xzf "$archive" -C "$dest"
+  tar -xzf "$archive" -C "$dest" || fail "failed to extract $archive"
 
   local entries=("$dest"/*)
   [[ ${#entries[@]} -eq 1 && -d "${entries[0]}" ]] || fail "expected one top-level directory in $archive"

@@ -87,7 +87,7 @@ for arch in "${arches[@]}"; do
   cp "$license_file" "$stage_dir/LICENSE"
   chmod 0644 "$stage_dir/portico-service.service" "$stage_dir/LICENSE"
 
-  COPYFILE_DISABLE=1 tar -czf "$staged_archive" -C "$work_dir" "$top_dir"
+  COPYFILE_DISABLE=1 tar --no-xattrs -czf "$staged_archive" -C "$work_dir" "$top_dir"
   mv -f "$staged_archive" "$out_dir/$archive_name"
   write_sha256 "$out_dir" "$archive_name"
 done
