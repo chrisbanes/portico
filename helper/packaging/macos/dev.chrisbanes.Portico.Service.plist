@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- The production LaunchAgent, for SMAppService.agent registration (#105).
-     portico-service refuses this variant until #104 T5's legacy-writer guard. -->
+     portico-service puts the legacy-writer guard on this variant's state root. -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>

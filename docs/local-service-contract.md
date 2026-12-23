@@ -478,9 +478,9 @@ retroactively protects older versions.
 a verified legacy fail-closed guard; no bridge release is needed while this
 evidence holds:
 
-- **Readers.** The released readers are v0.0.1 and v0.0.2; the current
-  reader is HEAD's. v0.0.x reads `installation-v4.json` first, then v3, v2
-  and `portal-v1`; HEAD reads `installation-v5.json` first. After a failed
+- **Readers.** The released readers are v0.0.1 and v0.0.2; the last Swift
+  reader is at `63a15de`. v0.0.x reads `installation-v4.json` first, then v3, v2
+  and `portal-v1`; the `63a15de` reader reads `installation-v5.json` first. After a failed
   load, v0.0.2's controller still lets saves through, so an
   unsupported-version file alone is not fail-closed: a legacy save replaces it.
 - **Guard.** Both `installation-v5.json` and `installation-v4.json` become
@@ -495,7 +495,7 @@ evidence holds:
 - **Proof.** `TestLegacyReadersExcludedAtEveryPhase`, through
   `Scripts/verify-legacy-guard.sh` and the CI `Legacy guard` job, compiles
   `PortalStore.swift` and `PortalConfiguration.swift` from every `v*` tag
-  and HEAD. Each reader's `prepareForStartup` and `loadInstallation` fail
+  and from `63a15de`. Each reader's `prepareForStartup` and `loadInstallation` fail
   (`NSCocoaErrorDomain` 4865), and its `save` fails (`NSCocoaErrorDomain`
   513), during the transfer, during a reopen, after the commit with the
   engine running, and while the service is stopped. The guard bytes and
@@ -596,7 +596,7 @@ claimed by #102. Enrolment resumption has the separate AUTH-1 gate.
 | --- | --- |
 | `Portico/PortalStore.swift`, `PortalConfiguration.swift`; `PortalStoreTests`, `PortalConfigurationTests` | Port v1–v5 decoding/defaults/validation and secure persistence; preserve all fields and precedence; immutable import/checkpoint fixtures (#103) |
 | `PortalController.swift`, `HelperSupervisor.swift`, `ProcessHelperLauncher.swift`; corresponding tests | Move domain/recovery/removal/auth ownership to Go; retain cancellation/generation guarantees at new seam (#103); remove production Swift ownership (#105) |
-| `HelperProtocol.swift`, `helper/internal/protocol`, `helper/cmd/portico-helper` | Private v7 remains until cutover; do not publish as management API; retire when no production caller remains (#103–#105) |
+| `HelperProtocol.swift`, `helper/internal/protocol`, `helper/cmd/portico-helper` | Private v7, never published as management API; deleted after cutover (#105, #126) |
 | `helper/internal/portal`, `helper/internal/discovery`, `LocalAppReachability.swift` | Reuse runtime/proxy tests; adapt ownership and platform build constraints; preserve macOS discovery, explicit Linux capability (#103/#104) |
 | `AppDelegate.swift`, `PorticoApp.swift`, `PortalPresentation.swift`, `PortalActionAvailability.swift`, `Diagnostics.swift` | Thin connection/render/dispatch layer, native menu/window/keyboard/effects and redaction (#105) |
 | `UITestLaunchConfiguration.swift`, `SmokeLaunchConfiguration.swift`, `PorticoTests/TestSupport.swift`, `PorticoUITests/PorticoUITests.swift` | Fake management-client fixtures, isolated roots and real-service smoke admission; map/replace before deletion (#105/#106) |
@@ -607,7 +607,7 @@ claimed by #102. Enrolment resumption has the separate AUTH-1 gate.
 
 The Swift files above name the baseline; #105 deleted `PortalStore`,
 `HelperSupervisor`, `ProcessHelperLauncher`, `HelperProtocol` and
-`LocalAppReachability`, and the private v7 helper has no production caller.
+`LocalAppReachability`, and #126 deleted the private v7 helper.
 
 Resolved here: command/observation/retry semantics, platform privilege boundary,
 coverage allocation, migration phases and downgrade limits. Still unproved:

@@ -100,10 +100,6 @@ jobs:
           go-version: '1.26.5'
           cache-dependency-path: helper/go.sum
 
-      - name: Build Go helper
-        if: runner.os == 'macOS'
-        run: go build ./cmd/portico-helper
-
       - name: Build Go service and CLI
         run: |
           go build -o "$RUNNER_TEMP/portico-service" ./cmd/portico-service
@@ -111,8 +107,7 @@ jobs:
           go build -o "$RUNNER_TEMP/portico" ./cmd/portico
 
       - name: Test Go helper
-        # cmd/portico-helper is darwin-only.
-        run: go test -race ${{ matrix.os == 'macos-26' && './...' || './internal/... ./cmd/portico-service ./cmd/portico' }}
+        run: go test -race ./...
 
       # Runs the IPC probe as nobody and as root, and fails if it was skipped.
       - name: Test IPC peer rejection across users
@@ -159,7 +154,7 @@ jobs:
       - name: Run the service lifecycle check
         run: Scripts/test-service-lifecycle.sh
 
-  # Compiles every released reader and HEAD's, and proves the MIG-1 guard
+  # Compiles every released reader and the last Swift one, and proves the MIG-1 guard
   # excludes each. Not part of "Go": it is the guard's own proof.
   legacy-guard:
     name: Legacy guard

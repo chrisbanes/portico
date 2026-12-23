@@ -82,9 +82,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var copyText: (String) -> Void = Self.copyToPasteboard
         var openURL: (URL) -> Void = Self.openWorkspaceURL
         var managesService = true
+        // Read now: registering the service creates the directory.
+        var isBrandNewInstall = StartupPresentation.isBrandNewInstall(
+            appVariant,
+            applicationSupport: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        )
 #if DEBUG
         if let test = UITestLaunchConfiguration.current {
             managesService = false
+            isBrandNewInstall = test.scenario == .firstRun
             client = UITestManagementClient(scenario: test.scenario)
             requestStore = PendingRequestStore(directory: test.rootURL)
             copyText = { _ in }
@@ -136,8 +142,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.appVariant = appVariant
         self.portalController = portalController
         super.init()
-        portalController.onFirstSnapshot = { [managementRouting] snapshot in
-            managementRouting.presentsWindow = StartupPresentation.opensManagementWindow(for: snapshot)
+        portalController.onFirstSnapshot = { [managementRouting, isBrandNewInstall] snapshot in
+            managementRouting.presentsWindow = StartupPresentation.opensManagementWindow(
+                for: snapshot,
+                isBrandNewInstall: isBrandNewInstall
+            )
 #if DEBUG
             try? smoke?.recordSnapshot(snapshot)
 #endif

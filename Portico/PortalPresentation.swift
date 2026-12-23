@@ -161,9 +161,16 @@ enum ServiceStatus: Equatable {
 }
 
 enum StartupPresentation {
-    /// Only an installation nobody has set up yet opens its window by itself.
-    static func opensManagementWindow(for snapshot: ServiceSnapshot) -> Bool {
-        snapshot.operationalLogging == .undecided && snapshot.portals.isEmpty
+    /// Every release and the service create this directory, and the app never does.
+    /// Read it before the service is registered.
+    static func isBrandNewInstall(_ variant: AppVariant, applicationSupport: URL) -> Bool {
+        let stateRoot = applicationSupport.appendingPathComponent(variant.supportDirectoryName, isDirectory: true)
+        return !FileManager.default.fileExists(atPath: stateRoot.path)
+    }
+
+    /// Only a brand-new install that nobody has set up yet opens its window by itself.
+    static func opensManagementWindow(for snapshot: ServiceSnapshot, isBrandNewInstall: Bool) -> Bool {
+        isBrandNewInstall && snapshot.operationalLogging == .undecided && snapshot.portals.isEmpty
     }
 }
 
