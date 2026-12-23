@@ -166,13 +166,13 @@ final class UITestManagementClient: ManagementClient {
                 .fixture(name: "first-portal"),
                 .fixture(name: "second-portal", state: .connecting),
                 .fixture(
-                    name: "removing-portal",
+                    name: "durable-removing",
                     lifecycle: .pendingRemoval,
                     state: nil,
                     problem: .removalFailed,
-                    removalAssignedName: "removing-portal-1"
+                    removalAssignedName: "durable-removing-1"
                 ),
-                .fixture(name: "rejected-portal", lifecycle: .pendingTailnetRejection, state: nil),
+                .fixture(name: "durable-rejected", lifecycle: .pendingTailnetRejection, state: nil),
             ])
         case .online:
             snapshot = .fixture(portals: [.fixture()])

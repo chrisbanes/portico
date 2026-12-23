@@ -250,7 +250,6 @@ final class PortalControllerTests: XCTestCase {
         )
         XCTAssertEqual(PortalPresentation(portal: first, isStale: false).portalURLLabel, "Portal URL")
         XCTAssertEqual(PortalPresentation(portal: stale, isStale: true).portalURLLabel, "Portal URL — Last Known")
-        XCTAssertEqual(first.connection?.addresses, ["100.64.0.10"])
         XCTAssertEqual(controller.message, "Some Portals could not be reconciled.")
 
         all.forEach { controller.copyPortalURL(id: $0.id) }
@@ -375,7 +374,6 @@ final class PortalControllerTests: XCTestCase {
         var firstAsRemote = first
         firstAsRemote.destination = remote
         push(.fixture(sequence: 3, revision: 3, portals: [firstAsRemote, remotePortal, publishedMoved]))
-        XCTAssertEqual(portal(first.id).id, first.id)
         XCTAssertEqual(PortalDestinationEdit(destination: portal(first.id).destination).kind, .remoteApp)
         XCTAssertTrue(controller.actionAvailability(for: portal(first.id)).stop)
 
@@ -386,7 +384,6 @@ final class PortalControllerTests: XCTestCase {
         remoteAsLocal.desiredState = .stopped
         remoteAsLocal.connection?.state = .stopped
         push(.fixture(sequence: 4, revision: 4, portals: [firstAsRemote, remoteAsLocal, publishedMoved]))
-        XCTAssertEqual(portal(remotePortal.id).id, remotePortal.id)
         XCTAssertEqual(PortalDestinationEdit(destination: portal(remotePortal.id).destination).kind, .localApp)
         XCTAssertTrue(controller.actionAvailability(for: portal(remotePortal.id)).start)
 

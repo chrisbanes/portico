@@ -130,8 +130,8 @@ final class PorticoUITests: XCTestCase {
         let sidebarOverview = app.descendants(matching: .any)["management-sidebar-overview"]
         let first = app.buttons["management-sidebar-portal-first-portal"]
         let second = app.buttons["management-sidebar-portal-second-portal"]
-        let removing = app.buttons["management-sidebar-portal-removing-portal"]
-        let rejected = app.buttons["management-sidebar-portal-rejected-portal"]
+        let removing = app.buttons["management-sidebar-portal-durable-removing"]
+        let rejected = app.buttons["management-sidebar-portal-durable-rejected"]
         XCTAssertTrue(first.waitForExistence(timeout: 3), app.debugDescription)
         XCTAssertTrue(sidebarOverview.exists)
         XCTAssertTrue(second.exists)
@@ -218,11 +218,11 @@ final class PorticoUITests: XCTestCase {
         XCTAssertTrue(start.isHittable)
         XCTAssertTrue(app.buttons["compact-attention"].exists)
         XCTAssertTrue(
-            waitForText("Removing", element: app.descendants(matching: .any)["compact-portal-status-removing-portal"], timeout: 3),
+            waitForText("Removing", element: app.descendants(matching: .any)["compact-portal-status-durable-removing"], timeout: 3),
             app.debugDescription
         )
         XCTAssertTrue(
-            waitForText("Cleanup in progress", element: app.descendants(matching: .any)["compact-portal-status-rejected-portal"], timeout: 3),
+            waitForText("Cleanup in progress", element: app.descendants(matching: .any)["compact-portal-status-durable-rejected"], timeout: 3),
             app.debugDescription
         )
         // A failed-removal Portal exists, yet the compact menu offers no Retry Removal.
@@ -231,7 +231,9 @@ final class PorticoUITests: XCTestCase {
         start.click()
         XCTAssertTrue(waitForValue("Enabled", element: desiredState, timeout: 3), app.debugDescription)
 
-        // Selecting durable lifecycle records shows their dedicated detail views.
+        // Return focus to the management window (dismissing the compact menu) before selecting durable records.
+        app.typeKey("o", modifierFlags: [.command, .shift])
+        assertOneFocusedManagementWindow(app)
         removing.click()
         XCTAssertTrue(app.descendants(matching: .any)["removing-portal"].waitForExistence(timeout: 3), app.debugDescription)
         let retryRemoval = app.buttons["removing-retry"]
@@ -246,7 +248,7 @@ final class PorticoUITests: XCTestCase {
         rejected.click()
         XCTAssertTrue(
             waitForText(
-                "Removing rejected-portal from a different tailnet.",
+                "Removing durable-rejected from a different tailnet.",
                 element: app.staticTexts["pending-portal-detail"],
                 timeout: 3
             ),
