@@ -1,10 +1,13 @@
 import AppKit
+import CryptoKit
 import Darwin
 import ServiceManagement
 
 @MainActor
 protocol BackgroundServiceAgent: AnyObject {
     var status: LaunchAtLoginStatus { get }
+    /// SHA-256 hex digest of the bundled service executable, or nil if unreadable.
+    var bundledServiceIdentity: String? { get }
 
     func register() throws
     /// Completes once the service process has ended, so registering again is safe.
@@ -37,6 +40,7 @@ final class BackgroundService: ObservableObject {
     }
 
     static let turnedOffKey = "BackgroundServiceTurnedOff"
+    static let registeredIdentityKey = "BackgroundServiceRegisteredIdentity"
     static let quitPollInterval: TimeInterval = 0.5
     static let quitPollLimit = 40
     static let approvalPollInterval: TimeInterval = 2
@@ -138,10 +142,17 @@ final class BackgroundService: ObservableObject {
 
     private var isRegistered: Bool { agent.status == .enabled || agent.status == .requiresApproval }
 
+    private var hasCurrentIdentity: Bool {
+        guard let bundled = agent.bundledServiceIdentity,
+              let recorded = defaults.string(forKey: Self.registeredIdentityKey)
+        else { return false }
+        return recorded == bundled
+    }
+
     private func activate() {
         errorMessage = nil
-        // Registration already followed a completed cutover.
-        if agent.status == .enabled { return enter(.registered) }
+        // Registration already followed a completed cutover for this bundled service.
+        if agent.status == .enabled, hasCurrentIdentity { return enter(.registered) }
         cutOver()
     }
 
@@ -165,11 +176,30 @@ final class BackgroundService: ObservableObject {
 
     private func register() {
         // A service that needs approval also throws, so the status decides.
-        try? agent.register()
+        let threw: Bool
+        do {
+            try agent.register()
+            threw = false
+        } catch {
+            threw = true
+        }
         switch agent.status {
-        case .enabled: enter(.registered)
-        case .requiresApproval: enter(.requiresApproval)
-        case .notRegistered, .notFound: enter(.registrationFailed)
+        case .enabled:
+            if !threw { recordBundledIdentity() }
+            enter(.registered)
+        case .requiresApproval:
+            recordBundledIdentity()
+            enter(.requiresApproval)
+        case .notRegistered, .notFound:
+            enter(.registrationFailed)
+        }
+    }
+
+    private func recordBundledIdentity() {
+        if let identity = agent.bundledServiceIdentity {
+            defaults.set(identity, forKey: Self.registeredIdentityKey)
+        } else {
+            defaults.removeObject(forKey: Self.registeredIdentityKey)
         }
     }
 
@@ -226,6 +256,24 @@ final class ServiceManagementBackgroundServiceAgent: BackgroundServiceAgent {
     }
 
     var status: LaunchAtLoginStatus { LaunchAtLoginStatus(service.status) }
+
+    private(set) lazy var bundledServiceIdentity: String? = Self.fileSHA256(
+        at: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/portico-service")
+    )
+
+    static func fileSHA256(at url: URL) -> String? {
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch {
+            return nil
+        }
+    }
 
     func register() throws { try service.register() }
 
