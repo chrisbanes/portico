@@ -160,11 +160,7 @@ final class BackgroundService: ObservableObject {
         enter(.waitingForPrevious)
         askedToQuit = []
         guard isRegistered else { return waitForPrevious() }
-        agent.unregister { [weak self] in
-            guard let self else { return }
-            guard !self.isRegistered else { return self.enter(.registrationFailed) }
-            self.waitForPrevious()
-        }
+        agent.unregister { [weak self] in self?.waitForPrevious() }
     }
 
     private func waitForPrevious(polls: Int = 0) {
@@ -254,17 +250,15 @@ extension BackgroundService.State {
 
 final class ServiceManagementBackgroundServiceAgent: BackgroundServiceAgent {
     private let service: SMAppService
-    private let bundle: Bundle
 
-    init(variant: AppVariant, bundle: Bundle = .main) {
+    init(variant: AppVariant) {
         service = .agent(plistName: variant.servicePlistName)
-        self.bundle = bundle
     }
 
     var status: LaunchAtLoginStatus { LaunchAtLoginStatus(service.status) }
 
     private(set) lazy var bundledServiceIdentity: String? = Self.fileSHA256(
-        at: bundle.bundleURL.appendingPathComponent("Contents/Helpers/portico-service")
+        at: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/portico-service")
     )
 
     static func fileSHA256(at url: URL) -> String? {

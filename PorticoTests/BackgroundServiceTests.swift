@@ -269,26 +269,42 @@ final class BackgroundServiceTests: XCTestCase {
         XCTAssertEqual(agent.log, ["register"])
 
         agent.bundledServiceIdentity = "service-v2"
+        agent.registerFails = true
         makeService()
         service.start()
         XCTAssertEqual(agent.log, ["register", "unregister"])
 
         agent.finishUnregister(succeeds: false)
-        XCTAssertEqual(service.state, .registrationFailed)
-        XCTAssertEqual(agent.log, ["register", "unregister"])
+        XCTAssertEqual(service.state, .registered)
+        XCTAssertEqual(agent.log, ["register", "unregister", "register"])
         XCTAssertEqual(defaults.string(forKey: BackgroundService.registeredIdentityKey), "service-v1")
-        XCTAssertEqual(client.startCount, 1)
+        XCTAssertEqual(client.startCount, 2)
 
+        agent.registerFails = false
         makeService()
         service.start()
         XCTAssertEqual(service.state, .waitingForPrevious)
-        XCTAssertEqual(agent.log, ["register", "unregister", "unregister"])
+        XCTAssertEqual(agent.log, ["register", "unregister", "register", "unregister"])
 
         agent.finishUnregister(succeeds: true)
-        XCTAssertEqual(agent.log, ["register", "unregister", "unregister", "register"])
+        XCTAssertEqual(agent.log, ["register", "unregister", "register", "unregister", "register"])
         XCTAssertEqual(service.state, .registered)
         XCTAssertEqual(defaults.string(forKey: BackgroundService.registeredIdentityKey), "service-v2")
-        XCTAssertEqual(client.startCount, 2)
+        XCTAssertEqual(client.startCount, 3)
+    }
+
+    func testFailedUnregisterWhileApprovalPendingStaysRequiresApproval() {
+        agent.status = .requiresApproval
+        agent.statusAfterRegister = .requiresApproval
+        agent.registerFails = true
+        service.start()
+        XCTAssertEqual(service.state, .waitingForPrevious)
+        XCTAssertEqual(agent.log, ["unregister"])
+
+        agent.finishUnregister(succeeds: false)
+        XCTAssertEqual(service.state, .requiresApproval)
+        XCTAssertEqual(agent.log, ["unregister", "register"])
+        XCTAssertEqual(controller.serviceStatus, .requiresApproval)
     }
 
     func testThrowingRegisterOnlyRecordsIdentityWhenApprovalIsRequired() {

@@ -239,9 +239,11 @@ its bundled `Contents/Helpers/portico-service` executable in `UserDefaults`. On
 launch, an enabled service whose recorded hash matches the bundled executable is
 left running. If the hash differs or no hash is recorded, the app runs the
 normal cutover: it unregisters the service, waits for it to stop, and registers
-the bundled one, leaving Portals and intent untouched. If unregistering fails,
-the new hash is not recorded and the next launch retries. A service that is
-Turned Off stays off across updates. Unit tests cover the state machine; real
+the bundled one, leaving Portals and intent untouched. If the app quits, or
+another copy never exits, between unregister and register, the service stays
+unregistered until the next launch or Retry. If unregistering fails, the new
+hash is not recorded and the next launch retries. A service that is Turned Off
+stays off across updates. Unit tests cover the state machine; real
 `SMAppService` bundle replacement is untested.
 
 ## macOS: launchd
