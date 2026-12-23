@@ -3,7 +3,8 @@
 `portico-service` is the per-user Portal-management service from
 [the local service contract](local-service-contract.md). This page covers how
 it runs under launchd and `systemd --user`, where it keeps its state, and how
-its failures show up. Packaging the Linux executable and unit belongs to #85.
+its failures show up. For Linux downloads, installation, upgrades, and removal,
+see [Portico on Linux](linux.md).
 
 ## Variants and roots
 
@@ -285,8 +286,9 @@ State and socket permissions come from `UMask=0077` and the service's own
 0700 and 0600 modes.
 
 **Commands.** Install the unit as `~/.config/systemd/user/portico-service.service`
-and the executable at `~/.local/bin/portico-service`. #85 may choose other
-locations. Then:
+and the executable at `~/.local/bin/portico-service` (see
+[Portico on Linux](linux.md) for download, verification, installation, upgrade,
+and removal steps). Then:
 
 ```sh
 systemctl --user daemon-reload

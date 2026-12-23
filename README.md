@@ -146,6 +146,14 @@ for commands, flags, and exit codes.
   rm -rf ~/Library/Application\ Support/Portico
   ```
 
+## Linux
+
+Linux `amd64` and `arm64` `.tar.gz` downloads include `portico-service`, the
+`portico` CLI, and a `systemd --user` unit for per-user installation under
+`~/.local/bin`. See [Portico on Linux](docs/linux.md) for download
+verification, install, upgrade, removal, permissions, and session-only
+lifetime details.
+
 ## Build from source
 
 Prerequisites:
@@ -170,8 +178,9 @@ open ".build/xcode/Build/Products/Debug/Portico Dev.app"
 
 Opening Portico Dev registers its own background service, which keeps running
 after you quit. It has separate state from the production app and no Launch at
-Login. After a rebuild, turn the service off and on in Settings to run the new
-one.
+Login. After a rebuild, launching Portico Dev detects the updated bundled
+service and restarts it automatically, leaving your Portals untouched (unless
+the background service is turned off).
 
 Run the Swift unit tests and the Go tests:
 
@@ -203,7 +212,8 @@ inside the built app, and can also be built directly with
 ## Releases
 
 Each release has one macOS 14+ DMG, `Portico-<version>-arm64.dmg`, for Apple
-Silicon Macs. It contains an arm64 app with the embedded `portico-service`,
+Silicon Macs, and Linux `amd64` and `arm64` `.tar.gz` archives with `.sha256`
+checksums ([Portico on Linux](docs/linux.md)). The DMG contains an arm64 app with the embedded `portico-service`,
 `portico` CLI, and service LaunchAgent, signed, notarized, and stapled. Releases
 up to v0.0.2 contain the older helper instead, and registering the service from
 a Developer ID build is untested. Intel Macs are not supported from 0.0.3 onward

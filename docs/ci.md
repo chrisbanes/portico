@@ -5,9 +5,10 @@ changes can affect it. `Scripts/select-ci.py` decides from the changed paths,
 and `Scripts/test-select-ci.py` checks the rules. Pushes to `main` and manual
 runs run every job, so a break the rules missed shows there.
 
-Ubuntu `Go` and service lifecycle always run. The required checks `Swift` and
-`Go` report on every pull request: they pass when their macOS work is correctly
-skipped, and fail when a needed job or change detection fails or is cancelled.
+Ubuntu `Go`, service lifecycle, and Linux package (`amd64` and `arm64`) always
+run. The required checks `Swift` and `Go` report on every pull request: they
+pass when their macOS work is correctly skipped, and fail when a needed job or
+change detection fails or is cancelled.
 
 The jobs a change selects are the union over its paths. A path takes the first
 row it matches:
@@ -15,7 +16,7 @@ row it matches:
 | Changed path | macOS jobs |
 | --- | --- |
 | `.github/workflows/**`, `Scripts/select-ci.py`, `Scripts/test-select-ci.py` | all |
-| `docs/**`, `website/**`, `Brand/**`, root `*.md`, `LICENSE`, `Scripts/test-release.py`, `Scripts/verify-website.py`, `Scripts/test-ui-in-vm.sh` | none |
+| `docs/**`, `website/**`, `Brand/**`, root `*.md`, `LICENSE`, `Scripts/test-release.py`, `Scripts/verify-website.py`, `Scripts/test-ui-in-vm.sh`, `Scripts/package-linux.sh`, `Scripts/test-linux-package.sh` | none |
 | `helper/cmd/portico/**/*_test.go`, `helper/packaging/linux/**`, `helper/**/*_linux.go`, `*_other.go` and their tests | none |
 | `Portico/**`, `PorticoLauncher/**`, `project.yml`, `fastlane/**`, `Gemfile`, `Gemfile.lock`, `Scripts/generate-xcode-project.sh`, `Scripts/verify-xcode-project-generation.sh`, `Scripts/build-helper.sh`, `helper/cmd/portico/**` | Swift, Service registration |
 | `PorticoTests/**`, `PorticoUITests/**`, `Scripts/smoke-test-local-app.sh`, `.gitignore` | Swift |

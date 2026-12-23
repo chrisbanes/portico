@@ -15,6 +15,9 @@
   ln -s /Applications/Portico.app/Contents/Helpers/portico /usr/local/bin/portico
   ```
 
+- **Linux (`amd64` and `arm64`):** download the `.tar.gz` archive and `.sha256`
+  checksum from GitHub Releases and install `portico`, `portico-service`, and
+  the `systemd --user` unit by hand; see [Portico on Linux](linux.md).
 - **From source:** building the Xcode app embeds `Contents/Helpers/portico`, or
   build the binary directly:
 
@@ -23,7 +26,8 @@
   ```
 
 `portico` is a client of `portico-service`; on macOS, open `Portico.app` once to
-register and start the background service.
+register and start the background service, and on Linux enable the
+`systemd --user` unit as described in [Portico on Linux](linux.md).
 
 ## Access and security
 

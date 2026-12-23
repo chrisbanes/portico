@@ -51,7 +51,12 @@ for required in (
     "[app_executable, service_path, cli_path]",
     'sh("codesign", "--force", "--options", "runtime", "--timestamp", "--identifier", "dev.chrisbanes.Portico.CLI", "--sign", signing_identity, cli_path)',
     'ARCHITECTURES = %w[arm64].freeze',
+    'LINUX_ARCHITECTURES = %w[amd64 arm64].freeze',
     '"Portico-#{version}-#{architecture}.dmg"',
+    '"portico-#{version}-linux-#{architecture}.tar.gz"',
+    'script("package-linux.sh")',
+    '"--clobber"',
+    'Checksum mismatch for',
     "architectures: missing_architectures",
 ):
     assert required in FASTFILE, required
@@ -73,8 +78,11 @@ assert "releases/tags/" not in FASTFILE
 
 ordered = (
     "build(version: version",
+    'script("package-linux.sh")',
     "set_github_release(",
+    '"--clobber"',
     "verify-release-artifact.sh",
+    "Checksum mismatch for",
     "update_homebrew_tap(",
     'body: { draft: false }',
 )
