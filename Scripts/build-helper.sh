@@ -17,8 +17,7 @@ work_dir="$(mktemp -d)"
 macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
 clang="$(xcrun --sdk macosx --find clang)"
 macos_deployment_target="14.0"
-go_build_cache="${PORTICO_GO_BUILD_CACHE:-$HOME/Library/Caches/dev.chrisbanes.Portico-build/go-build/macos-${macos_deployment_target%%.*}}"
-go_mod_cache="${PORTICO_GO_MOD_CACHE:-}"
+go_build_cache="${PORTICO_GO_BUILD_CACHE:-$HOME/Library/Caches/dev.chrisbanes.Portico-build/go-build/macos-${macos_deployment_target%.0}}"
 
 cleanup() {
   rm -rf "$work_dir"
@@ -26,8 +25,9 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$(dirname -- "$output_path")" "$go_build_cache"
-if [[ -n "$go_mod_cache" ]]; then
-  mkdir -p "$go_mod_cache"
+if [[ -n "${PORTICO_GO_MOD_CACHE:-}" ]]; then
+  mkdir -p "$PORTICO_GO_MOD_CACHE"
+  export GOMODCACHE="$PORTICO_GO_MOD_CACHE"
 fi
 
 helper_architectures=()
@@ -47,20 +47,15 @@ for architecture in $architectures; do
 
   helper_architectures+=("$architecture")
   helper_slice="$work_dir/helper-$architecture"
-  go_env=(
-    "CC=$clang -arch $architecture -isysroot $macos_sdk"
-    "CGO_ENABLED=1"
-    "GOOS=darwin"
-    "GOARCH=$go_architecture"
-    "MACOSX_DEPLOYMENT_TARGET=$macos_deployment_target"
-    "GOCACHE=$go_build_cache"
-  )
-  if [[ -n "$go_mod_cache" ]]; then
-    go_env+=("GOMODCACHE=$go_mod_cache")
-  fi
   (
     cd "$helper_root"
-    env "${go_env[@]}" go build -trimpath -o "$helper_slice" "$go_package"
+    CC="$clang -arch $architecture -isysroot $macos_sdk" \
+      CGO_ENABLED=1 \
+      GOOS=darwin \
+      GOARCH="$go_architecture" \
+      MACOSX_DEPLOYMENT_TARGET="$macos_deployment_target" \
+      GOCACHE="$go_build_cache" \
+      go build -trimpath -o "$helper_slice" "$go_package"
   )
 done
 
