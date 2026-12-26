@@ -17,6 +17,7 @@ work_dir="$(mktemp -d)"
 macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
 clang="$(xcrun --sdk macosx --find clang)"
 macos_deployment_target="14.0"
+# Keyed by deployment target and kept out of GOCACHE: Go's cache key ignores MACOSX_DEPLOYMENT_TARGET.
 go_build_cache="${PORTICO_GO_BUILD_CACHE:-$HOME/Library/Caches/dev.chrisbanes.Portico-build/go-build/macos-${macos_deployment_target%.0}}"
 
 cleanup() {
