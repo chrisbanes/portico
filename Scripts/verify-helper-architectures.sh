@@ -16,8 +16,7 @@ trap cleanup EXIT
 cd "$repo_root"
 for architecture in arm64; do
   service_path="$temporary_directory/portico-service-$architecture"
-  PORTICO_GO_BUILD_CACHE="$repo_root/.build/verify-go-build-cache/macos-14" \
-    ARCHS="$architecture" \
+  ARCHS="$architecture" \
     ./Scripts/build-helper.sh "$service_path"
 
   architectures="$(lipo -archs "$service_path")"
