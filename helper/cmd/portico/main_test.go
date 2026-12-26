@@ -196,6 +196,9 @@ func TestUsage(t *testing.T) {
 		{"list", "--runtime-dir", "/tmp"}, {"list", "--nope"},
 		{"edit", "web", "localhost"}, {"edit", "web", "70000"}, {"edit", "web", "ftp://h:1"},
 		{"edit", "web", "http://host"}, {"edit", "web", "http://host:80/path"}, {"edit", "web", "http://u@host:80"},
+		{"edit", "web", "http://host:80//"}, {"edit", "web", "http://host:80/path/"}, {"create", "web", "http://host:80/path"},
+		{"edit", "web", "http://host:80/?q=1"}, {"edit", "web", "http://host:80/?"}, {"edit", "web", "http://host:80/#x"},
+		{"edit", "web", "http://host:80/#"}, {"edit", "web", "http://host:80#/"}, {"edit", "web", "http://host/"},
 	} {
 		f := standard()
 		if got := cli(f, args...); got.code != exitUsage || len(f.calls) != 0 {
@@ -311,6 +314,8 @@ func TestMutations(t *testing.T) {
 		{"edit web 8080", web(), "setDestination", service.SetDestinationParams{PortalID: webID, Destination: portal.Destination{Kind: portal.DestinationLocalApp, Port: 8080}}},
 		{"edit web HTTPS://Box.lan:8443", web(), "setDestination", service.SetDestinationParams{PortalID: webID, Destination: portal.Destination{Kind: portal.DestinationRemoteApp, Scheme: "https", Host: "box.lan", Port: 8443}}},
 		{"edit web http://[fd00::1]:80", web(), "setDestination", service.SetDestinationParams{PortalID: webID, Destination: portal.Destination{Kind: portal.DestinationRemoteApp, Scheme: "http", Host: "fd00::1", Port: 80}}},
+		{"edit web HTTPS://Box.lan:8443/", web(), "setDestination", service.SetDestinationParams{PortalID: webID, Destination: portal.Destination{Kind: portal.DestinationRemoteApp, Scheme: "https", Host: "box.lan", Port: 8443}}},
+		{"edit web http://[fd00::1]:80/", web(), "setDestination", service.SetDestinationParams{PortalID: webID, Destination: portal.Destination{Kind: portal.DestinationRemoteApp, Scheme: "http", Host: "fd00::1", Port: 80}}},
 		{"remove web --yes", web(), "removePortal", service.RemovePortalParams{PortalID: webID, Confirmed: true}},
 		{"remove web --yes", removing, "retryRemoval", service.RetryRemovalParams{PortalID: webID}},
 	} {

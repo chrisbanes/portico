@@ -250,6 +250,10 @@ func parseDestination(s string) (portal.Destination, error) {
 		return portal.Destination{Kind: portal.DestinationLocalApp, Port: uint16(port)}, nil
 	}
 	u, err := url.Parse(s)
+	// A copied URL often ends in "/"; the suffix check keeps "/#" refused.
+	if err == nil && u.Path == "/" && strings.HasSuffix(s, "/") {
+		u.Path = ""
+	}
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Hostname() == "" ||
 		u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return portal.Destination{}, bad
