@@ -16,15 +16,20 @@ architectures="${ARCHS:-${CURRENT_ARCH:-$(uname -m)}}"
 work_dir="$(mktemp -d)"
 macos_sdk="$(xcrun --sdk macosx --show-sdk-path)"
 clang="$(xcrun --sdk macosx --find clang)"
-go_build_cache="${PORTICO_GO_BUILD_CACHE:-$repo_root/.build/go-build-cache/macos-14}"
-go_mod_cache="${PORTICO_GO_MOD_CACHE:-$helper_root/.build/go-mod-cache}"
+macos_deployment_target="14.0"
+# Keyed by deployment target and kept out of GOCACHE: Go's cache key ignores MACOSX_DEPLOYMENT_TARGET.
+go_build_cache="${PORTICO_GO_BUILD_CACHE:-$HOME/Library/Caches/dev.chrisbanes.Portico-build/go-build/macos-${macos_deployment_target%.0}}"
 
 cleanup() {
   rm -rf "$work_dir"
 }
 trap cleanup EXIT
 
-mkdir -p "$(dirname -- "$output_path")" "$go_build_cache" "$go_mod_cache"
+mkdir -p "$(dirname -- "$output_path")" "$go_build_cache"
+if [[ -n "${PORTICO_GO_MOD_CACHE:-}" ]]; then
+  mkdir -p "$PORTICO_GO_MOD_CACHE"
+  export GOMODCACHE="$PORTICO_GO_MOD_CACHE"
+fi
 
 helper_architectures=()
 for architecture in $architectures; do
@@ -49,9 +54,8 @@ for architecture in $architectures; do
       CGO_ENABLED=1 \
       GOOS=darwin \
       GOARCH="$go_architecture" \
-      MACOSX_DEPLOYMENT_TARGET=14.0 \
+      MACOSX_DEPLOYMENT_TARGET="$macos_deployment_target" \
       GOCACHE="$go_build_cache" \
-      GOMODCACHE="$go_mod_cache" \
       go build -trimpath -o "$helper_slice" "$go_package"
   )
 done
