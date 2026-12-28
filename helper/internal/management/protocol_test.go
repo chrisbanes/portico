@@ -206,6 +206,35 @@ func TestEveryMethodRoundTrips(t *testing.T) {
 	wantCode(t, err, service.CodeNotFound, "")
 	mustMutate(t, c, "setDestination", service.SetDestinationParams{PortalID: id, Destination: localApp(9090)})
 
+	// setPublicAccess
+	_, err = mutate(t, c, "setPublicAccess", service.SetPublicAccessParams{PortalID: id, PublicAccess: "funnel", Confirmed: true})
+	wantCode(t, err, service.CodeInvalidRequest, "publicAccess")
+	_, err = mutate(t, c, "setPublicAccess", service.SetPublicAccessParams{PortalID: id, PublicAccess: portal.PublicAccessModePublic})
+	wantCode(t, err, service.CodeConfirmationRequired, "")
+	_, err = mutate(t, c, "setPublicAccess", map[string]any{"portalID": id, "publicAccess": "public", "confirmed": true, "port": 8443})
+	wantCode(t, err, service.CodeInvalidRequest, "params")
+	if r := mustMutate(t, c, "setPublicAccess", service.SetPublicAccessParams{PortalID: id, PublicAccess: portal.PublicAccessModePublic, Confirmed: true}); r.PortalID != id || r.Operation != "setPublicAccess" {
+		t.Fatalf("setPublicAccess receipt = %+v", r)
+	}
+
+	// retryPublicAccess, which needs an Enabled Portal reported Blocked.
+	_, err = mutate(t, c, "retryPublicAccess", service.RetryPublicAccessParams{PortalID: id})
+	wantCode(t, err, service.CodeNotAvailable, "")
+	mustMutate(t, c, "setDesiredState", service.SetDesiredStateParams{PortalID: id, State: portal.DesiredStateEnabled})
+	waitFor(t, "the public Portal reconciled", func() bool { return h.factory.runtime().publicAttempt(id) == 1 })
+	h.factory.runtime().publicStatus(id, 1, portal.PublicAccessStatusBlocked)
+	waitSnapshot(t, c, "a Blocked Portal", func(s service.Snapshot) bool {
+		return findPortal(s, id).Availability[service.OpRetryPublicAccess].Available
+	})
+	if r := mustMutate(t, c, "retryPublicAccess", service.RetryPublicAccessParams{PortalID: id}); r.Operation != "retryPublicAccess" {
+		t.Fatalf("retryPublicAccess receipt = %+v", r)
+	}
+	if got := findPortal(snapshot(t, c), id).Connection.PublicAccessStatus; got != portal.PublicAccessStatusPublishing {
+		t.Fatalf("status after the retry = %q, want publishing", got)
+	}
+	mustMutate(t, c, "setPublicAccess", service.SetPublicAccessParams{PortalID: id, PublicAccess: portal.PublicAccessModePrivate})
+	mustMutate(t, c, "setDesiredState", service.SetDesiredStateParams{PortalID: id, State: portal.DesiredStateStopped})
+
 	// resumeEnrolment, which needs an Enabled Portal that is authenticating.
 	_, err = mutate(t, c, "resumeEnrolment", service.ResumeEnrolmentParams{PortalID: id})
 	wantCode(t, err, service.CodeNotAvailable, "")

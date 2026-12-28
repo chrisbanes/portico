@@ -77,15 +77,12 @@ func TestDestinationKindTransitions(t *testing.T) {
 func TestPublicModeDestinationRestrictions(t *testing.T) {
 	h := newHarness(t)
 	h.chooseLogging(installation.LoggingEnabled)
-	receipt, err := h.session.CreatePortal(h.req(), CreatePortalParams{Name: "public", Destination: localApp(8787), PublicAccess: portal.PublicAccessModePublic})
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := receipt.PortalID
+	id := h.create("public", localApp(8787))
+	h.makePublic(id)
 	if p := h.portal(id); p.Availability[OpSelectRemoteApp].Available {
 		t.Fatal("a public Portal offers Remote App")
 	}
-	_, err = h.session.SetDestination(h.req(), SetDestinationParams{PortalID: id, Destination: remoteApp("app.example.com", 443)})
+	_, err := h.session.SetDestination(h.req(), SetDestinationParams{PortalID: id, Destination: remoteApp("app.example.com", 443)})
 	wantCode(t, err, CodeNotAvailable)
 	if _, err := h.session.SetDestination(h.req(), SetDestinationParams{PortalID: id, Destination: localApp(9000)}); err != nil {
 		t.Fatalf("a public Portal must accept another Local App: %v", err)
@@ -101,6 +98,10 @@ func TestAuthoritativeOperationMatrix(t *testing.T) {
 	if _, err := h.session.SetDesiredState(h.req(), SetDesiredStateParams{PortalID: stopped, State: portal.DesiredStateStopped}); err != nil {
 		t.Fatal(err)
 	}
+	remote := h.create("remote", remoteApp("app.example.com", 443))
+	public := h.create("public", localApp(4))
+	h.makePublic(public)
+	h.factory.runtime().emitStatus(public, publicStatus(portal.PublicAccessStatusBlocked))
 	removing := h.create("removing", localApp(3))
 	h.factory.set(func(f *fakeFactory) { f.removeErr = failRemove })
 	if _, err := h.session.RemovePortal(h.req(), RemovePortalParams{PortalID: removing, Confirmed: true}); err != nil {
@@ -112,14 +113,24 @@ func TestAuthoritativeOperationMatrix(t *testing.T) {
 		enabled: {
 			OpStart: {Reason: CodeNotAvailable}, OpStop: {Available: true}, OpSetDestination: {Available: true},
 			OpSelectRemoteApp: {Available: true}, OpRemovePortal: {Available: true}, OpRetryRemoval: {Reason: CodeNotAvailable},
+			OpMakePublic: {Available: true}, OpMakePrivate: {Reason: CodeNotAvailable}, OpRetryPublicAccess: {Reason: CodeNotAvailable},
+		},
+		remote: {
+			OpMakePublic: {Reason: CodeNotAvailable}, OpMakePrivate: {Reason: CodeNotAvailable}, OpRetryPublicAccess: {Reason: CodeNotAvailable},
+		},
+		public: {
+			OpSelectRemoteApp: {Reason: CodeNotAvailable}, OpSetDestination: {Available: true},
+			OpMakePublic: {Reason: CodeNotAvailable}, OpMakePrivate: {Available: true}, OpRetryPublicAccess: {Available: true},
 		},
 		stopped: {
 			OpStart: {Available: true}, OpStop: {Reason: CodeNotAvailable}, OpSetDestination: {Available: true},
 			OpRemovePortal: {Available: true}, OpRetryRemoval: {Reason: CodeNotAvailable},
+			OpMakePublic: {Available: true}, OpMakePrivate: {Reason: CodeNotAvailable}, OpRetryPublicAccess: {Reason: CodeNotAvailable},
 		},
 		removing: {
 			OpStart: {Reason: CodeNotAvailable}, OpStop: {Reason: CodeNotAvailable}, OpSetDestination: {Reason: CodeNotAvailable},
 			OpSelectRemoteApp: {Reason: CodeNotAvailable}, OpRemovePortal: {Reason: CodeNotAvailable}, OpRetryRemoval: {Available: true},
+			OpMakePublic: {Reason: CodeNotAvailable}, OpMakePrivate: {Reason: CodeNotAvailable}, OpRetryPublicAccess: {Reason: CodeNotAvailable},
 		},
 	}
 	for id, ops := range want {

@@ -205,13 +205,28 @@ func (r *fakeRuntime) reconcileCount() int {
 // as a running Portal's watcher would. A closing runtime has stopped its
 // watchers, so it sends nothing.
 func (r *fakeRuntime) emitStatus(id string, status portal.StatusEvent) {
+	r.emitStatusOf(id, r.publicAttempt(id), status)
+}
+
+// emitStatusOf is emitStatus for a status of an earlier public access attempt.
+func (r *fakeRuntime) emitStatusOf(id string, attempt uint64, status portal.StatusEvent) {
 	r.mu.Lock()
 	emit, closing := r.emit, r.closing
 	r.mu.Unlock()
 	if emit == nil || closing {
 		return
 	}
-	emit(portal.Event{PortalID: id, Status: &status})
+	emit(portal.Event{PortalID: id, Status: &status, PublicAccessAttempt: attempt})
+}
+
+// publicAttempt is the attempt the last Reconcile asked for.
+func (r *fakeRuntime) publicAttempt(id string) uint64 {
+	for _, c := range r.lastReconcile() {
+		if c.ID == id {
+			return c.PublicAccessAttempt
+		}
+	}
+	return 0
 }
 
 type call struct {
@@ -535,6 +550,7 @@ func TestValidateCreate(t *testing.T) {
 		{"leading hyphen", CreatePortalParams{Name: "-x", Destination: localApp(1), PublicAccess: portal.PublicAccessModePrivate}, "name"},
 		{"long name", CreatePortalParams{Name: strings.Repeat("a", 64), Destination: localApp(1), PublicAccess: portal.PublicAccessModePrivate}, "name"},
 		{"unknown public access", CreatePortalParams{Name: "x", Destination: localApp(1), PublicAccess: "funnel"}, "publicAccess"},
+		{"public Local App", CreatePortalParams{Name: "x", Destination: localApp(1), PublicAccess: portal.PublicAccessModePublic}, "publicAccess"},
 		{"public Remote App", CreatePortalParams{Name: "x", Destination: remoteApp("app.example.com", 443), PublicAccess: portal.PublicAccessModePublic}, "publicAccess"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

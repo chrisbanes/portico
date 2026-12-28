@@ -11,13 +11,16 @@ import (
 )
 
 // Operation names a management v1 method, or an availability entry derived
-// from one (start, stop, copyPortalURL, openPortalURL, selectRemoteApp).
+// from one (start, stop, copyPortalURL, openPortalURL, selectRemoteApp,
+// makePublic, makePrivate).
 type Operation string
 
 const (
 	OpCreatePortal          Operation = "createPortal"
 	OpSetDesiredState       Operation = "setDesiredState"
 	OpSetDestination        Operation = "setDestination"
+	OpSetPublicAccess       Operation = "setPublicAccess"
+	OpRetryPublicAccess     Operation = "retryPublicAccess"
 	OpSetLaunchAtLoginOffer Operation = "setLaunchAtLoginOffer"
 	OpSetOperationalLogging Operation = "setOperationalLogging"
 	OpRemovePortal          Operation = "removePortal"
@@ -30,6 +33,8 @@ const (
 	OpStart           Operation = "start"
 	OpStop            Operation = "stop"
 	OpSelectRemoteApp Operation = "selectRemoteApp"
+	OpMakePublic      Operation = "makePublic"
+	OpMakePrivate     Operation = "makePrivate"
 	OpCopyPortalURL   Operation = "copyPortalURL"
 	OpOpenPortalURL   Operation = "openPortalURL"
 )

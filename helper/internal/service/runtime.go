@@ -102,6 +102,7 @@ func (e *Engine) converge() {
 		e.mu.Unlock()
 		return
 	}
+	configs := e.activeConfigsLocked(state)
 	e.mu.Unlock()
 
 	if replace {
@@ -150,7 +151,7 @@ func (e *Engine) converge() {
 	// within it, and Portals run until the runtime closes.
 	var entries []portal.ReconcileEntry
 	err := callRuntime(func(ctx context.Context) (err error) {
-		entries, err = rt.Reconcile(ctx, activeConfigs(state), e.emitter(gen))
+		entries, err = rt.Reconcile(ctx, configs, e.emitter(gen))
 		return err
 	})
 	outcomes := map[string]portal.ReconcileOutcome{}
@@ -235,20 +236,21 @@ func callRuntime(call func(context.Context) error) error {
 	return call(ctx)
 }
 
-// activeConfigs is the desired runtime set: active records only, enabled or
+// activeConfigsLocked is the desired runtime set: active records only, enabled or
 // stopped. Removing and rejected Portals are excluded so their nodes close.
-func activeConfigs(state State) []portal.Config {
+func (e *Engine) activeConfigsLocked(state State) []portal.Config {
 	var configs []portal.Config
 	for _, p := range state.Installation.Portals {
 		if p.Lifecycle != installation.LifecycleActive {
 			continue
 		}
 		configs = append(configs, portal.Config{
-			ID:           p.ID,
-			Name:         p.Name,
-			Destination:  p.Destination,
-			DesiredState: p.DesiredState,
-			PublicAccess: p.PublicAccess,
+			ID:                  p.ID,
+			Name:                p.Name,
+			Destination:         p.Destination,
+			DesiredState:        p.DesiredState,
+			PublicAccess:        p.PublicAccess,
+			PublicAccessAttempt: e.publicAttempts[p.ID],
 		})
 	}
 	return configs
@@ -281,6 +283,7 @@ func (e *Engine) finishRemoval(id string) {
 		delete(e.removalFailed, id)
 		delete(e.live, id)
 		delete(e.problems, id)
+		delete(e.publicAttempts, id)
 	}
 	e.publishLocked()
 }
@@ -322,6 +325,7 @@ func (e *Engine) finishRejection(id string) {
 		delete(e.cleanupFailed, id)
 		delete(e.live, id)
 		delete(e.problems, id)
+		delete(e.publicAttempts, id)
 	}
 	e.publishLocked()
 }
@@ -349,6 +353,11 @@ func (e *Engine) emitter(gen uint64) func(portal.Event) {
 			return
 		}
 		connection := sanitizeStatus(*event.Status)
+		if p := state.Installation.Portals[i]; p.PublicAccess == portal.PublicAccessModePublic &&
+			p.DesiredState == portal.DesiredStateEnabled && event.PublicAccessAttempt < e.publicAttempts[id] {
+			// The event predates the newest request to publish.
+			connection.PublicAccessStatus = portal.PublicAccessStatusPublishing
+		}
 		e.live[id] = connection
 		if connection.State == portal.StateOnline && event.Status.TailnetName != "" {
 			e.observeTailnet(id, connection, event.Status.TailnetName)
@@ -402,6 +411,7 @@ func (e *Engine) observeTailnet(id string, c Connection, tailnetName string) {
 func (e *Engine) markStoppedLocked(id string) {
 	if c, ok := e.live[id]; ok {
 		c.State, c.Freshness = portal.StateStopped, freshnessLastKnown
+		c.PublicAccessStatus = portal.PublicAccessStatusOff
 		e.live[id] = c
 	}
 }
