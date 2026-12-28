@@ -284,6 +284,8 @@ var methods = map[string]method{
 	"createPortal":          mutation((*service.Session).CreatePortal),
 	"setDesiredState":       mutation((*service.Session).SetDesiredState),
 	"setDestination":        mutation((*service.Session).SetDestination),
+	"setPublicAccess":       mutation((*service.Session).SetPublicAccess),
+	"retryPublicAccess":     mutation((*service.Session).RetryPublicAccess),
 	"setLaunchAtLoginOffer": mutation((*service.Session).SetLaunchAtLoginOffer),
 	"setOperationalLogging": mutation((*service.Session).SetOperationalLogging),
 	"removePortal":          mutation((*service.Session).RemovePortal),

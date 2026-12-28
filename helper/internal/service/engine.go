@@ -61,8 +61,10 @@ type Engine struct {
 	problems      map[string]Problem
 	removalFailed map[string]bool
 	cleanupFailed map[string]bool
-	reach         map[string]reachEntry
-	leases        map[string]*lease
+	// publicAttempts counts each Portal's explicit requests to publish.
+	publicAttempts map[string]uint64
+	reach          map[string]reachEntry
+	leases         map[string]*lease
 	// authStarts serializes login starts per Portal; entries are never
 	// removed, so a waiting start keeps the same boundary. authStartHook, for
 	// tests only, runs just before a start enters that boundary.
@@ -97,25 +99,26 @@ func New(store *Store, opts EngineOptions) (*Engine, error) {
 		opts.Prober = LoopbackProber{}
 	}
 	e := &Engine{
-		store:         store,
-		opts:          opts,
-		epoch:         newUUID(),
-		sessions:      map[*Session]struct{}{},
-		live:          map[string]Connection{},
-		problems:      map[string]Problem{},
-		removalFailed: map[string]bool{},
-		cleanupFailed: map[string]bool{},
-		reach:         map[string]reachEntry{},
-		leases:        map[string]*lease{},
-		authStarts:    map[string]*sync.Mutex{},
-		reachKick:     make(chan struct{}, 1),
-		reachSync:     make(chan chan struct{}),
-		reachStopped:  make(chan struct{}),
-		kick:          make(chan struct{}, 1),
-		syncReq:       make(chan chan struct{}),
-		stop:          make(chan struct{}),
-		stopped:       make(chan struct{}),
-		closed:        make(chan struct{}),
+		store:          store,
+		opts:           opts,
+		epoch:          newUUID(),
+		sessions:       map[*Session]struct{}{},
+		live:           map[string]Connection{},
+		problems:       map[string]Problem{},
+		removalFailed:  map[string]bool{},
+		cleanupFailed:  map[string]bool{},
+		publicAttempts: map[string]uint64{},
+		reach:          map[string]reachEntry{},
+		leases:         map[string]*lease{},
+		authStarts:     map[string]*sync.Mutex{},
+		reachKick:      make(chan struct{}, 1),
+		reachSync:      make(chan chan struct{}),
+		reachStopped:   make(chan struct{}),
+		kick:           make(chan struct{}, 1),
+		syncReq:        make(chan chan struct{}),
+		stop:           make(chan struct{}),
+		stopped:        make(chan struct{}),
+		closed:         make(chan struct{}),
 	}
 	e.lifetime, e.cancelLifetime = context.WithCancel(context.Background())
 	e.mu.Lock()

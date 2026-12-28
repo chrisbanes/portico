@@ -25,6 +25,7 @@ var mutations = map[Operation]bool{
 	OpSetLaunchAtLoginOffer: true, OpSetOperationalLogging: true, OpRemovePortal: true,
 	OpRetryRemoval: true, OpDismissAlert: true, OpResetTailnet: true, OpRetryRuntime: true,
 	OpStart: true, OpStop: true, OpSelectRemoteApp: true, OpResumeEnrolment: true,
+	OpMakePublic: true, OpMakePrivate: true, OpRetryPublicAccess: true,
 }
 
 func (e *Engine) withPersistence(ops map[Operation]Availability) map[Operation]Availability {
@@ -54,23 +55,32 @@ func (e *Engine) installationAvailability(state State) map[Operation]Availabilit
 }
 
 // portalAvailability ports PortalActionAvailability's per-Portal matrix
-// (start, stop, edit, Remote App choice, URL actions, remove, retry removal).
+// (start, stop, edit, Remote App choice, URL actions, remove, retry removal)
+// and adds Public Access.
 func (e *Engine) portalAvailability(state State, p installation.Portal, c *Connection) map[Operation]Availability {
 	active := p.Lifecycle == installation.LifecycleActive
 	hasURL := c != nil && c.PortalURL != ""
-	retry := availableIf(p.Lifecycle == installation.LifecyclePendingRemoval && e.removalFailed[p.ID], CodeNotAvailable)
-	if retry.Available && e.runtimeStatus(state) != runtimeRunning {
-		retry = Availability{Reason: CodeRuntimeUnavailable}
+	public := p.PublicAccess == portal.PublicAccessModePublic
+	// A retry needs a runtime to run on.
+	retryIf := func(ok bool) Availability {
+		if ok && e.runtimeStatus(state) != runtimeRunning {
+			return Availability{Reason: CodeRuntimeUnavailable}
+		}
+		return availableIf(ok, CodeNotAvailable)
 	}
+	blocked := c != nil && c.Freshness == freshnessCurrent && c.PublicAccessStatus == portal.PublicAccessStatusBlocked
 	return e.withPersistence(map[Operation]Availability{
-		OpStart:           availableIf(active && p.DesiredState == portal.DesiredStateStopped, CodeNotAvailable),
-		OpStop:            availableIf(active && p.DesiredState == portal.DesiredStateEnabled, CodeNotAvailable),
-		OpSetDestination:  availableIf(active, CodeNotAvailable),
-		OpSelectRemoteApp: availableIf(active && p.PublicAccess == portal.PublicAccessModePrivate, CodeNotAvailable),
-		OpRemovePortal:    availableIf(active, CodeNotAvailable),
-		OpRetryRemoval:    retry,
-		OpCopyPortalURL:   availableIf(hasURL, CodeNotAvailable),
-		OpOpenPortalURL:   availableIf(hasURL && c.Freshness == freshnessCurrent && c.State == portal.StateOnline, CodeNotAvailable),
-		OpResumeEnrolment: e.enrolmentAvailability(state, p),
+		OpStart:             availableIf(active && p.DesiredState == portal.DesiredStateStopped, CodeNotAvailable),
+		OpStop:              availableIf(active && p.DesiredState == portal.DesiredStateEnabled, CodeNotAvailable),
+		OpSetDestination:    availableIf(active, CodeNotAvailable),
+		OpSelectRemoteApp:   availableIf(active && !public, CodeNotAvailable),
+		OpMakePublic:        availableIf(active && !public && p.Destination.Kind == portal.DestinationLocalApp, CodeNotAvailable),
+		OpMakePrivate:       availableIf(active && public, CodeNotAvailable),
+		OpRetryPublicAccess: retryIf(active && p.DesiredState == portal.DesiredStateEnabled && public && blocked),
+		OpRemovePortal:      availableIf(active, CodeNotAvailable),
+		OpRetryRemoval:      retryIf(p.Lifecycle == installation.LifecyclePendingRemoval && e.removalFailed[p.ID]),
+		OpCopyPortalURL:     availableIf(hasURL, CodeNotAvailable),
+		OpOpenPortalURL:     availableIf(hasURL && c.Freshness == freshnessCurrent && c.State == portal.StateOnline, CodeNotAvailable),
+		OpResumeEnrolment:   e.enrolmentAvailability(state, p),
 	})
 }

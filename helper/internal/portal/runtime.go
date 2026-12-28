@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 type State string
@@ -33,6 +34,9 @@ type Config struct {
 	Destination  Destination
 	DesiredState DesiredState
 	PublicAccess PublicAccessMode
+	// PublicAccessAttempt identifies the latest explicit request to publish. A
+	// new value publishes a blocked Portal again; nothing else does.
+	PublicAccessAttempt uint64
 }
 
 type PublicAccessMode string
@@ -218,6 +222,8 @@ type Status struct {
 	Addresses      []string
 	TailnetName    string
 	MagicDNSSuffix string
+	// FunnelPermitted says whether the tailnet lets this node use Funnel on 443.
+	FunnelPermitted bool
 }
 
 type Notification struct {
@@ -236,6 +242,10 @@ type Node interface {
 	Watch(context.Context) (Watcher, error)
 	StartLoginInteractive(context.Context) error
 	Listen(network, address string) (net.Listener, error)
+	// ListenFunnel opens the Funnel-only HTTPS listener, which is separate from
+	// the private one. It gives up when ctx ends and leaves nothing public on
+	// failure.
+	ListenFunnel(ctx context.Context) (net.Listener, error)
 	TLSConfig() *tls.Config
 	Close() error
 }
@@ -260,6 +270,11 @@ type Event struct {
 	// AuthenticationAttempt is the attempt passed to AuthenticateAttempt that
 	// the URL answers; empty for Authenticate.
 	AuthenticationAttempt string
+	// PublicAccessAttempt is the Config.PublicAccessAttempt that Status reflects.
+	PublicAccessAttempt uint64
+	// statusSequence orders status events, which are delivered outside the
+	// Portal gate; zero is unordered.
+	statusSequence uint64
 }
 
 type Runtime struct {
@@ -294,7 +309,23 @@ type portalRuntime struct {
 	authenticationPending bool
 	authenticationAttempt string
 	proxy                 *proxyServer
+	// public is the Funnel server, nil unless the Portal is published. It is
+	// written under both gate and mu.
+	public *proxyServer
+	// publicStatus is the state of saved public access: Publishing until an
+	// attempt has an outcome. Guarded by gate, like publicURL, the Portal URL
+	// that public was opened for.
+	publicStatus PublicAccessStatus
+	publicURL    string
+	// statusSequence numbers the status events made and emittedSequence is the
+	// newest one delivered, so a late event cannot replace a newer one.
+	statusSequence  uint64
+	emittedSequence uint64
 }
+
+// publicAccessTimeout bounds one attempt to open or close the public listener,
+// well inside the engine's reconcile deadline; tests lower it.
+var publicAccessTimeout = 10 * time.Second
 
 type portalPhase string
 
@@ -427,20 +458,48 @@ func (r *Runtime) reconcilePortal(
 			return OutcomeStartFailed
 		}
 		phase, previous, _ := portal.snapshot()
+		if run := portal.runContext; run != nil && run.Err() != nil {
+			// A stop that timed out ended the run, so nothing here still works.
+			phase = portalFailed
+		}
 		if phase == portalRunning && previous.Name == config.Name {
-			if previous.Destination != config.Destination {
-				err := portal.updateDestinationLocked(config.Destination)
-				if err == nil {
-					portal.updatePublicAccessLocked(config.PublicAccess)
+			private := config.PublicAccess == PublicAccessModePrivate
+			if private {
+				// Before the destination changes: one pass can turn a public
+				// Local App into a private Remote App.
+				if err := portal.closePublicLocked(ctx); err != nil {
+					if err := r.closeAndRemoveHeld(ctx, portalID, portal); err != nil {
+						return OutcomeCloseFailed
+					}
+					continue
 				}
-				portal.release()
-				if err != nil {
-					return OutcomeStartFailed
-				}
-				return OutcomeConverged
+				portal.updatePublicAccessLocked(config)
 			}
-			portal.updatePublicAccessLocked(config.PublicAccess)
+			var err error
+			if previous.Destination != config.Destination {
+				err = portal.updateDestinationLocked(config.Destination)
+			}
+			if err == nil && !private {
+				portal.updatePublicAccessLocked(config)
+			}
+			run := portal.runContext
+			var events []Event
+			if previous.PublicAccess != config.PublicAccess || previous.PublicAccessAttempt != config.PublicAccessAttempt ||
+				portal.publicStatus == PublicAccessStatusPublishing {
+				wait, stopWait := context.WithCancel(ctx)
+				stopAfter := context.AfterFunc(run, stopWait)
+				events = portal.statusEvents(wait, run)
+				stopAfter()
+				stopWait()
+			}
+			phase, _, _ = portal.snapshot()
 			portal.release()
+			for _, event := range events {
+				portal.emitWatchEvent(run, event)
+			}
+			if err != nil || phase != portalRunning || run.Err() != nil || ctx.Err() != nil {
+				return OutcomeStartFailed
+			}
 			return OutcomeConverged
 		}
 		if phase == portalRunning {
@@ -715,6 +774,10 @@ func (r *portalRuntime) start(ctx, lifetime context.Context, config Config, node
 	r.node = node
 	r.emit = emit
 	r.mu.Unlock()
+	r.publicStatus = PublicAccessStatusOff
+	if config.PublicAccess == PublicAccessModePublic {
+		r.publicStatus = PublicAccessStatusPublishing
+	}
 	if err := ctx.Err(); err != nil {
 		return r.startupFailure(err)
 	}
@@ -753,6 +816,13 @@ func (r *portalRuntime) start(ctx, lifetime context.Context, config Config, node
 			return r.startupFailure(err)
 		}
 	}
+	err = r.syncPublicLocked(waitContext, watchContext, status.FunnelPermitted, &mapped)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return r.startupFailure(err)
+	}
 	r.mu.Lock()
 	if r.phase == portalFailed {
 		failureEvent := r.startupFailureEvent
@@ -765,7 +835,18 @@ func (r *portalRuntime) start(ctx, lifetime context.Context, config Config, node
 	}
 	r.phase = portalRunning
 	r.mu.Unlock()
-	return []Event{{PortalID: config.ID, Status: &mapped}}, nil
+	return []Event{r.statusEventLocked(mapped)}, nil
+}
+
+// statusEventLocked makes the next status event, while the gate is held.
+func (r *portalRuntime) statusEventLocked(status StatusEvent) Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.statusSequence++
+	return Event{
+		PortalID: r.config.ID, Status: &status,
+		PublicAccessAttempt: r.config.PublicAccessAttempt, statusSequence: r.statusSequence,
+	}
 }
 
 // watchWithin starts node's watcher on run, giving up once ctx ends: tsnet
@@ -816,6 +897,13 @@ func (r *portalRuntime) updateDestinationLocked(destination Destination) error {
 	if err != nil {
 		return err
 	}
+	if r.public != nil {
+		publicHandler, err := r.proxyForDestination(destination)
+		if err != nil {
+			return err
+		}
+		r.public.replaceHandler(publicHandler)
+	}
 	if r.proxy != nil {
 		r.proxy.replaceHandler(handler)
 	}
@@ -825,12 +913,97 @@ func (r *portalRuntime) updateDestinationLocked(destination Destination) error {
 	return nil
 }
 
-func (r *portalRuntime) updatePublicAccessLocked(publicAccess PublicAccessMode) {
+// updatePublicAccessLocked saves the mode and attempt of config. The public
+// server follows in syncPublicLocked; making a Portal private closes it first.
+func (r *portalRuntime) updatePublicAccessLocked(config Config) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.config != nil {
-		r.config.PublicAccess = publicAccess
+	switch {
+	case config.PublicAccess == PublicAccessModePrivate:
+		r.publicStatus = PublicAccessStatusOff
+	case r.public == nil && (r.config.PublicAccess != config.PublicAccess || r.config.PublicAccessAttempt != config.PublicAccessAttempt):
+		r.publicStatus = PublicAccessStatusPublishing
 	}
+	r.config.PublicAccess, r.config.PublicAccessAttempt = config.PublicAccess, config.PublicAccessAttempt
+}
+
+// syncPublicLocked converges the public server on the saved mode and the
+// node's current status, and records the outcome in mapped. Permission is
+// judged only while Online, since a disconnected node can lack it briefly.
+//
+// An attempt that ctx or run interrupted has no outcome: a publish stays
+// Publishing for the next sync. An error means that the public server did not
+// close, or that run ended, which leaves it to closeHeld.
+func (r *portalRuntime) syncPublicLocked(ctx, run context.Context, permitted bool, mapped *StatusEvent) error {
+	online := mapped.State == StateOnline
+	if r.public != nil && online {
+		renamed := mapped.PortalURL != "" && mapped.PortalURL != r.publicURL
+		if !permitted || renamed {
+			if err := r.closePublicLocked(ctx); err != nil {
+				return err
+			}
+			r.publicStatus = PublicAccessStatusBlocked
+			if permitted {
+				r.publicStatus = PublicAccessStatusPublishing
+			}
+		}
+	}
+	if r.publicStatus == PublicAccessStatusPublishing && online && mapped.PortalURL != "" {
+		if permitted && r.publishLocked(ctx, run) {
+			r.publicStatus, r.publicURL = PublicAccessStatusEnabled, mapped.PortalURL
+		} else if ctx.Err() == nil {
+			r.publicStatus = PublicAccessStatusBlocked
+		}
+	}
+	mapped.PublicAccessStatus = r.publicStatus
+	return run.Err()
+}
+
+// publishLocked opens the public server and reports whether it serves. The
+// private server is not touched, so every failure leaves the Portal private.
+func (r *portalRuntime) publishLocked(ctx, run context.Context) bool {
+	if r.config.PublicAccess != PublicAccessModePublic || r.config.Destination.Kind != DestinationLocalApp {
+		return false
+	}
+	handler, err := r.proxyForDestination(r.config.Destination)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, publicAccessTimeout)
+	defer cancel()
+	listener, err := r.node.ListenFunnel(ctx)
+	if err != nil {
+		return false
+	}
+	r.mu.Lock()
+	// Checked with the assignment under mu, so failLocked either prevents the
+	// public server or stops it.
+	if run.Err() != nil || (r.phase != portalStarting && r.phase != portalRunning) {
+		r.mu.Unlock()
+		_ = listener.Close()
+		return false
+	}
+	r.public = startProxyServer(run, listener, handler, r.proxyExited)
+	r.public.abrupt = true
+	r.mu.Unlock()
+	return true
+}
+
+// closePublicLocked closes the public server. After an error it forwards
+// nothing more, but its listener may remain, so it is kept for another try.
+func (r *portalRuntime) closePublicLocked(ctx context.Context) error {
+	if r.public == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, publicAccessTimeout)
+	defer cancel()
+	if err := r.public.close(ctx); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.public = nil
+	r.mu.Unlock()
+	return nil
 }
 
 func (r *portalRuntime) authenticate(ctx context.Context, attempt string) error {
@@ -864,6 +1037,14 @@ func (r *portalRuntime) closeHeld(ctx context.Context, releaseWhenDone bool, onC
 	r.phase = portalClosing
 	watcher, proxy, node := r.watcher, r.proxy, r.node
 	r.mu.Unlock()
+	var errs []error
+	if err := r.closePublicLocked(ctx); err != nil {
+		if ctx.Err() != nil {
+			r.markFailed()
+			return err, false
+		}
+		errs = append(errs, err)
+	}
 	if watcher != nil {
 		watcherDone := make(chan struct{})
 		go func() {
@@ -891,7 +1072,6 @@ func (r *portalRuntime) closeHeld(ctx context.Context, releaseWhenDone bool, onC
 			return ctx.Err(), true
 		}
 	}
-	var errs []error
 	if proxy != nil {
 		if err := proxy.close(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -974,6 +1154,16 @@ func (r *portalRuntime) failLocked() {
 	if r.cancel != nil {
 		r.cancel()
 	}
+	if public := r.public; public != nil {
+		// Nothing may reach the app publicly once the failure is reported. The
+		// listener can take longer, and closeHeld waits for it.
+		public.stop()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), publicAccessTimeout)
+			defer cancel()
+			_ = public.close(ctx)
+		}()
+	}
 }
 
 func (r *portalRuntime) markFailed() {
@@ -986,7 +1176,7 @@ func (r *portalRuntime) errorEventLocked() Event {
 	if r.config == nil {
 		return Event{}
 	}
-	return Event{PortalID: r.config.ID, Status: &StatusEvent{
+	return Event{PortalID: r.config.ID, PublicAccessAttempt: r.config.PublicAccessAttempt, Status: &StatusEvent{
 		State: StateError, PublicAccessStatus: PublicAccessStatusOff, Addresses: []string{},
 	}}
 }
@@ -1018,7 +1208,7 @@ func (r *portalRuntime) watch(ctx context.Context, watcher Watcher, startupDeliv
 			events = append(events, Event{PortalID: r.config.ID, AuthenticationURL: notification.AuthURL, AuthenticationAttempt: r.authenticationAttempt})
 		}
 		r.mu.Unlock()
-		events = append(events, r.statusEvents(ctx)...)
+		events = append(events, r.statusEvents(ctx, ctx)...)
 		r.release()
 		for _, event := range events {
 			r.emitWatchEvent(ctx, event)
@@ -1026,7 +1216,10 @@ func (r *portalRuntime) watch(ctx context.Context, watcher Watcher, startupDeliv
 	}
 }
 
-func (r *portalRuntime) statusEvents(ctx context.Context) []Event {
+// statusEvents converges the servers on the node's current status and returns
+// the event to emit. It waits on ctx, which ends with run; the servers it
+// starts serve until run ends.
+func (r *portalRuntime) statusEvents(ctx, run context.Context) []Event {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -1052,7 +1245,7 @@ func (r *portalRuntime) statusEvents(ctx context.Context) []Event {
 	}
 	mapped := mapStatus(status)
 	if mapped.State == StateOnline && mapped.PortalURL != "" {
-		if err := r.ensureProxyLocked(ctx, ctx); err != nil {
+		if err := r.ensureProxyLocked(ctx, run); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -1063,10 +1256,20 @@ func (r *portalRuntime) statusEvents(ctx context.Context) []Event {
 			return []Event{event}
 		}
 	}
-	if !r.isCurrentRun(ctx) {
+	if err := r.syncPublicLocked(ctx, run, status.FunnelPermitted, &mapped); err != nil {
+		if run.Err() != nil {
+			return nil
+		}
+		event, recorded := r.recordFailure()
+		if !recorded {
+			return nil
+		}
+		return []Event{event}
+	}
+	if !r.isCurrentRun(run) {
 		return nil
 	}
-	return []Event{{PortalID: config.ID, Status: &mapped}}
+	return []Event{r.statusEventLocked(mapped)}
 }
 
 // ensureProxyLocked waits on ctx; the proxy it starts serves until run ends.
@@ -1095,12 +1298,14 @@ func (r *portalRuntime) ensureProxyLocked(ctx, run context.Context) error {
 	if tlsConfig := r.node.TLSConfig(); tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
 	}
-	r.proxy = startProxyServer(run, listener, handler, func(err error) {
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			r.fail()
-		}
-	})
+	r.proxy = startProxyServer(run, listener, handler, r.proxyExited)
 	return nil
+}
+
+func (r *portalRuntime) proxyExited(err error) {
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		r.fail()
+	}
 }
 
 func (r *portalRuntime) fail() {
@@ -1189,6 +1394,12 @@ func (r *portalRuntime) emitEventLocked(event Event) {
 	r.mu.Lock()
 	emit := r.emit
 	deliver := event.Status == nil || event.Status.State == StateError || r.phase == portalRunning
+	if event.statusSequence != 0 {
+		deliver = deliver && event.statusSequence > r.emittedSequence
+		if deliver {
+			r.emittedSequence = event.statusSequence
+		}
+	}
 	r.mu.Unlock()
 	if deliver && emit != nil && event.PortalID != "" {
 		emit(event)

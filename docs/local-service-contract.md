@@ -116,9 +116,11 @@ An example mutation is:
 | `getRequestResult` | `requestID`, `issuedAt`; durable receipt or `notAccepted`/`resultExpired` | No side effects; never contains auth URL |
 | `discoverLocalApps` | Empty; candidates with port, sanitised process label, optional suggested name | Bounded read; `capabilityUnavailable` on initial Linux service, explicit ports still work |
 | `getDiagnostics` | Optional Portal UUID; bounded sanitised report | Never credentials, raw command lines or opaque paths |
-| `createPortal` | Name, destination, `publicAccess`; receipt including allocated UUID | Logging choice made; valid input; public mode only with supported Local App constraints |
+| `createPortal` | Name, destination, `publicAccess`; receipt including allocated UUID | Logging choice made; valid input; `publicAccess` is `private`, and `public` is `invalidRequest` (`publicAccess`) |
 | `setDesiredState` | Portal UUID, `enabled`/`stopped`; receipt | Active record only; idempotent desired intent |
 | `setDestination` | Portal UUID, tagged destination; receipt | Immutable UUID/name; reject Remote App when stored mode is public |
+| `setPublicAccess` | Portal UUID, `publicAccess`: `private`/`public`, `confirmed`; receipt | Active record, Enabled or Stopped; `public` needs `confirmed:true` and a Local App, and on a Remote App is `notAvailable` (`publicAccess`) |
+| `retryPublicAccess` | Portal UUID; receipt | Active Enabled public Portal currently reported `blocked`, with a running runtime |
 | `setLaunchAtLoginOffer` | `state`: `presented`/`accepted`/`declined`; receipt | Service-owned durable offer history, macOS production service capability only; native UI registration remains client-owned |
 | `setOperationalLogging` | `enabled`/`disabled`; receipt | Commit preference before safely reconfiguring runtime |
 | `removePortal` | Portal UUID, `confirmed:true`; receipt | Active record; durable Removing Portal before any deletion |
@@ -148,11 +150,6 @@ not another persistence owner. Native SMAppService status, register/unregister,
 settings routing and approval wording stay client-owned. This preference never
 controls service login startup.
 
-Unsupported Funnel activation is `capabilityUnavailable`; this contract preserves
-stored Public Access mode/status and current private-only listener behaviour,
-not new public listeners. A future Funnel command/version must cover its safety
-matrix before becoming available.
-
 Errors have `code`, optional safe `field`, optional `portalID`, and `retryable`;
 clients provide localised wording. Codes are `invalidRequest`, `notFound`,
 `notAvailable`, `revisionConflict`, `loggingChoiceRequired`, `confirmationRequired`,
@@ -162,6 +159,42 @@ clients provide localised wording. Codes are `invalidRequest`, `notFound`,
 not proof of rejection. `retryable` never instructs a client to allocate a new
 request ID for an uncertain mutation.
 Unauthenticated peers are closed without state/error detail.
+
+### Public Access
+
+Public Access serves a Local App Portal on the internet through Tailscale Funnel,
+at the same Portal URL. The private listener on `:443` never changes. While a
+Portal is public its node has a second, Funnel-only listener on `:443` with its
+own proxy; switching, blocking and withdrawal only open or close that one, so
+tailnet traffic continues and the node, UUID, Assigned Name and URL stay.
+
+- `setPublicAccess` checks in this order: an unknown mode is `invalidRequest`
+  (`publicAccess`); `public` without `confirmed:true` is `confirmationRequired`;
+  then the Portal must be active; then, for `public` only, its destination must
+  be a Local App. The saved mode again is a recorded no-op, so `private` on a
+  Remote App is one. `private` ignores `confirmed`. A Stopped Portal may be
+  switched; the mode applies when it starts.
+- The connection's `publicAccessStatus` is `off` (saved private, or not
+  running), `publishing` (saved public, no outcome yet), `enabled` (the public
+  listener is configured, which is not a claim that the internet can reach it) or
+  `blocked` (saved public, but only the private listener serves).
+- An accepted `public` or retry on an Enabled Portal shows `publishing` at once,
+  and an event from an earlier attempt cannot replace it. An accepted `private`
+  keeps the reported status until the public listener has closed; only then is it
+  `off`.
+- One attempt is bounded. When Funnel is not permitted, fails or times out, the
+  Portal is `blocked`: that is a converged result, not a `problem`, and no reason
+  or Tailscale error text is exposed. Losing the permission while `enabled`
+  closes the public listener and is also `blocked`.
+- Only `retryPublicAccess` or a fresh start of the node (Stop and Start, or a
+  service restart) tries a `blocked` Portal again.
+- `private`, Stop and removal close the public listener first. If it cannot
+  close, the whole Portal closes and, for `private`, starts again privately; if
+  that fails too, the Portal has problem `closeFailed`.
+- Portal `availability` has `makePublic`, `makePrivate` and `retryPublicAccess`.
+- Every Portal, public or private, drops inbound `Tailscale-*` headers, with `_`
+  counted as `-`. For a public request `X-Forwarded-For` is the internet client,
+  not the Tailscale ingress peer.
 
 ### Message shapes
 
@@ -206,10 +239,11 @@ timed-out mutation's reply may carry `uncertain` instead of `result` or
   | `createPortal` | `name`, `destination`, `publicAccess` |
   | `setDesiredState` | `portalID`, `state` |
   | `setDestination` | `portalID`, `destination` |
+  | `setPublicAccess` | `portalID`, `publicAccess`, `confirmed` |
   | `setLaunchAtLoginOffer` | `state` |
   | `setOperationalLogging` | `logging` |
   | `removePortal` | `portalID`, `confirmed` |
-  | `retryRemoval`, `resumeEnrolment` | `portalID` |
+  | `retryRemoval`, `resumeEnrolment`, `retryPublicAccess` | `portalID` |
   | `dismissAlert` | `alertID` |
   | `resetTailnet` | `confirmed` |
   | `retryRuntime` | none |

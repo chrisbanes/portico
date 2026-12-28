@@ -26,6 +26,16 @@ type SetDestinationParams struct {
 	Destination portal.Destination `json:"destination"`
 }
 
+type SetPublicAccessParams struct {
+	PortalID     string                  `json:"portalID"`
+	PublicAccess portal.PublicAccessMode `json:"publicAccess"`
+	Confirmed    bool                    `json:"confirmed"`
+}
+
+type RetryPublicAccessParams struct {
+	PortalID string `json:"portalID"`
+}
+
 type SetLaunchAtLoginOfferParams struct {
 	State installation.LaunchAtLoginOffer `json:"state"`
 }
@@ -81,13 +91,8 @@ func (s *Session) CreatePortal(req Request, p CreatePortalParams) (Receipt, erro
 		if p.Destination.Validate() != nil {
 			return change{}, invalid("destination")
 		}
-		switch p.PublicAccess {
-		case portal.PublicAccessModePrivate:
-		case portal.PublicAccessModePublic:
-			if p.Destination.Kind != portal.DestinationLocalApp {
-				return change{}, invalid("publicAccess")
-			}
-		default:
+		// Only setPublicAccess, which asks for confirmation, makes a Portal public.
+		if p.PublicAccess != portal.PublicAccessModePrivate {
 			return change{}, invalid("publicAccess")
 		}
 		id := newUUID()
@@ -144,6 +149,70 @@ func (s *Session) SetDestination(req Request, p SetDestinationParams) (Receipt, 
 		current.Destination = p.Destination
 		return accepted(p.PortalID), nil
 	})
+}
+
+// SetPublicAccess saves whether a Local App Portal is public. The runtime then
+// opens or closes the Funnel listener; a Stopped Portal follows on Start.
+func (s *Session) SetPublicAccess(req Request, p SetPublicAccessParams) (Receipt, error) {
+	e := s.engine
+	return e.mutate(OpSetPublicAccess, req, p, func(st *State, _ time.Time) (change, error) {
+		public := p.PublicAccess == portal.PublicAccessModePublic
+		if !public && p.PublicAccess != portal.PublicAccessModePrivate {
+			return change{}, invalid("publicAccess")
+		}
+		if public && !p.Confirmed {
+			return change{}, codeErr(CodeConfirmationRequired)
+		}
+		i, err := activePortal(st, p.PortalID)
+		if err != nil {
+			return change{}, err
+		}
+		current := &st.Installation.Portals[i]
+		if public && current.Destination.Kind != portal.DestinationLocalApp {
+			return change{}, &Error{Code: CodeNotAvailable, Field: "publicAccess", PortalID: p.PortalID}
+		}
+		if current.PublicAccess == p.PublicAccess {
+			return noOp(p.PortalID), nil
+		}
+		current.PublicAccess = p.PublicAccess
+		c := accepted(p.PortalID)
+		if public {
+			enabled := current.DesiredState == portal.DesiredStateEnabled
+			c.after = func() { e.requestPublishLocked(p.PortalID, enabled) }
+		}
+		return c, nil
+	})
+}
+
+// RetryPublicAccess tries to publish a Blocked Portal again.
+func (s *Session) RetryPublicAccess(req Request, p RetryPublicAccessParams) (Receipt, error) {
+	e := s.engine
+	return e.mutate(OpRetryPublicAccess, req, p, func(st *State, _ time.Time) (change, error) {
+		i, err := activePortal(st, p.PortalID)
+		if err != nil {
+			return change{}, err
+		}
+		var live *Connection
+		if c, ok := e.live[p.PortalID]; ok {
+			live = &c
+		}
+		if avail := e.portalAvailability(*st, st.Installation.Portals[i], live)[OpRetryPublicAccess]; !avail.Available {
+			return change{}, &Error{Code: avail.Reason, PortalID: p.PortalID}
+		}
+		c := accepted(p.PortalID)
+		c.after = func() { e.requestPublishLocked(p.PortalID, true) }
+		return c, nil
+	})
+}
+
+// requestPublishLocked starts a new attempt to publish. Its outcome is unknown
+// until the runtime reports this attempt.
+func (e *Engine) requestPublishLocked(id string, enabled bool) {
+	e.publicAttempts[id]++
+	if c, ok := e.live[id]; ok && enabled {
+		c.PublicAccessStatus = portal.PublicAccessStatusPublishing
+		e.live[id] = c
+	}
 }
 
 // offerTransitions are the contract's launch-at-login offer moves.

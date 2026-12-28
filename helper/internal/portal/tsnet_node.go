@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
@@ -17,6 +19,7 @@ import (
 type tsnetNode struct {
 	server *tsnet.Server
 	client *local.Client
+	funnel funnelAttempt
 }
 
 func NewTSNetNode(dir, hostname string) Node {
@@ -102,6 +105,7 @@ func mapTSNetStatus(status *ipnstate.Status) Status {
 	if status.Self != nil {
 		mapped.StableNodeID = string(status.Self.ID)
 		mapped.DNSName = status.Self.DNSName
+		mapped.FunnelPermitted = ipn.CheckFunnelAccess(443, status.Self) == nil
 	}
 	return mapped
 }
@@ -126,6 +130,58 @@ func (n *tsnetNode) StartLoginInteractive(ctx context.Context) error {
 
 func (n *tsnetNode) Listen(network, address string) (net.Listener, error) {
 	return n.server.Listen(network, address)
+}
+
+// ListenFunnel opens the listener beside the private one, which FunnelOnly
+// makes possible on the same port.
+func (n *tsnetNode) ListenFunnel(ctx context.Context) (net.Listener, error) {
+	if n.client == nil {
+		return nil, errors.New("tsnet node is not started")
+	}
+	return n.funnel.listen(ctx, func() (net.Listener, error) {
+		listener, err := n.server.ListenFunnel("tcp", ":443", tsnet.FunnelOnly())
+		if err != nil {
+			// tsnet can fail after allowing Funnel in the serve config, which
+			// holds nothing else of Portico's.
+			resetContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return nil, errors.Join(err, n.client.SetServeConfig(resetContext, new(ipn.ServeConfig)))
+		}
+		return listener, nil
+	})
+}
+
+// funnelAttempt bounds a tsnet listen, which takes no context. Only one may be
+// pending, since cleaning up a late one would undo a newer one.
+type funnelAttempt struct{ pending atomic.Bool }
+
+func (a *funnelAttempt) listen(ctx context.Context, open func() (net.Listener, error)) (net.Listener, error) {
+	if !a.pending.CompareAndSwap(false, true) {
+		return nil, errors.New("a Funnel attempt is still pending")
+	}
+	type result struct {
+		listener net.Listener
+		err      error
+	}
+	done := make(chan result)
+	go func() {
+		listener, err := open()
+		select {
+		case done <- result{listener, err}:
+		case <-ctx.Done():
+			if err == nil {
+				_ = listener.Close()
+			}
+			a.pending.Store(false)
+		}
+	}()
+	select {
+	case res := <-done:
+		a.pending.Store(false)
+		return res.listener, res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (n *tsnetNode) TLSConfig() *tls.Config {

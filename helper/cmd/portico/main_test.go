@@ -192,6 +192,7 @@ func cli(f *fake, args ...string) outcome {
 func TestUsage(t *testing.T) {
 	for _, args := range [][]string{
 		{}, {"nope"}, {"status"}, {"list", "web"}, {"list", "--wait"}, {"stop", "web", "--yes"},
+		{"make-public"}, {"make-private", "web", "--yes"}, {"retry-public", "web", "--yes"}, {"make-public", "web", "8443"},
 		{"list", "--variant", "staging"}, {"list", "--variant", "test"}, {"list", "--variant", "test", "--runtime-dir", "rel"},
 		{"list", "--runtime-dir", "/tmp"}, {"list", "--nope"},
 		{"edit", "web", "localhost"}, {"edit", "web", "70000"}, {"edit", "web", "ftp://h:1"},
@@ -317,6 +318,9 @@ func TestMutations(t *testing.T) {
 		{"edit web HTTPS://Box.lan:8443/", web(), "setDestination", service.SetDestinationParams{PortalID: webID, Destination: portal.Destination{Kind: portal.DestinationRemoteApp, Scheme: "https", Host: "box.lan", Port: 8443}}},
 		{"edit web http://[fd00::1]:80/", web(), "setDestination", service.SetDestinationParams{PortalID: webID, Destination: portal.Destination{Kind: portal.DestinationRemoteApp, Scheme: "http", Host: "fd00::1", Port: 80}}},
 		{"remove web --yes", web(), "removePortal", service.RemovePortalParams{PortalID: webID, Confirmed: true}},
+		{"make-public web --yes", web(), "setPublicAccess", service.SetPublicAccessParams{PortalID: webID, PublicAccess: portal.PublicAccessModePublic, Confirmed: true}},
+		{"make-private web", web(), "setPublicAccess", service.SetPublicAccessParams{PortalID: webID, PublicAccess: portal.PublicAccessModePrivate}},
+		{"retry-public web", web(), "retryPublicAccess", service.RetryPublicAccessParams{PortalID: webID}},
 		{"remove web --yes", removing, "retryRemoval", service.RetryRemovalParams{PortalID: webID}},
 	} {
 		f := &fake{snap: snapshot(7, tc.portal)}
@@ -389,13 +393,13 @@ func TestUncertainRecovery(t *testing.T) {
 	}
 }
 
-func TestRemoveConfirmation(t *testing.T) {
+func TestConfirmation(t *testing.T) {
 	for _, tc := range []struct {
 		name, stdin string
 		terminal    bool
 		args        []string
 		code        int
-		removed     bool
+		accepted    bool
 	}{
 		{"not a terminal", "yes\n", false, nil, exitConfirm, false},
 		{"JSON never prompts", "yes\n", true, []string{"--json"}, exitConfirm, false},
@@ -404,10 +408,23 @@ func TestRemoveConfirmation(t *testing.T) {
 		{"typed yes", "yes\n", true, nil, exitOK, true},
 		{"--yes", "", false, []string{"--yes"}, exitOK, true},
 	} {
-		f := standard()
-		got := invoke(context.Background(), f, tc.stdin, tc.terminal, append([]string{"remove", "web"}, tc.args...)...)
-		if got.code != tc.code || slices.Contains(f.methods(), "removePortal") != tc.removed || !strings.Contains(got.stderr, "Tailscale device may remain") {
-			t.Errorf("%s: %+v %v", tc.name, got, f.methods())
+		for command, want := range map[string]struct {
+			method  string
+			notices []string
+		}{
+			"remove":      {"removePortal", []string{"Tailscale device may remain"}},
+			"make-public": {"setPublicAccess", []string{"Anyone on the internet who has the URL", "tailnet policy does not protect public traffic", "needs its own security"}},
+		} {
+			f := standard()
+			got := invoke(context.Background(), f, tc.stdin, tc.terminal, append([]string{command, "web"}, tc.args...)...)
+			if got.code != tc.code || slices.Contains(f.methods(), want.method) != tc.accepted {
+				t.Errorf("%s %s: %+v %v", command, tc.name, got, f.methods())
+			}
+			for _, notice := range want.notices {
+				if !strings.Contains(got.stderr, notice) {
+					t.Errorf("%s %s: no %q in %q", command, tc.name, notice, got.stderr)
+				}
+			}
 		}
 	}
 }
@@ -437,6 +454,27 @@ func TestWait(t *testing.T) {
 	removing := with(func(p *service.PortalSnapshot) { p.Lifecycle = installation.LifecyclePendingRemoval })
 	removalFailed := removing
 	removalFailed.Problem = service.ProblemRemovalFailed
+	public := func(status portal.PublicAccessStatus, change func(*service.PortalSnapshot)) service.PortalSnapshot {
+		return with(func(p *service.PortalSnapshot) {
+			p.PublicAccess, p.Connection.PublicAccessStatus = portal.PublicAccessModePublic, status
+			if change != nil {
+				change(p)
+			}
+		})
+	}
+	private := func(status portal.PublicAccessStatus) service.PortalSnapshot {
+		return with(func(p *service.PortalSnapshot) { p.Connection.PublicAccessStatus = status })
+	}
+	publishing := public(portal.PublicAccessStatusPublishing, nil)
+	enabled := public(portal.PublicAccessStatusEnabled, nil)
+	blocked := public(portal.PublicAccessStatusBlocked, nil)
+	oldEnabled := public(portal.PublicAccessStatusEnabled, func(p *service.PortalSnapshot) { p.Connection.Freshness = "lastKnown" })
+	stoppedPublic := public(portal.PublicAccessStatusOff, func(p *service.PortalSnapshot) { p.DesiredState = portal.DesiredStateStopped })
+	signIn := public(portal.PublicAccessStatusPublishing, func(p *service.PortalSnapshot) { p.Connection.State = portal.StateAuthenticating })
+	publicFailed := public(portal.PublicAccessStatusOff, func(p *service.PortalSnapshot) { p.Problem = service.ProblemStartFailed })
+	stuckPublic := private(portal.PublicAccessStatusEnabled)
+	stuckPublic.Problem = service.ProblemCloseFailed
+	noConnection := with(func(p *service.PortalSnapshot) { p.Connection = nil })
 	unavailable := snapshot(8, connecting)
 	unavailable.Service.Runtime = "unavailable"
 
@@ -455,6 +493,20 @@ func TestWait(t *testing.T) {
 		{"start web", []service.Snapshot{snapshot(8, connecting)}, "disconnected"},
 		{"stop web", []service.Snapshot{snapshot(8, stopping), snapshot(8, stopped)}, ""},
 		{"stop web", []service.Snapshot{snapshot(9, web())}, "superseded"},
+		{"make-public web --yes", []service.Snapshot{snapshot(7, blocked), snapshot(8, publishing), snapshot(8, oldEnabled), snapshot(9, enabled)}, ""},
+		{"make-public web --yes", []service.Snapshot{snapshot(8, publishing), snapshot(8, blocked)}, "blocked"},
+		{"make-public web --yes", []service.Snapshot{snapshot(8, stoppedPublic)}, "stopped"},
+		{"make-public web --yes", []service.Snapshot{snapshot(8, signIn)}, "authenticating"},
+		{"make-public web --yes", []service.Snapshot{snapshot(8, publicFailed)}, "startFailed"},
+		{"make-public web --yes", []service.Snapshot{snapshot(9, private(portal.PublicAccessStatusOff))}, "superseded"},
+		{"retry-public web", []service.Snapshot{snapshot(8, publishing), snapshot(8, enabled)}, ""},
+		{"retry-public web", []service.Snapshot{snapshot(8, blocked)}, "blocked"},
+		{"retry-public web", []service.Snapshot{snapshot(9, removing)}, "pendingRemoval"},
+		{"make-private web", []service.Snapshot{snapshot(7, private(portal.PublicAccessStatusOff)), snapshot(8, private(portal.PublicAccessStatusEnabled)), snapshot(8, private(portal.PublicAccessStatusOff))}, ""},
+		{"make-private web", []service.Snapshot{snapshot(8, private(portal.PublicAccessStatusEnabled))}, "disconnected"},
+		{"make-private web", []service.Snapshot{snapshot(8, noConnection)}, ""},
+		{"make-private web", []service.Snapshot{snapshot(8, stuckPublic)}, "closeFailed"},
+		{"make-private web", []service.Snapshot{snapshot(9, enabled)}, "superseded"},
 		{"edit web 8080", []service.Snapshot{snapshot(8, moved)}, ""},
 		{"edit web 8080", []service.Snapshot{snapshot(9, web())}, "superseded"},
 		{"remove web --yes", []service.Snapshot{snapshot(8, removing), snapshot(9)}, ""},
@@ -470,6 +522,34 @@ func TestWait(t *testing.T) {
 		if got.code != code || !strings.Contains(got.stdout, want) || !strings.Contains(got.stdout, `"receipt":`) {
 			t.Errorf("%s (%s): %+v", tc.args, tc.reason, got)
 		}
+	}
+}
+
+func TestBlockedGuidance(t *testing.T) {
+	p := web()
+	p.PublicAccess, p.Connection.PublicAccessStatus = portal.PublicAccessModePublic, portal.PublicAccessStatusBlocked
+	f := &fake{snap: snapshot(8, p), updates: []service.Snapshot{snapshot(8, p)}}
+	guidance := func(text string) bool {
+		for _, want := range []string{"allow Funnel for this device", "MagicDNS and HTTPS certificates must be on", "retry-public"} {
+			if !strings.Contains(text, want) {
+				return false
+			}
+		}
+		return true
+	}
+	got := cli(f, "status", "web")
+	if got.code != exitOK || !guidance(got.stdout) || !strings.Contains(got.stdout, "public\n") || !strings.Contains(got.stdout, "blocked\n") {
+		t.Errorf("status: %+v", got)
+	}
+	if got := cli(f, "retry-public", "web", "--wait"); got.code != exitUnsatisfied || !guidance(got.stderr) {
+		t.Errorf("wait: %+v", got)
+	}
+	if got := cli(f, "status", "web", "--json"); !strings.Contains(got.stdout, `"publicAccessStatus":"blocked"`) || strings.Contains(got.stdout+got.stderr, "administrator") {
+		t.Errorf("JSON: %+v", got)
+	}
+	p.Connection.PublicAccessStatus = portal.PublicAccessStatusEnabled
+	if got := cli(&fake{snap: snapshot(8, p)}, "status", "web"); !strings.Contains(got.stdout, "enabled\n") || strings.Contains(got.stdout, "administrator") {
+		t.Errorf("enabled status: %+v", got)
 	}
 }
 

@@ -153,6 +153,27 @@ func (r *fakeRuntime) status(id string, state portal.State) {
 	emit(portal.Event{PortalID: id, Status: &portal.StatusEvent{State: state}})
 }
 
+func (r *fakeRuntime) publicStatus(id string, attempt uint64, status portal.PublicAccessStatus) {
+	r.mu.Lock()
+	emit := r.emit
+	r.mu.Unlock()
+	emit(portal.Event{PortalID: id, PublicAccessAttempt: attempt, Status: &portal.StatusEvent{State: portal.StateOnline, PublicAccessStatus: status}})
+}
+
+// publicAttempt is the attempt the last Reconcile asked for while Enabled.
+func (r *fakeRuntime) publicAttempt(id string) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.reconciles) > 0 {
+		for _, c := range r.reconciles[len(r.reconciles)-1] {
+			if c.ID == id && c.DesiredState == portal.DesiredStateEnabled {
+				return c.PublicAccessAttempt
+			}
+		}
+	}
+	return 0
+}
+
 func (r *fakeRuntime) url(id, attempt, rawURL string) {
 	r.mu.Lock()
 	emit := r.emit

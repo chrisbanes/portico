@@ -24,6 +24,8 @@
 
 - Add Remote Apps as Portal Destinations over explicit HTTP or HTTPS through
   the Mac's normal network, with system-trusted HTTPS certificates.
+- Add Public Access for Local Apps through Tailscale Funnel, off by default and
+  confirmed for each Portal.
 - Harden crash recovery, state migrations, redaction, and destructive path
   validation.
 - Complete accessibility, keyboard navigation, VoiceOver, localization
@@ -41,5 +43,5 @@
   architecture in advance.
 - Consider automatic updates, optional tagged-node provisioning, and narrower
   delegated cleanup credentials only as separately designed features.
-- Keep Funnel, Tailscale Services, raw forwarding, and multi-tailnet
-  installations outside 1.0 unless product scope is explicitly reopened.
+- Keep Tailscale Services, raw forwarding, and multi-tailnet installations
+  outside 1.0 unless product scope is explicitly reopened.
