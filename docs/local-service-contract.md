@@ -119,7 +119,7 @@ An example mutation is:
 | `createPortal` | Name, destination, `publicAccess`; receipt including allocated UUID | Logging choice made; valid input; `publicAccess` is `private`, and `public` is `invalidRequest` (`publicAccess`) |
 | `setDesiredState` | Portal UUID, `enabled`/`stopped`; receipt | Active record only; idempotent desired intent |
 | `setDestination` | Portal UUID, tagged destination; receipt | Immutable UUID/name; reject Remote App when stored mode is public |
-| `setPublicAccess` | Portal UUID, `publicAccess`: `private`/`public`, `confirmed`; receipt | Active Local App Portal, Enabled or Stopped; `public` needs `confirmed:true`; a Remote App is `notAvailable` (`publicAccess`) |
+| `setPublicAccess` | Portal UUID, `publicAccess`: `private`/`public`, `confirmed`; receipt | Active record, Enabled or Stopped; `public` needs `confirmed:true` and a Local App, and on a Remote App is `notAvailable` (`publicAccess`) |
 | `retryPublicAccess` | Portal UUID; receipt | Active Enabled public Portal currently reported `blocked`, with a running runtime |
 | `setLaunchAtLoginOffer` | `state`: `presented`/`accepted`/`declined`; receipt | Service-owned durable offer history, macOS production service capability only; native UI registration remains client-owned |
 | `setOperationalLogging` | `enabled`/`disabled`; receipt | Commit preference before safely reconfiguring runtime |
@@ -170,9 +170,10 @@ tailnet traffic continues and the node, UUID, Assigned Name and URL stay.
 
 - `setPublicAccess` checks in this order: an unknown mode is `invalidRequest`
   (`publicAccess`); `public` without `confirmed:true` is `confirmationRequired`;
-  then the Portal must be active; then its destination must be a Local App. The
-  saved mode again is a recorded no-op. `private` ignores `confirmed`. A Stopped
-  Portal may be switched; the mode applies when it starts.
+  then the Portal must be active; then, for `public` only, its destination must
+  be a Local App. The saved mode again is a recorded no-op, so `private` on a
+  Remote App is one. `private` ignores `confirmed`. A Stopped Portal may be
+  switched; the mode applies when it starts.
 - The connection's `publicAccessStatus` is `off` (saved private, or not
   running), `publishing` (saved public, no outcome yet), `enabled` (the public
   listener is configured, which is not a claim that the internet can reach it) or
