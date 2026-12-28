@@ -458,6 +458,10 @@ func (r *Runtime) reconcilePortal(
 			return OutcomeStartFailed
 		}
 		phase, previous, _ := portal.snapshot()
+		if run := portal.runContext; run != nil && run.Err() != nil {
+			// A stop that timed out ended the run, so nothing here still works.
+			phase = portalFailed
+		}
 		if phase == portalRunning && previous.Name == config.Name {
 			private := config.PublicAccess == PublicAccessModePrivate
 			if private {
@@ -480,7 +484,8 @@ func (r *Runtime) reconcilePortal(
 			}
 			run := portal.runContext
 			var events []Event
-			if previous.PublicAccess != config.PublicAccess || previous.PublicAccessAttempt != config.PublicAccessAttempt {
+			if previous.PublicAccess != config.PublicAccess || previous.PublicAccessAttempt != config.PublicAccessAttempt ||
+				portal.publicStatus == PublicAccessStatusPublishing {
 				wait, stopWait := context.WithCancel(ctx)
 				stopAfter := context.AfterFunc(run, stopWait)
 				events = portal.statusEvents(wait, run)
@@ -492,7 +497,7 @@ func (r *Runtime) reconcilePortal(
 			for _, event := range events {
 				portal.emitWatchEvent(run, event)
 			}
-			if err != nil || phase != portalRunning || ctx.Err() != nil {
+			if err != nil || phase != portalRunning || run.Err() != nil || ctx.Err() != nil {
 				return OutcomeStartFailed
 			}
 			return OutcomeConverged
@@ -811,7 +816,11 @@ func (r *portalRuntime) start(ctx, lifetime context.Context, config Config, node
 			return r.startupFailure(err)
 		}
 	}
-	if err := r.syncPublicLocked(waitContext, watchContext, status.FunnelPermitted, &mapped); err != nil {
+	err = r.syncPublicLocked(waitContext, watchContext, status.FunnelPermitted, &mapped)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
 		return r.startupFailure(err)
 	}
 	r.mu.Lock()
@@ -920,8 +929,11 @@ func (r *portalRuntime) updatePublicAccessLocked(config Config) {
 
 // syncPublicLocked converges the public server on the saved mode and the
 // node's current status, and records the outcome in mapped. Permission is
-// judged only while Online, since a disconnected node can lack it briefly. An
-// error means that the public server did not close.
+// judged only while Online, since a disconnected node can lack it briefly.
+//
+// An attempt that ctx or run interrupted has no outcome: a publish stays
+// Publishing for the next sync. An error means that the public server did not
+// close, or that run ended, which leaves it to closeHeld.
 func (r *portalRuntime) syncPublicLocked(ctx, run context.Context, permitted bool, mapped *StatusEvent) error {
 	online := mapped.State == StateOnline
 	if r.public != nil && online {
@@ -937,13 +949,14 @@ func (r *portalRuntime) syncPublicLocked(ctx, run context.Context, permitted boo
 		}
 	}
 	if r.publicStatus == PublicAccessStatusPublishing && online && mapped.PortalURL != "" {
-		r.publicStatus = PublicAccessStatusBlocked
 		if permitted && r.publishLocked(ctx, run) {
 			r.publicStatus, r.publicURL = PublicAccessStatusEnabled, mapped.PortalURL
+		} else if ctx.Err() == nil {
+			r.publicStatus = PublicAccessStatusBlocked
 		}
 	}
 	mapped.PublicAccessStatus = r.publicStatus
-	return nil
+	return run.Err()
 }
 
 // publishLocked opens the public server and reports whether it serves. The
@@ -1244,6 +1257,9 @@ func (r *portalRuntime) statusEvents(ctx, run context.Context) []Event {
 		}
 	}
 	if err := r.syncPublicLocked(ctx, run, status.FunnelPermitted, &mapped); err != nil {
+		if run.Err() != nil {
+			return nil
+		}
 		event, recorded := r.recordFailure()
 		if !recorded {
 			return nil

@@ -457,6 +457,8 @@ func (p *proxyServer) stop() {
 }
 
 func (p *proxyServer) close(ctx context.Context) error {
+	// Before any wait, so that no return leaves the server forwarding.
+	p.stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -468,7 +470,6 @@ func (p *proxyServer) close(ctx context.Context) error {
 			p.closeGate <- struct{}{}
 		}
 	}()
-	p.stop()
 	listenerDone := make(chan error, 1)
 	go func() {
 		listenerDone <- p.listener.Close()
@@ -490,22 +491,22 @@ func (p *proxyServer) close(ctx context.Context) error {
 	if listenerErr != nil {
 		return listenerErr
 	}
-	shutdownDone := make(chan struct{})
-	go func() {
-		if !p.abrupt {
-			_ = p.server.Shutdown(ctx)
-		}
-		close(shutdownDone)
-	}()
-	select {
-	case <-shutdownDone:
-	case <-ctx.Done():
-		releaseGate = false
+	if !p.abrupt {
+		shutdownDone := make(chan struct{})
 		go func() {
-			<-shutdownDone
-			p.closeGate <- struct{}{}
+			_ = p.server.Shutdown(ctx)
+			close(shutdownDone)
 		}()
-		return ctx.Err()
+		select {
+		case <-shutdownDone:
+		case <-ctx.Done():
+			releaseGate = false
+			go func() {
+				<-shutdownDone
+				p.closeGate <- struct{}{}
+			}()
+			return ctx.Err()
+		}
 	}
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- p.server.Close() }()

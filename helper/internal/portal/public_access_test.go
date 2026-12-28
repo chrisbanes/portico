@@ -573,3 +573,192 @@ func TestProxiesDropTailscaleHeadersAndReportTheFunnelSource(t *testing.T) {
 		})
 	}
 }
+
+// reconcileWithin reconciles config with its own deadline, for passes that
+// overlap or that the caller gives up on.
+func (p *publicPortal) reconcileWithin(timeout time.Duration, config Config) ReconcileOutcome {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	entries, err := p.runtime.Reconcile(ctx, []Config{config}, p.emit)
+	if err != nil || len(entries) != 1 {
+		p.t.Errorf("Reconcile = (%+v, %v)", entries, err)
+		return ""
+	}
+	return entries[0].Outcome
+}
+
+func (p *publicPortal) eventsSince(index int) []Event {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]Event(nil), p.events[index:]...)
+}
+
+func TestStopDuringAPublicCloseReportsOnlyTheStop(t *testing.T) {
+	for name, test := range map[string]struct {
+		status   Status
+		closeErr error
+		want     ReconcileOutcome
+	}{
+		"withdrawal, clean close":   {funnelStatus("hermes", false), nil, OutcomeConverged},
+		"withdrawal, failing close": {funnelStatus("hermes", false), errors.New("serve config is not writable"), OutcomeCloseFailed},
+		"rename, clean close":       {funnelStatus("hermes-1", true), nil, OutcomeConverged},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPublicPortal(t, appHandler, PublicAccessModePublic)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			p.closeErr = func() error {
+				once.Do(func() { close(entered) })
+				<-release
+				return test.closeErr
+			}
+			p.mustConverge(PublicAccessStatusEnabled)
+			seen := len(p.eventsSince(0))
+			p.notify(test.status)
+			<-entered
+
+			stop := p.config
+			stop.DesiredState = DesiredStateStopped
+			outcome := make(chan ReconcileOutcome, 1)
+			go func() { outcome <- p.reconcileWithin(5*time.Second, stop) }()
+			// Stop holds the gate once the watcher has given up on the close.
+			portal := p.runtime.portal(testPortalID)
+			for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+				if phase, _, _ := portal.snapshot(); phase == portalClosing {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("Stop did not take over the close")
+				}
+			}
+			close(release)
+			if got := <-outcome; got != test.want {
+				t.Fatalf("Stop = %q, want %q", got, test.want)
+			}
+			if events := p.eventsSince(seen); len(events) != 0 {
+				t.Fatalf("the interrupted close was reported as %+v", events[0].Status)
+			}
+		})
+	}
+}
+
+func TestFailedWithdrawalCloseFailsALivePortal(t *testing.T) {
+	p := newPublicPortal(t, appHandler, PublicAccessModePublic)
+	p.closeErr = func() error { return errors.New("serve config is not writable") }
+	p.mustConverge(PublicAccessStatusEnabled)
+	p.notify(funnelStatus("hermes", false))
+	p.waitFor("the failure", func(e Event) bool { return e.Status.State == StateError })
+}
+
+func TestStopDuringAPublishFailsTheStart(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		for name, end := range map[string]func(*publicPortal) error{
+			"stop": func(p *publicPortal) error {
+				stop := p.config
+				stop.DesiredState = DesiredStateStopped
+				if outcome := p.reconcileWithin(5*time.Second, stop); outcome != OutcomeConverged {
+					return errors.New("Stop = " + string(outcome))
+				}
+				return nil
+			},
+			"close": func(p *publicPortal) error { return p.runtime.Close(context.Background()) },
+		} {
+			t.Run(name+map[bool]string{false: " at start", true: " while running"}[running], func(t *testing.T) {
+				p := newPublicPortal(t, appHandler, PublicAccessModePrivate)
+				entered := make(chan struct{})
+				p.node.listenFunnel = func(ctx context.Context) (net.Listener, error) {
+					close(entered)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				if running {
+					p.mustConverge(PublicAccessStatusOff)
+				}
+				seen := len(p.eventsSince(0))
+				p.config.PublicAccess, p.config.PublicAccessAttempt = PublicAccessModePublic, 1
+				outcome := make(chan ReconcileOutcome, 1)
+				go func() { outcome <- p.reconcileWithin(5*time.Second, p.config) }()
+				<-entered
+				if err := end(p); err != nil {
+					t.Fatal(err)
+				}
+				if got := <-outcome; got != OutcomeStartFailed {
+					t.Fatalf("the interrupted publish = %q, want startFailed", got)
+				}
+				for _, event := range p.eventsSince(seen) {
+					if event.Status.State != StateError {
+						t.Fatalf("the interrupted publish was reported as %+v", event.Status)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPublishOutlastingItsCallerIsNotBlocked(t *testing.T) {
+	p := newPublicPortal(t, appHandler, PublicAccessModePrivate)
+	p.mustConverge(PublicAccessStatusOff)
+	p.node.mu.Lock()
+	p.node.listenFunnel = func(ctx context.Context) (net.Listener, error) { <-ctx.Done(); return nil, ctx.Err() }
+	p.node.mu.Unlock()
+	p.config.PublicAccess, p.config.PublicAccessAttempt = PublicAccessModePublic, 1
+	if outcome := p.reconcileWithin(50*time.Millisecond, p.config); outcome != OutcomeStartFailed {
+		t.Fatalf("outcome = %q, want startFailed", outcome)
+	}
+	if got := p.last().Status; got.State != StateOnline || got.PublicAccessStatus != PublicAccessStatusPublishing {
+		t.Fatalf("status = %+v, want online and publishing", got)
+	}
+	p.assertServes(p.privateURL)
+
+	// The attempt has no outcome yet, so the next pass finishes it.
+	p.node.mu.Lock()
+	p.node.listenFunnel = p.openFunnel
+	p.node.mu.Unlock()
+	p.mustConverge(PublicAccessStatusEnabled)
+	p.assertServes(p.publicURL())
+}
+
+func TestTimedOutStopForwardsNothingAndStartsAgain(t *testing.T) {
+	var requests atomic.Int32
+	p := newPublicPortal(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }), PublicAccessModePublic)
+	p.mustConverge(PublicAccessStatusEnabled)
+	portal := p.runtime.portal(testPortalID)
+	if err := portal.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	stop := p.config
+	stop.DesiredState = DesiredStateStopped
+	if outcome := p.reconcileWithin(50*time.Millisecond, stop); outcome != OutcomeCloseFailed {
+		t.Fatalf("Stop = %q, want closeFailed", outcome)
+	}
+	_, _ = get(p.publicURL())
+	if requests.Load() != 0 {
+		t.Fatal("a public request reached the app after closeFailed")
+	}
+	portal.release()
+	p.mustConverge(PublicAccessStatusEnabled)
+	if p.nodes.Load() != 2 {
+		t.Fatal("a Portal whose run had ended was reported as running")
+	}
+}
+
+func TestProxyCloseStopsForwardingBeforeItWaits(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := startProxyServer(context.Background(), listener, appHandler, nil)
+	<-server.closeGate // another close is in progress
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := server.close(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("close = %v, want canceled", err)
+	}
+	if body, _ := get("http://" + listener.Addr().String()); body == "app" {
+		t.Fatal("the proxy still forwards after close returned")
+	}
+	server.closeGate <- struct{}{}
+	if err := server.close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
