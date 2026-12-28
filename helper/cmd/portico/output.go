@@ -173,6 +173,15 @@ func (s *session) printStatus(p service.PortalSnapshot) {
 	row("State", state(p))
 	row("Destination", destination(p.Destination))
 	row("Public access", string(p.PublicAccess))
+	blocked := false
+	if c := p.Connection; c != nil {
+		status := string(c.PublicAccessStatus)
+		if c.Freshness != "current" && c.PublicAccessStatus != portal.PublicAccessStatusOff && status != "" {
+			status += " (last known)"
+		}
+		row("Public status", status)
+		blocked = c.PublicAccessStatus == portal.PublicAccessStatusBlocked
+	}
 	row("Reachability", string(p.Reachability))
 	row("URL", portalURL(p))
 	if p.Connection != nil {
@@ -182,7 +191,14 @@ func (s *session) printStatus(p service.PortalSnapshot) {
 		row("Tailnet device", *p.RemovalAssignedName)
 	}
 	w.Flush()
+	if blocked {
+		fmt.Fprintln(s.stdout, blockedGuidance)
+	}
 }
+
+// blockedGuidance is fixed text: the service does not say why Funnel refused.
+const blockedGuidance = "The Portal is not public; it still serves your tailnet. An administrator must allow Funnel for this device, " +
+	"and MagicDNS and HTTPS certificates must be on in the tailnet. Then run: portico retry-public"
 
 func (s *session) printURL(p service.PortalSnapshot) *failure {
 	u := portalURL(p)
@@ -231,5 +247,8 @@ func (s *session) printReceipt(r management.Receipt, wait *waitResult) {
 		fmt.Fprintln(s.stderr, "portico: stopped waiting; the request stays accepted")
 	default:
 		fmt.Fprintln(s.stderr, "portico: accepted, but not done: "+wait.Reason)
+		if wait.Reason == reasonBlocked {
+			fmt.Fprintln(s.stderr, blockedGuidance)
+		}
 	}
 }

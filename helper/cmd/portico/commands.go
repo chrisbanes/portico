@@ -143,17 +143,18 @@ func (s *session) diagnostics(ctx context.Context, portalID string) *failure {
 	return nil
 }
 
-// confirm guards removal: a terminal answers a prompt, anything else --yes.
-func (s *session) confirm(ctx context.Context, p service.PortalSnapshot) *failure {
-	fmt.Fprintln(s.stderr, "Removing a Portal deletes only local state. Its Tailscale device may remain in your tailnet.")
+// confirm guards an action behind notice: a terminal answers a prompt, anything
+// else --yes.
+func (s *session) confirm(ctx context.Context, p service.PortalSnapshot, notice, action string) *failure {
+	fmt.Fprintln(s.stderr, notice)
 	if s.o.yes {
 		return nil
 	}
-	refused := &failure{exit: exitConfirm, message: "removal needs confirmation; pass --yes", wire: wireError{Code: string(service.CodeConfirmationRequired), PortalID: p.ID}}
+	refused := &failure{exit: exitConfirm, message: s.o.command + " needs confirmation; pass --yes", wire: wireError{Code: string(service.CodeConfirmationRequired), PortalID: p.ID}}
 	if !s.terminal || s.o.json {
 		return refused
 	}
-	fmt.Fprintf(s.stderr, "Remove %s (%s)? Type yes: ", p.Name, p.ID)
+	fmt.Fprintf(s.stderr, "%s %s (%s)? Type yes: ", action, p.Name, p.ID)
 	answer := make(chan string, 1)
 	go func() {
 		line, _ := bufio.NewReader(s.stdin).ReadString('\n')
@@ -164,12 +165,17 @@ func (s *session) confirm(ctx context.Context, p service.PortalSnapshot) *failur
 		if line == "yes" {
 			return nil
 		}
-		refused.message = "removal declined"
+		refused.message = s.o.command + " declined"
 		return refused
 	case <-ctx.Done():
 		return &failure{exit: exitInterrupted}
 	}
 }
+
+const (
+	removalNotice = "Removing a Portal deletes only local state. Its Tailscale device may remain in your tailnet."
+	publicNotice  = "Anyone on the internet who has the URL can use a public Portal. Your tailnet policy does not protect public traffic, so the Local App needs its own security."
+)
 
 // mutate sends one intent against the revision p was read at. A conflict is
 // reported, never retried: the user decides against fresh state.
@@ -184,13 +190,22 @@ func (s *session) mutate(ctx context.Context, revision uint64, p service.PortalS
 	case "edit":
 		method, params = "setDestination", service.SetDestinationParams{PortalID: p.ID, Destination: s.o.destinationInput}
 	case "remove":
-		if failed := s.confirm(ctx, p); failed != nil {
+		if failed := s.confirm(ctx, p, removalNotice, "Remove"); failed != nil {
 			return failed
 		}
 		method, params = "removePortal", service.RemovePortalParams{PortalID: p.ID, Confirmed: true}
 		if p.Lifecycle == installation.LifecyclePendingRemoval && p.Availability[service.OpRetryRemoval].Available {
 			method, params = "retryRemoval", service.RetryRemovalParams{PortalID: p.ID}
 		}
+	case "make-public":
+		if failed := s.confirm(ctx, p, publicNotice, "Make public"); failed != nil {
+			return failed
+		}
+		method, params = "setPublicAccess", service.SetPublicAccessParams{PortalID: p.ID, PublicAccess: portal.PublicAccessModePublic, Confirmed: true}
+	case "make-private":
+		method, params = "setPublicAccess", service.SetPublicAccessParams{PortalID: p.ID, PublicAccess: portal.PublicAccessModePrivate}
+	case "retry-public":
+		method, params = "retryPublicAccess", service.RetryPublicAccessParams{PortalID: p.ID}
 	}
 	receipt, failed := s.send(ctx, method, &management.Mutation{RequestID: newRequestID(), IssuedAt: time.Now().UTC(), ExpectedRevision: revision}, params)
 	if failed != nil {
@@ -256,7 +271,10 @@ type waitResult struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-const reasonDetached = "detached"
+const (
+	reasonDetached = "detached"
+	reasonBlocked  = "blocked"
+)
 
 // lost is why a wait ends when the connection does.
 func lost(ctx context.Context) waitResult {
@@ -337,6 +355,35 @@ func (s *session) settled(snap service.Snapshot, portalID string) (bool, string)
 			return true, ""
 		}
 		failed = p.Problem == service.ProblemCloseFailed
+	case "make-public", "retry-public":
+		switch {
+		case !active:
+			return false, string(p.Lifecycle)
+		case p.PublicAccess != portal.PublicAccessModePublic:
+			return false, "superseded"
+		case p.DesiredState != portal.DesiredStateEnabled:
+			return false, "stopped"
+		case p.Problem == service.ProblemStartFailed:
+			failed = true
+		case p.Connection == nil || p.Connection.Freshness != "current":
+		case p.Connection.PublicAccessStatus == portal.PublicAccessStatusEnabled:
+			return true, ""
+		case p.Connection.PublicAccessStatus == portal.PublicAccessStatusBlocked:
+			return false, reasonBlocked
+		case p.Connection.State == portal.StateError, p.Connection.State == portal.StateAwaitingApproval, p.Connection.State == portal.StateAuthenticating:
+			return false, string(p.Connection.State)
+		}
+	case "make-private":
+		switch {
+		case !active:
+			return false, string(p.Lifecycle)
+		case p.PublicAccess != portal.PublicAccessModePrivate:
+			return false, "superseded"
+		case p.Problem == service.ProblemCloseFailed:
+			failed = true
+		case p.Connection == nil || p.Connection.PublicAccessStatus == portal.PublicAccessStatusOff:
+			return true, ""
+		}
 	case "edit":
 		if !active || p.Destination != s.o.destinationInput {
 			return false, "superseded"

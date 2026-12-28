@@ -38,6 +38,9 @@ commands:
   stop <portal>
   edit <portal> <port | http(s)://host:port>
   remove <portal>
+  make-public <portal>
+  make-private <portal>
+  retry-public <portal>
   logging [enabled|disabled]
   discover
   create <name> <port | http(s)://host:port>
@@ -53,9 +56,11 @@ flags:
   --json          print one JSON document
   --wait          start, stop, remove: wait for the runtime to follow
                   edit: confirm only the saved destination
+                  make-public, retry-public: wait for the public listener
+                  make-private: wait until the public listener is closed
                   create, login: follow sign-in until the Portal is online
   --no-browser    login, create --wait: do not open the sign-in page
-  --yes           remove: do not ask for confirmation
+  --yes           remove, make-public: do not ask for confirmation
   --variant       production (default), dev or test
   --runtime-dir   test variant only: absolute directory of the management endpoint
 `
@@ -171,10 +176,11 @@ type options struct {
 var argCounts = map[string][2]int{
 	"list": {0, 0}, "status": {1, 1}, "url": {1, 1}, "diagnostics": {0, 1},
 	"start": {1, 1}, "stop": {1, 1}, "edit": {2, 2}, "remove": {1, 1},
+	"make-public": {1, 1}, "make-private": {1, 1}, "retry-public": {1, 1},
 	"logging": {0, 1}, "discover": {0, 0}, "create": {2, 2}, "login": {1, 1},
 }
 
-var waitable = []string{"start", "stop", "edit", "remove", "create", "login"}
+var waitable = []string{"start", "stop", "edit", "remove", "create", "login", "make-public", "make-private", "retry-public"}
 
 // parse accepts flags before, between and after the positional arguments.
 func parse(args []string) (options, error) {
@@ -210,8 +216,8 @@ func parse(args []string) (options, error) {
 		return o, errors.New("wrong number of arguments for " + o.command)
 	case o.wait && !slices.Contains(waitable, o.command):
 		return o, errors.New("--wait does not apply to " + o.command)
-	case o.yes && o.command != "remove":
-		return o, errors.New("--yes applies only to remove")
+	case o.yes && o.command != "remove" && o.command != "make-public":
+		return o, errors.New("--yes applies only to remove and make-public")
 	case o.noBrowser && o.command != "login" && !(o.command == "create" && o.wait):
 		return o, errors.New("--no-browser applies only to login and create --wait")
 	case o.command == "logging" && len(o.args) == 1 &&
