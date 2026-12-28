@@ -2768,6 +2768,8 @@ type fakeNode struct {
 	observeClose              func()
 	closeEntered              chan struct{}
 	releaseClose              chan struct{}
+	listenFunnel              func(context.Context) (net.Listener, error)
+	funnelCalls               int
 }
 
 func (n *fakeNode) clone() *fakeNode {
@@ -2849,6 +2851,16 @@ func (n *fakeNode) Listen(network, address string) (net.Listener, error) {
 	}
 	n.listener = newFakeListener()
 	return n.listener, nil
+}
+func (n *fakeNode) ListenFunnel(ctx context.Context) (net.Listener, error) {
+	n.mu.Lock()
+	n.funnelCalls++
+	listen := n.listenFunnel
+	n.mu.Unlock()
+	if listen == nil {
+		return nil, errors.New("Funnel is not available")
+	}
+	return listen(ctx)
 }
 func (n *fakeNode) TLSConfig() *tls.Config { return n.tlsConfig }
 func (n *fakeNode) Close() error {

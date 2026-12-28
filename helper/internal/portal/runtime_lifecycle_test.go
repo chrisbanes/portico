@@ -158,6 +158,9 @@ func (*lifecycleNode) StartLoginInteractive(context.Context) error { return nil 
 func (*lifecycleNode) Listen(string, string) (net.Listener, error) {
 	return nil, nil
 }
+func (*lifecycleNode) ListenFunnel(context.Context) (net.Listener, error) {
+	return nil, errors.New("Funnel is not available")
+}
 func (*lifecycleNode) TLSConfig() *tls.Config { return nil }
 func (*lifecycleNode) Close() error           { return nil }
 

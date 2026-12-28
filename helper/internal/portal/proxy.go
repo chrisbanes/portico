@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tailscale.com/ipn"
 )
 
 const (
@@ -43,6 +45,7 @@ func newLoopbackProxyWithTransport(port int, transport http.RoundTripper) (http.
 			request.SetURL(target)
 			request.SetXForwarded()
 			request.Out.Header.Set("X-Forwarded-Proto", "https")
+			dropTailscaleHeaders(request.Out.Header)
 		},
 		FlushInterval: -1,
 		ErrorLog:      log.New(io.Discard, "", 0),
@@ -51,6 +54,40 @@ func newLoopbackProxyWithTransport(port int, transport http.RoundTripper) (http.
 		http.Error(writer, http.StatusText(http.StatusBadGateway), http.StatusBadGateway)
 	}
 	return proxy, nil
+}
+
+// dropTailscaleHeaders removes inbound identity headers. Apps trust them when
+// Tailscale Serve sets them, but Portico never does, so a client sent them. An
+// underscore counts as a hyphen because CGI-style servers cannot tell them apart.
+func dropTailscaleHeaders(header http.Header) {
+	for name := range header {
+		if strings.HasPrefix(strings.ReplaceAll(strings.ToLower(name), "_", "-"), "tailscale-") {
+			delete(header, name)
+		}
+	}
+}
+
+type funnelSourceKey struct{}
+
+// funnelConnContext records the internet client of a Funnel connection, whose
+// own remote address is the Tailscale ingress peer.
+func funnelConnContext(ctx context.Context, conn net.Conn) context.Context {
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		conn = tlsConn.NetConn()
+	}
+	if funnel, ok := conn.(*ipn.FunnelConn); ok {
+		return context.WithValue(ctx, funnelSourceKey{}, funnel.Src.String())
+	}
+	return ctx
+}
+
+func withFunnelSource(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if source, ok := request.Context().Value(funnelSourceKey{}).(string); ok {
+			request.RemoteAddr = source
+		}
+		next.ServeHTTP(writer, request)
+	})
 }
 
 func newDestinationProxy(destination Destination) (http.Handler, error) {
@@ -76,6 +113,7 @@ func newRemoteProxy(target *url.URL, transport http.RoundTripper) http.Handler {
 			request.SetURL(target)
 			request.SetXForwarded()
 			request.Out.Header.Set("X-Forwarded-Proto", "https")
+			dropTailscaleHeaders(request.Out.Header)
 			request.Out = request.Out.WithContext(context.WithValue(
 				request.Out.Context(),
 				remoteDialRequestContextKey{},
@@ -352,6 +390,9 @@ type proxyServer struct {
 	serveDone bool
 	serveErr  error
 	onExit    func(error)
+	// abrupt skips the graceful shutdown, so an internet client that stops
+	// reading cannot delay a close. Set it before any close.
+	abrupt bool
 }
 
 func startProxyServer(ctx context.Context, listener net.Listener, handler http.Handler, onExit func(error)) *proxyServer {
@@ -376,7 +417,8 @@ func startProxyServerWithTimeouts(
 	serveContext, cancel := context.WithCancel(ctx)
 	tracked := newTrackedHandler(handler)
 	server := &http.Server{
-		Handler:           tracked,
+		Handler:           withFunnelSource(tracked),
+		ConnContext:       funnelConnContext,
 		ReadHeaderTimeout: timeouts.readHeader,
 		IdleTimeout:       timeouts.idle,
 		BaseContext: func(net.Listener) context.Context {
@@ -397,11 +439,21 @@ func startProxyServerWithTimeouts(
 	go func() {
 		err := server.Serve(listener)
 		proxy.done <- err
-		if proxy.onExit != nil {
+		// Closing the listener on purpose also ends Serve.
+		if proxy.onExit != nil && tracked.accepting() {
 			proxy.onExit(err)
 		}
 	}()
 	return proxy
+}
+
+// stop ends every request and refuses new ones without waiting; close also
+// releases the listener.
+func (p *proxyServer) stop() {
+	p.stopOnce.Do(func() {
+		p.cancel()
+		p.handler.stopAccepting()
+	})
 }
 
 func (p *proxyServer) close(ctx context.Context) error {
@@ -416,10 +468,7 @@ func (p *proxyServer) close(ctx context.Context) error {
 			p.closeGate <- struct{}{}
 		}
 	}()
-	p.stopOnce.Do(func() {
-		p.cancel()
-		p.handler.stopAccepting()
-	})
+	p.stop()
 	listenerDone := make(chan error, 1)
 	go func() {
 		listenerDone <- p.listener.Close()
@@ -443,7 +492,9 @@ func (p *proxyServer) close(ctx context.Context) error {
 	}
 	shutdownDone := make(chan struct{})
 	go func() {
-		_ = p.server.Shutdown(ctx)
+		if !p.abrupt {
+			_ = p.server.Shutdown(ctx)
+		}
 		close(shutdownDone)
 	}()
 	select {
@@ -625,6 +676,12 @@ func (h *trackedHandler) replace(handler http.Handler) {
 	h.generations = append(h.generations, replacement)
 	h.mu.Unlock()
 	previous.retire()
+}
+
+func (h *trackedHandler) accepting() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.isAccepting
 }
 
 func (h *trackedHandler) stopAccepting() {

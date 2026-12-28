@@ -39,6 +39,9 @@ func (n *lifetimeNode) StartLoginInteractive(context.Context) error { return nil
 func (n *lifetimeNode) Listen(string, string) (net.Listener, error) {
 	return nil, errors.New("not listening")
 }
+func (n *lifetimeNode) ListenFunnel(context.Context) (net.Listener, error) {
+	return nil, errors.New("not listening")
+}
 func (n *lifetimeNode) TLSConfig() *tls.Config { return nil }
 func (n *lifetimeNode) Close() error           { return nil }
 
