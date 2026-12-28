@@ -306,7 +306,8 @@ final class PorticoUITests: XCTestCase {
         XCTAssertTrue(focused(app, "selected-public-access-toggle").waitForExistence(timeout: 3), app.debugDescription)
         app.buttons["selected-retry-public-access"].click()
         XCTAssertTrue(waitForValue("Public — Enabled", element: publicAccess, timeout: 3), app.debugDescription)
-        XCTAssertEqual(toggle.label, "Make Private")
+        // XCUITest reports an empty label for this AppKit button; its text is the accessibility title.
+        XCTAssertEqual(toggle.title, "Make Private", "label “\(toggle.label)”")
         toggle.click()
         XCTAssertTrue(waitForValue("Private — Off", element: publicAccess, timeout: 3), app.debugDescription)
 
