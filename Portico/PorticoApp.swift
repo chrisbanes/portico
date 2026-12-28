@@ -481,7 +481,8 @@ private struct SelectedPortalView: View {
     let onFocusRestored: (UUID) -> Void
     let onRemove: () -> Void
     @State private var destinationEdit: PortalDestinationEdit
-    @State private var confirmsMakePublic = false
+    /// The destination the open Make Public warning is about.
+    @State private var publicDestination: PortalDestination?
 
     init(
         controller: PortalController,
@@ -668,25 +669,28 @@ private struct SelectedPortalView: View {
         .navigationTitle(portal.name)
         .onChange(of: portal.destination) { _, destination in
             destinationEdit = PortalDestinationEdit(destination: destination)
-            // The warning was about the app this Portal served then.
-            confirmsMakePublic = false
+            publicDestination = nil
         }
         .onChange(of: portalActions.makePublic) { _, isAvailable in
-            if !isAvailable { confirmsMakePublic = false }
+            if !isAvailable { publicDestination = nil }
         }
         .confirmationDialog(
             "Make Portal “\(portal.name)” public?",
-            isPresented: $confirmsMakePublic,
-            titleVisibility: .visible
-        ) {
+            isPresented: Binding(
+                get: { publicDestination != nil },
+                set: { if !$0 { publicDestination = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: publicDestination
+        ) { destination in
             // Destructive, so Return does not choose it.
             Button("Make Public", role: .destructive) {
-                controller.makePublic(id: portal.id, confirmed: true)
+                controller.makePublic(id: portal.id, confirmedDestination: destination)
             }
             .accessibilityIdentifier("public-access-confirm")
             Button("Cancel", role: .cancel) {}
                 .accessibilityIdentifier("public-access-cancel")
-        } message: {
+        } message: { _ in
             Text(PortalPresentation.publicAccessWarning)
         }
     }
@@ -714,7 +718,7 @@ private struct SelectedPortalView: View {
                     if portal.publicAccess == .public {
                         controller.makePrivate(id: portal.id)
                     } else {
-                        confirmsMakePublic = true
+                        publicDestination = portal.destination
                     }
                 }
                 .accessibilityIdentifier("selected-public-access-toggle")

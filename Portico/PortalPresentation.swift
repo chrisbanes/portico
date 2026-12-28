@@ -36,9 +36,8 @@ struct PortalPresentation {
         tailscaleState = isStale ? "\(state) — Last Known" : state
         switch portal.publicAccess {
         case .private:
-            publicAccessState = portal.isPublicAccessTurningOff
-                ? "Private — Turning off" + (isStale ? " — Last Known" : "")
-                : "Private — Off"
+            publicAccessState = (portal.isPublicAccessTurningOff ? "Private — Turning off" : "Private — Off")
+                + (isStale ? " — Last Known" : "")
         case .public:
             guard let listener = status?.publicAccessStatus else {
                 publicAccessState = "Public — Status unavailable"

@@ -867,8 +867,11 @@ final class PortalController: ObservableObject {
         dispatch(.retryRemoval(portalID: id))
     }
 
-    func makePublic(id: UUID, confirmed: Bool) {
-        guard confirmed, availability(id)?.makePublic == true else { return }
+    /// The user confirmed exposing this one destination, so any other needs a new warning.
+    func makePublic(id: UUID, confirmedDestination: PortalDestination) {
+        guard portals.first(where: { $0.id == id })?.destination == confirmedDestination,
+              availability(id)?.makePublic == true
+        else { return }
         dispatch(.setPublicAccess(portalID: id, publicAccess: .public))
     }
 

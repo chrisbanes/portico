@@ -466,21 +466,33 @@ final class PortalControllerTests: XCTestCase {
 
     func testMakePublicNeedsTheConfirmedWarningAndIsSentOnce() {
         start(.fixture(portals: [first, second]))
-        controller.makePublic(id: first.id, confirmed: false)
         XCTAssertEqual(client.sent, [], "showing or cancelling the warning sends nothing")
 
-        controller.makePublic(id: first.id, confirmed: true)
-        controller.makePublic(id: first.id, confirmed: true)
-        controller.makePublic(id: second.id, confirmed: true)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
+        controller.makePublic(id: second.id, confirmedDestination: second.destination)
         XCTAssertEqual(client.mutations, [.setPublicAccess(portalID: first.id, publicAccess: .public)])
 
         client.accept(revision: 2)
-        controller.makePublic(id: first.id, confirmed: true)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
         XCTAssertEqual(client.sent.count, 1, "accepted, but no snapshot shows it yet")
         let published = ServicePortal.fixture(id: first.id, name: "first", publicAccess: .public, publicAccessStatus: .publishing)
         push(.fixture(sequence: 2, revision: 2, portals: [published, second]))
-        controller.makePublic(id: first.id, confirmed: true)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
         XCTAssertEqual(client.sent.count, 1)
+    }
+
+    func testMakePublicIsRefusedForADestinationTheWarningWasNotAbout() {
+        start(.fixture(portals: [first]))
+        let warnedAbout = first.destination
+        var moved = first
+        moved.destination = .localApp(port: 8081)
+        push(.fixture(sequence: 2, revision: 2, portals: [moved]))
+        controller.makePublic(id: first.id, confirmedDestination: warnedAbout)
+        XCTAssertEqual(client.sent, [])
+
+        controller.makePublic(id: first.id, confirmedDestination: moved.destination)
+        XCTAssertEqual(client.mutations, [.setPublicAccess(portalID: first.id, publicAccess: .public)])
     }
 
     func testMakePublicIsRefusedWhereItCannotApply() {
@@ -490,21 +502,21 @@ final class PortalControllerTests: XCTestCase {
         var unhinted = ServicePortal.fixture(name: "unhinted")
         unhinted.availability = [:]
         start(.fixture(portals: [remote, first]))
-        controller.makePublic(id: remote.id, confirmed: true)
-        controller.makePublic(id: UUID(), confirmed: true)
+        controller.makePublic(id: remote.id, confirmedDestination: remote.destination)
+        controller.makePublic(id: UUID(), confirmedDestination: first.destination)
         var snapshot = ServiceSnapshot.fixture(sequence: 2)
         snapshot.portals = [unhinted, first]
         push(snapshot)
-        controller.makePublic(id: unhinted.id, confirmed: true)
+        controller.makePublic(id: unhinted.id, confirmedDestination: unhinted.destination)
         XCTAssertEqual(client.sent, [])
 
         // An unknown outcome blocks this Portal, and a lost service blocks them all.
         controller.stopPortal(id: first.id)
         client.reply(.uncertain)
-        controller.makePublic(id: first.id, confirmed: true)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
         XCTAssertEqual(client.sent.count, 1)
         client.drop()
-        controller.makePublic(id: first.id, confirmed: true)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
         XCTAssertEqual(client.sent.count, 1)
     }
 
@@ -539,7 +551,7 @@ final class PortalControllerTests: XCTestCase {
     func testPublicAccessFailuresUseFixedText() {
         let blocked = ServicePortal.fixture(name: "blocked", publicAccess: .public, publicAccessStatus: .blocked)
         let actions: [(send: (PortalController) -> Void, failure: String, subject: String)] = [
-            ({ [first] in $0.makePublic(id: first.id, confirmed: true) }, "Public Access could not be changed.", "making Portal “first” public"),
+            ({ [first] in $0.makePublic(id: first.id, confirmedDestination: first.destination) }, "Public Access could not be changed.", "making Portal “first” public"),
             ({ $0.makePrivate(id: blocked.id) }, "Public Access could not be changed.", "making Portal “blocked” private"),
             ({ $0.retryPublicAccess(id: blocked.id) }, "Public Access could not be retried.", "retrying Public Access for Portal “blocked”"),
         ]
@@ -567,9 +579,16 @@ final class PortalControllerTests: XCTestCase {
     }
 
     func testPublicAccessOutcomeIsAnnouncedOncePerChange() {
-        func push(_ sequence: UInt64, _ publicAccess: PortalPublicAccess, _ status: PortalPublicAccessStatus) {
+        func push(
+            _ sequence: UInt64,
+            _ publicAccess: PortalPublicAccess,
+            _ status: PortalPublicAccessStatus,
+            _ freshness: PortalConnection.Freshness = .current
+        ) {
             self.push(.fixture(sequence: sequence, portals: [
-                .fixture(id: first.id, name: "first", publicAccess: publicAccess, publicAccessStatus: status),
+                .fixture(
+                    id: first.id, name: "first", publicAccess: publicAccess, publicAccessStatus: status, freshness: freshness
+                ),
             ]))
         }
         func outcomes() -> [String] { announced.filter { $0.hasPrefix("Public Access") } }
@@ -583,8 +602,11 @@ final class PortalControllerTests: XCTestCase {
         XCTAssertEqual(outcomes(), ["Public Access enabled."])
         push(6, .public, .blocked)
         XCTAssertEqual(outcomes(), ["Public Access enabled.", "Public Access blocked."])
-        push(7, .private, .enabled)
-        push(8, .private, .off)
+        push(7, .public, .enabled, .lastKnown)
+        push(8, .public, .blocked, .lastKnown)
+        XCTAssertEqual(outcomes().count, 2, "remembered facts are not news")
+        push(9, .private, .enabled)
+        push(10, .private, .off)
         XCTAssertEqual(outcomes().count, 2, "closing a public listener is not a new outcome")
     }
 
