@@ -91,6 +91,7 @@ final class PortalController: ObservableObject {
     static let manualRemovalURL = URL(
         string: "https://tailscale.com/docs/features/access-control/device-management/how-to/remove"
     )!
+    static let funnelURL = URL(string: "https://tailscale.com/docs/features/tailscale-funnel")!
     static let recoveryURL = URL(
         string: "https://github.com/chrisbanes/portico/blob/main/docs/service-lifecycle.md#recovery-and-downgrade-macos"
     )!
@@ -389,6 +390,7 @@ final class PortalController: ObservableObject {
         if previous == nil { onFirstSnapshot?(new) }
         onLaunchAtLoginOfferChange?()
         noteFreshPortals(since: previous, isFirstOfConnection: isFirstOfConnection)
+        notePublicAccess(since: previous)
         if isFirstOfConnection { refreshLocalApps() }
     }
 
@@ -421,6 +423,20 @@ final class PortalController: ObservableObject {
             arrivals.forEach { _ in announce(PorticoAnnouncement.text(for: .portalOnline)) }
         }
         if !arrivals.isEmpty || (isFirstOfConnection && !online.isEmpty) { onFreshPortalOnline?() }
+    }
+
+    private func notePublicAccess(since previous: ServiceSnapshot?) {
+        func status(_ portal: ServicePortal) -> PortalPublicAccessStatus? {
+            portal.lifecycle == .active && portal.publicAccess == .public ? portal.connection?.publicAccessStatus : nil
+        }
+        for portal in portals where portal.connection?.freshness == .current {
+            guard let old = previous?.portals.first(where: { $0.id == portal.id }), status(portal) != status(old) else { continue }
+            switch status(portal) {
+            case .enabled: announce(PorticoAnnouncement.text(for: .publicAccessEnabled))
+            case .blocked: announce(PorticoAnnouncement.text(for: .publicAccessBlocked))
+            case .off, .publishing, nil: break
+            }
+        }
     }
 
     /// Facts are stale once this app stops hearing from the service, or when
@@ -566,6 +582,10 @@ final class PortalController: ObservableObject {
             actionMessage = conflict ?? "The Portal could not be saved for removal."
         case .retryRemoval:
             actionMessage = conflict ?? "Portal removal could not be completed. Retry when ready."
+        case .setPublicAccess:
+            actionMessage = conflict ?? "Public Access could not be changed."
+        case .retryPublicAccess:
+            actionMessage = conflict ?? "Public Access could not be retried."
         case let .resumeEnrolment(id):
             authenticationRequests[id] = nil
             actionMessage = conflict ?? "Authentication could not be started."
@@ -705,6 +725,9 @@ final class PortalController: ObservableObject {
         case .setLaunchAtLoginOffer: return "saving the launch at login choice"
         case .setOperationalLogging: return "changing operational-support logging"
         case .removePortal, .retryRemoval: return "removing \(name)"
+        case .setPublicAccess(_, .public): return "making \(name) public"
+        case .setPublicAccess(_, .private): return "making \(name) private"
+        case .retryPublicAccess: return "retrying Public Access for \(name)"
         case .resumeEnrolment: return "authenticating \(name)"
         case .dismissAlert: return "dismissing a warning"
         case .resetTailnet: return "resetting the tailnet"
@@ -844,6 +867,24 @@ final class PortalController: ObservableObject {
         dispatch(.retryRemoval(portalID: id))
     }
 
+    /// The user confirmed exposing this one destination, so any other needs a new warning.
+    func makePublic(id: UUID, confirmedDestination: PortalDestination) {
+        guard portals.first(where: { $0.id == id })?.destination == confirmedDestination,
+              availability(id)?.makePublic == true
+        else { return }
+        dispatch(.setPublicAccess(portalID: id, publicAccess: .public))
+    }
+
+    func makePrivate(id: UUID) {
+        guard availability(id)?.makePrivate == true else { return }
+        dispatch(.setPublicAccess(portalID: id, publicAccess: .private))
+    }
+
+    func retryPublicAccess(id: UUID) {
+        guard availability(id)?.retryPublicAccess == true else { return }
+        dispatch(.retryPublicAccess(portalID: id))
+    }
+
     func dismissRemovalNotice(id: UUID) {
         removalNotices.removeAll { $0.id == id }
     }
@@ -856,7 +897,7 @@ final class PortalController: ObservableObject {
             return
         }
         guard portal.publicAccess != .public || destination.isLocalApp else {
-            actionMessage = "Make this Portal private before choosing a Remote App."
+            actionMessage = PortalPresentation.remoteAppNeedsPrivate
             updateMessage()
             return
         }
@@ -1008,6 +1049,16 @@ final class PortalController: ObservableObject {
 
 extension ServicePortal {
     var localAppPort: UInt16? { destination.localAppPort }
+
+    /// Saved private, but the service has not closed the public listener yet.
+    var isPublicAccessTurningOff: Bool {
+        publicAccess == .private
+            && (connection?.publicAccessStatus == .enabled || connection?.publicAccessStatus == .publishing)
+    }
+
+    var isPublicAccessBlocked: Bool {
+        publicAccess == .public && connection?.publicAccessStatus == .blocked
+    }
 
     var isFreshOnline: Bool {
         lifecycle == .active && connection?.state == .online && connection?.freshness == .current

@@ -67,6 +67,9 @@ enum ManagementMutation: Equatable {
     case createPortal(name: String, destination: PortalDestination, publicAccess: PortalPublicAccess)
     case setDesiredState(portalID: UUID, state: PortalDesiredState)
     case setDestination(portalID: UUID, destination: PortalDestination)
+    /// Encoding `public` always confirms it, so only a confirmed choice may build it.
+    case setPublicAccess(portalID: UUID, publicAccess: PortalPublicAccess)
+    case retryPublicAccess(portalID: UUID)
     case setLaunchAtLoginOffer(LaunchAtLoginOfferState)
     case setOperationalLogging(OperationalLoggingPreference)
     case removePortal(portalID: UUID)
@@ -79,7 +82,7 @@ enum ManagementMutation: Equatable {
     var portalID: UUID? {
         switch self {
         case let .setDesiredState(id, _), let .setDestination(id, _), let .removePortal(id),
-             let .retryRemoval(id), let .resumeEnrolment(id):
+             let .retryRemoval(id), let .resumeEnrolment(id), let .setPublicAccess(id, _), let .retryPublicAccess(id):
             return id
         case .createPortal, .setLaunchAtLoginOffer, .setOperationalLogging, .dismissAlert, .resetTailnet, .retryRuntime:
             return nil
@@ -93,6 +96,7 @@ extension ManagementMutation: Codable {
     private enum Method: String, Codable {
         case createPortal, setDesiredState, setDestination, setLaunchAtLoginOffer, setOperationalLogging
         case removePortal, retryRemoval, resumeEnrolment, dismissAlert, resetTailnet, retryRuntime
+        case setPublicAccess, retryPublicAccess
     }
 
     private struct Params: Codable {
@@ -116,6 +120,14 @@ extension ManagementMutation: Codable {
             return (.setDesiredState, Params(portalID: WireID(id), state: state.rawValue))
         case let .setDestination(id, destination):
             return (.setDestination, Params(destination: destination, portalID: WireID(id)))
+        case let .setPublicAccess(id, publicAccess):
+            return (.setPublicAccess, Params(
+                publicAccess: publicAccess,
+                portalID: WireID(id),
+                confirmed: publicAccess == .public ? true : nil
+            ))
+        case let .retryPublicAccess(id):
+            return (.retryPublicAccess, Params(portalID: WireID(id)))
         case let .setLaunchAtLoginOffer(state):
             return (.setLaunchAtLoginOffer, Params(state: state.rawValue))
         case let .setOperationalLogging(logging):
@@ -165,6 +177,10 @@ extension ManagementMutation: Codable {
             )
         case .setDestination:
             self = .setDestination(portalID: try require(params.portalID).uuid, destination: try require(params.destination))
+        case .setPublicAccess:
+            self = .setPublicAccess(portalID: try require(params.portalID).uuid, publicAccess: try require(params.publicAccess))
+        case .retryPublicAccess:
+            self = .retryPublicAccess(portalID: try require(params.portalID).uuid)
         case .setLaunchAtLoginOffer:
             self = .setLaunchAtLoginOffer(try require(params.state.flatMap(LaunchAtLoginOfferState.init)))
         case .setOperationalLogging:

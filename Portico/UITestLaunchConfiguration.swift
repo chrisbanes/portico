@@ -42,6 +42,7 @@ extension ServicePortal {
         desiredState: PortalDesiredState = .enabled,
         lifecycle: PortalLifecycle = .active,
         state: PortalTailscaleState? = .online,
+        publicAccessStatus: PortalPublicAccessStatus? = .off,
         freshness: PortalConnection.Freshness = .current,
         problem: Problem? = nil,
         removalAssignedName: String? = nil
@@ -56,7 +57,7 @@ extension ServicePortal {
             connection: state.map {
                 PortalConnection(
                     state: $0,
-                    publicAccessStatus: .off,
+                    publicAccessStatus: publicAccessStatus,
                     assignedName: "\(name)-1",
                     magicDNSSuffix: "example.ts.net",
                     portalURL: URL(string: "https://\(name)-1.example.ts.net"),
@@ -84,6 +85,9 @@ extension ServicePortal {
             "stop": hint(active && desiredState == .enabled),
             "setDestination": hint(active),
             "selectRemoteApp": hint(active && publicAccess == .private),
+            "makePublic": hint(active && publicAccess == .private && destination.isLocalApp),
+            "makePrivate": hint(active && publicAccess == .public),
+            "retryPublicAccess": hint(active && desiredState == .enabled && current && isPublicAccessBlocked),
             "removePortal": hint(active),
             "retryRemoval": hint(lifecycle == .pendingRemoval && problem == .removalFailed),
             "copyPortalURL": hint(connection?.portalURL != nil),
@@ -214,6 +218,13 @@ final class UITestManagementClient: ManagementClient {
                 }
             case let .setDestination(_, destination):
                 index.map { snapshot.portals[$0].destination = destination }
+            case let .setPublicAccess(_, publicAccess):
+                index.map {
+                    snapshot.portals[$0].publicAccess = publicAccess
+                    snapshot.portals[$0].connection?.publicAccessStatus = publicAccess == .public ? .blocked : .off
+                }
+            case .retryPublicAccess:
+                index.map { snapshot.portals[$0].connection?.publicAccessStatus = .enabled }
             case .removePortal:
                 index.map {
                     snapshot.portals[$0].lifecycle = .pendingRemoval

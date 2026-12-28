@@ -31,6 +31,9 @@ final class PendingRequestStoreTests: XCTestCase {
             .setLaunchAtLoginOffer(.accepted), .setOperationalLogging(.disabled), .removePortal(portalID: UUID()),
             .retryRemoval(portalID: UUID()), .resumeEnrolment(portalID: UUID()), .dismissAlert(alertID: UUID()),
             .resetTailnet, .retryRuntime,
+            .setPublicAccess(portalID: UUID(), publicAccess: .public),
+            .setPublicAccess(portalID: UUID(), publicAccess: .private),
+            .retryPublicAccess(portalID: UUID()),
         ]
         let requests = mutations.map { PendingRequest(expectedRevision: 7, mutation: $0) }
         try PendingRequestStore(directory: directory).save(requests)

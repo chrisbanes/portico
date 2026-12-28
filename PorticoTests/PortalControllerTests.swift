@@ -462,6 +462,154 @@ final class PortalControllerTests: XCTestCase {
         XCTAssertEqual(client.sent.count, 2)
     }
 
+    // MARK: Public Access
+
+    func testMakePublicNeedsTheConfirmedWarningAndIsSentOnce() {
+        start(.fixture(portals: [first, second]))
+        XCTAssertEqual(client.sent, [], "showing or cancelling the warning sends nothing")
+
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
+        controller.makePublic(id: second.id, confirmedDestination: second.destination)
+        XCTAssertEqual(client.mutations, [.setPublicAccess(portalID: first.id, publicAccess: .public)])
+
+        client.accept(revision: 2)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
+        XCTAssertEqual(client.sent.count, 1, "accepted, but no snapshot shows it yet")
+        let published = ServicePortal.fixture(id: first.id, name: "first", publicAccess: .public, publicAccessStatus: .publishing)
+        push(.fixture(sequence: 2, revision: 2, portals: [published, second]))
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
+        XCTAssertEqual(client.sent.count, 1)
+    }
+
+    func testMakePublicIsRefusedForADestinationTheWarningWasNotAbout() {
+        start(.fixture(portals: [first]))
+        let warnedAbout = first.destination
+        var moved = first
+        moved.destination = .localApp(port: 8081)
+        push(.fixture(sequence: 2, revision: 2, portals: [moved]))
+        controller.makePublic(id: first.id, confirmedDestination: warnedAbout)
+        XCTAssertEqual(client.sent, [])
+
+        controller.makePublic(id: first.id, confirmedDestination: moved.destination)
+        XCTAssertEqual(client.mutations, [.setPublicAccess(portalID: first.id, publicAccess: .public)])
+    }
+
+    func testMakePublicIsRefusedWhereItCannotApply() {
+        let remote = ServicePortal.fixture(
+            name: "remote", destination: .remoteApp(scheme: .https, host: "app.example.com", port: 443)
+        )
+        var unhinted = ServicePortal.fixture(name: "unhinted")
+        unhinted.availability = [:]
+        start(.fixture(portals: [remote, first]))
+        controller.makePublic(id: remote.id, confirmedDestination: remote.destination)
+        controller.makePublic(id: UUID(), confirmedDestination: first.destination)
+        var snapshot = ServiceSnapshot.fixture(sequence: 2)
+        snapshot.portals = [unhinted, first]
+        push(snapshot)
+        controller.makePublic(id: unhinted.id, confirmedDestination: unhinted.destination)
+        XCTAssertEqual(client.sent, [])
+
+        // An unknown outcome blocks this Portal, and a lost service blocks them all.
+        controller.stopPortal(id: first.id)
+        client.reply(.uncertain)
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
+        XCTAssertEqual(client.sent.count, 1)
+        client.drop()
+        controller.makePublic(id: first.id, confirmedDestination: first.destination)
+        XCTAssertEqual(client.sent.count, 1)
+    }
+
+    func testMakePrivateNeedsNoConfirmation() {
+        let published = ServicePortal.fixture(publicAccess: .public, publicAccessStatus: .enabled)
+        start(.fixture(portals: [first, published]))
+        controller.makePrivate(id: first.id)
+        XCTAssertEqual(client.sent, [])
+        controller.makePrivate(id: published.id)
+        XCTAssertEqual(client.mutations, [.setPublicAccess(portalID: published.id, publicAccess: .private)])
+    }
+
+    func testRetryPublicAccessOnlyWhenBlockedAndOnlyOnRequest() {
+        func published(_ status: PortalPublicAccessStatus) -> ServicePortal {
+            .fixture(id: first.id, name: "first", publicAccess: .public, publicAccessStatus: status)
+        }
+        start(.fixture(portals: [published(.enabled)]))
+        controller.retryPublicAccess(id: first.id)
+        XCTAssertEqual(client.sent, [])
+
+        push(.fixture(sequence: 2, portals: [published(.blocked)]))
+        XCTAssertEqual(client.sent, [])
+        controller.retryPublicAccess(id: first.id)
+        XCTAssertEqual(client.mutations, [.retryPublicAccess(portalID: first.id)])
+        client.accept(revision: 1)
+        push(.fixture(sequence: 3, portals: [published(.publishing)]))
+        push(.fixture(sequence: 4, portals: [published(.blocked)]))
+        XCTAssertEqual(client.sent.count, 1, "another block is not another attempt")
+        XCTAssertEqual(scheduler.pendingDelays, [])
+    }
+
+    func testPublicAccessFailuresUseFixedText() {
+        let blocked = ServicePortal.fixture(name: "blocked", publicAccess: .public, publicAccessStatus: .blocked)
+        let actions: [(send: (PortalController) -> Void, failure: String, subject: String)] = [
+            ({ [first] in $0.makePublic(id: first.id, confirmedDestination: first.destination) }, "Public Access could not be changed.", "making Portal “first” public"),
+            ({ $0.makePrivate(id: blocked.id) }, "Public Access could not be changed.", "making Portal “blocked” private"),
+            ({ $0.retryPublicAccess(id: blocked.id) }, "Public Access could not be retried.", "retrying Public Access for Portal “blocked”"),
+        ]
+        for action in actions {
+            let client = FakeManagementClient()
+            let controller = makePortalController(client)
+            controller.connect()
+            client.connect(.fixture(portals: [first, blocked]))
+
+            action.send(controller)
+            client.reply(.rejected(ManagementError(code: .notAvailable, field: "raw-detail")))
+            XCTAssertEqual(controller.message, action.failure)
+            action.send(controller)
+            client.reply(.rejected(ManagementError(code: .revisionConflict, field: "raw-detail")))
+            XCTAssertEqual(
+                controller.message,
+                "Something else changed first, so this was not done. Review the current state and try again."
+            )
+            action.send(controller)
+            client.reply(.uncertain)
+            XCTAssertEqual(controller.pendingRequestNotices.map(\.text), [
+                "Portico does not know yet whether \(action.subject) took effect. It will check with the background service.",
+            ])
+        }
+    }
+
+    func testPublicAccessOutcomeIsAnnouncedOncePerChange() {
+        func push(
+            _ sequence: UInt64,
+            _ publicAccess: PortalPublicAccess,
+            _ status: PortalPublicAccessStatus,
+            _ freshness: PortalConnection.Freshness = .current
+        ) {
+            self.push(.fixture(sequence: sequence, portals: [
+                .fixture(
+                    id: first.id, name: "first", publicAccess: publicAccess, publicAccessStatus: status, freshness: freshness
+                ),
+            ]))
+        }
+        func outcomes() -> [String] { announced.filter { $0.hasPrefix("Public Access") } }
+        start(.fixture(portals: [.fixture(id: first.id, name: "first", publicAccess: .public, publicAccessStatus: .blocked)]))
+        XCTAssertEqual(outcomes(), [], "already blocked before launch")
+        push(2, .public, .blocked)
+        push(3, .public, .publishing)
+        XCTAssertEqual(outcomes(), [])
+        push(4, .public, .enabled)
+        push(5, .public, .enabled)
+        XCTAssertEqual(outcomes(), ["Public Access enabled."])
+        push(6, .public, .blocked)
+        XCTAssertEqual(outcomes(), ["Public Access enabled.", "Public Access blocked."])
+        push(7, .public, .enabled, .lastKnown)
+        push(8, .public, .blocked, .lastKnown)
+        XCTAssertEqual(outcomes().count, 2, "remembered facts are not news")
+        push(9, .private, .enabled)
+        push(10, .private, .off)
+        XCTAssertEqual(outcomes().count, 2, "closing a public listener is not a new outcome")
+    }
+
     // MARK: Compact menu
 
     func testCompactMenuProjection() {
@@ -471,6 +619,10 @@ final class PortalControllerTests: XCTestCase {
             (.fixture(state: .authenticating), .authenticate, "Authentication required • Enabled • Reachable"),
             (.fixture(freshness: .lastKnown), nil, "Online — Last Known • Enabled • Reachable"),
             (.fixture(state: .awaitingApproval), nil, "Awaiting approval • Enabled • Reachable"),
+            (
+                .fixture(publicAccess: .public, publicAccessStatus: .enabled), .openPortalURL,
+                "Online • Enabled • Reachable • Public — Enabled"
+            ),
             (.fixture(lifecycle: .pendingRemoval, state: nil), nil, "Removing"),
             (.fixture(lifecycle: .pendingRemoval, state: nil, problem: .removalFailed), nil, "Removing"),
             (.fixture(lifecycle: .pendingTailnetRejection, state: nil), nil, "Cleanup in progress"),

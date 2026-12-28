@@ -284,6 +284,33 @@ final class PorticoUITests: XCTestCase {
         let portal = app.buttons["management-sidebar-portal-portal-one"]
         XCTAssertTrue(portal.waitForExistence(timeout: 3), app.debugDescription)
         portal.click()
+
+        let publicAccess = app.staticTexts["selected-public-access-state"]
+        let toggle = app.buttons["selected-public-access-toggle"]
+        let confirmPublic = app.buttons["public-access-confirm"]
+        XCTAssertTrue(waitForValue("Private — Off", element: publicAccess, timeout: 3), app.debugDescription)
+        toggle.click()
+        XCTAssertTrue(confirmPublic.waitForExistence(timeout: 3), app.debugDescription)
+        let warning = "Anyone on the internet who has the URL"
+        XCTAssertTrue(app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", warning, warning)
+        ).firstMatch.exists, app.debugDescription)
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(confirmPublic.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(waitForValue("Private — Off", element: publicAccess, timeout: 3), app.debugDescription)
+        toggle.click()
+        XCTAssertTrue(confirmPublic.waitForExistence(timeout: 3))
+        confirmPublic.click()
+        XCTAssertTrue(waitForValue("Public — Blocked", element: publicAccess, timeout: 3), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["selected-public-access-guidance"].exists, app.debugDescription)
+        XCTAssertTrue(focused(app, "selected-public-access-toggle").waitForExistence(timeout: 3), app.debugDescription)
+        app.buttons["selected-retry-public-access"].click()
+        XCTAssertTrue(waitForValue("Public — Enabled", element: publicAccess, timeout: 3), app.debugDescription)
+        // XCUITest reports an empty label for this AppKit button; its text is the accessibility title.
+        XCTAssertEqual(toggle.title, "Make Private", "label “\(toggle.label)”")
+        toggle.click()
+        XCTAssertTrue(waitForValue("Private — Off", element: publicAccess, timeout: 3), app.debugDescription)
+
         app.buttons["selected-remove-portal"].click()
         let heading = app.staticTexts["remove-confirmation-heading"]
         XCTAssertTrue(heading.waitForExistence(timeout: 3))
@@ -395,11 +422,15 @@ final class PorticoUITests: XCTestCase {
             "selected-update-destination",
             "selected-portal-diagnostics",
             "selected-remove-portal",
+            "selected-public-access-toggle",
+            "selected-retry-public-access",
         ] {
             XCTAssertFalse(app.buttons[identifier].exists, identifier, line: line)
         }
         XCTAssertFalse(app.textFields["selected-edit-local-app-port"].exists, line: line)
         XCTAssertFalse(app.staticTexts["selected-portal-url"].exists, line: line)
+        XCTAssertFalse(app.staticTexts["selected-public-access-state"].exists, line: line)
+        XCTAssertFalse(app.staticTexts["selected-public-access-guidance"].exists, line: line)
     }
 
     private func assertOneFocusedManagementWindow(_ app: XCUIApplication, line: UInt = #line) {

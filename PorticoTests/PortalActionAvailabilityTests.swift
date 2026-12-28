@@ -93,6 +93,32 @@ final class PortalActionAvailabilityTests: XCTestCase {
         XCTAssertFalse(availability(published) { $0.editedDestination = remote }.editDestination)
     }
 
+    func testServiceHintsDecidePublicAccess() {
+        let remote = PortalDestination.remoteApp(scheme: .https, host: "app.example.com", port: 443)
+        let blocked = ServicePortal.fixture(publicAccess: .public, publicAccessStatus: .blocked)
+        let cases: [(ServicePortal, makePublic: Bool, makePrivate: Bool, retry: Bool)] = [
+            (.fixture(), true, false, false),
+            (.fixture(desiredState: .stopped, state: .stopped), true, false, false),
+            (.fixture(destination: remote), false, false, false),
+            (.fixture(publicAccess: .public, publicAccessStatus: .enabled), false, true, false),
+            (blocked, false, true, true),
+            (.fixture(publicAccess: .public, publicAccessStatus: .blocked, freshness: .lastKnown), false, true, false),
+            (.fixture(publicAccess: .public, lifecycle: .pendingRemoval, publicAccessStatus: .blocked), false, false, false),
+        ]
+        for (index, (portal, makePublic, makePrivate, retry)) in cases.enumerated() {
+            let actions = availability(portal)
+            XCTAssertEqual(actions.makePublic, makePublic, "\(index)")
+            XCTAssertEqual(actions.makePrivate, makePrivate, "\(index)")
+            XCTAssertEqual(actions.retryPublicAccess, retry, "\(index)")
+        }
+        for portal in [ServicePortal.fixture(), blocked] {
+            for disable in [{ $0.isLive = false }, { $0.canSendPortal = false }] as [(inout PortalActionContext) -> Void] {
+                let actions = availability(portal, disable)
+                XCTAssertFalse(actions.makePublic || actions.makePrivate || actions.retryPublicAccess)
+            }
+        }
+    }
+
     /// What remains when nothing may be sent: the last-known URL can be copied.
     private func onlyCopying(_ portal: ServicePortal) -> PortalActionAvailability {
         availability(portal) {
