@@ -53,6 +53,9 @@ root are rejected.
 | `start <portal>`, `stop <portal>` | Sets whether the Portal should run |
 | `edit <portal> <port \| http(s)://host:port>` | Changes the destination; a bare port is a Local App |
 | `remove <portal>` | Removes the Portal, or retries a removal that failed |
+| `make-public <portal>` | Serves the Local App on [the internet](#public-access) too |
+| `make-private <portal>` | Serves it only inside your tailnet again |
+| `retry-public <portal>` | Tries again after a public Portal was blocked |
 | `logging [enabled\|disabled]` | Shows or sets the [logging choice](#logging-choice) |
 | `discover` | Lists Local Apps: port, process and suggested name |
 | `create <name> <port \| http(s)://host:port>` | Creates a private Portal; a bare port is a Local App |
@@ -64,6 +67,32 @@ root are rejected.
 tailnet and must be removed manually in your Tailscale admin console if you no
 longer want it. `remove` asks you to type `yes`; without a terminal, or with
 `--json`, pass `--yes`.
+
+## Public access
+
+`make-public` serves a Local App Portal on the internet through
+[Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel), at the
+same URL, while your tailnet keeps using it. **Anyone who has the URL can use
+the Portal.** Your tailnet policy does not protect public traffic, so the Local
+App needs its own security. The command always says so, then asks you to type
+`yes`; without a terminal, or with `--json`, pass `--yes`. A Remote App cannot
+be public.
+
+`status` shows the saved mode as `Public access` and the listener as
+`Public status`:
+
+| Status | Meaning |
+| --- | --- |
+| `off` | The Portal is private or stopped |
+| `publishing` | It is saved as public; there is no outcome yet |
+| `enabled` | The public listener is set up. This does not prove that the internet can reach it |
+| `blocked` | It is saved as public, but only your tailnet can use it |
+
+If it is `blocked`, an administrator must allow Funnel for the device, and
+MagicDNS and HTTPS certificates must be on in the tailnet. Then run
+`retry-public`. Portico does not retry by itself, except when the Portal or the
+service starts again. A public Portal stays public across `stop`, `start` and
+restarts until you run `make-private`.
 
 ## Logging choice
 
@@ -114,8 +143,8 @@ opened in an SSH session (`SSH_CONNECTION` set) or with `--no-browser`.
 ## Flags
 
 - `--json` prints one JSON document.
-- `--wait` (`start`, `stop`, `edit`, `remove`, `create`, `login`) waits after
-  the change is accepted. See [Waiting](#waiting).
+- `--wait` (`start`, `stop`, `edit`, `remove`, `make-public`, `make-private`,
+  `retry-public`, `create`, `login`) waits after the change is accepted. See [Waiting](#waiting).
 - `--no-browser` (`login`, `create --wait`) only prints the sign-in URL.
 - `--variant production|dev|test` selects the service; `production` is the
   default. `test` also needs `--runtime-dir` with an absolute path.
@@ -130,6 +159,8 @@ Without `--wait`, success means only that the service saved the change.
 | `stop` | it is set to stopped and reports no connection, or a stopped one | `closeFailed`, `superseded`, `portalRemoved`, `pendingRemoval`, `pendingTailnetRejection`, `unavailable`, `loggingChoiceRequired` |
 | `edit` | the new destination is saved | `superseded`, `portalRemoved` |
 | `remove` | the Portal is gone | `removalFailed`, `unavailable`, `loggingChoiceRequired` |
+| `make-public`, `retry-public` | the public status is `enabled` | `blocked`, `stopped`, `startFailed`, `error`, `awaitingApproval`, `authenticating`, `superseded`, `portalRemoved`, `pendingRemoval`, `pendingTailnetRejection`, `unavailable`, `loggingChoiceRequired` |
+| `make-private` | the public status is `off`, or there is no connection | `closeFailed`, `superseded`, `portalRemoved`, `pendingRemoval`, `pendingTailnetRejection`, `unavailable`, `loggingChoiceRequired` |
 | `create`, `login` | the Portal is online | `pendingTailnetRejection`, `pendingRemoval`, `portalRemoved`, `superseded`, `loginFailed`, `awaitingApproval`, `error`, `startFailed`, `unavailable`, `loggingChoiceRequired` |
 
 `superseded` means the setting was changed again before the wait ended. For
@@ -167,7 +198,7 @@ without `--wait` delivered a URL.
 | 2 | Usage |
 | 3 | No such Portal, or the name is ambiguous |
 | 4 | The service is unreachable or incompatible |
-| 5 | Removal not confirmed |
+| 5 | Removal or public access not confirmed |
 | 6 | The outcome is uncertain: check the Portal before running it again |
 | 7 | Accepted, but `--wait` could not see it done |
 | 130 | Interrupted |

@@ -427,6 +427,8 @@ The proxy must:
 - propagate request cancellation and shut down cleanly;
 - remove untrusted inbound forwarding headers before setting
   `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto: https`;
+- remove every inbound `Tailscale-*` header, because Portico never sets one and
+  an app may trust it as identity;
 - use the loopback authority as the backend `Host` while preserving the
   original public host in `X-Forwarded-Host`; and
 - never log request or response bodies, cookies, or authorization headers.
@@ -442,7 +444,9 @@ Portal's tsnet identity.
 - Authentication URLs are transient and redacted from logs and copied
   diagnostic reports.
 - The app does not introduce an authorization layer; Tailscale policy remains
-  authoritative for access to a Portal.
+  authoritative for access to a Portal. It does not cover the internet traffic
+  of a Portal made public after the MVP; see the
+  [service contract](local-service-contract.md#public-access).
 - Portico collects no accounts, analytics, or product telemetry.
 - Before first Portal setup, the user must explicitly choose whether standard
   Tailscale operational support logging is enabled. The setting is global
@@ -472,7 +476,8 @@ Included:
 
 Excluded:
 
-- Funnel or public exposure;
+- Funnel or public exposure (added for Local Apps in 1.0; see the
+  [roadmap](roadmap.md));
 - raw TCP/UDP forwarding;
 - non-loopback, LAN, or remote Local Apps;
 - path routing, load balancing, or application health orchestration;
