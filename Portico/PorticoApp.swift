@@ -481,6 +481,7 @@ private struct SelectedPortalView: View {
     let onFocusRestored: (UUID) -> Void
     let onRemove: () -> Void
     @State private var destinationEdit: PortalDestinationEdit
+    @State private var confirmsMakePublic = false
 
     init(
         controller: PortalController,
@@ -525,15 +526,12 @@ private struct SelectedPortalView: View {
                     .id(presentation.desiredState)
                 LabeledContent("Tailscale", value: presentation.tailscaleState)
                     .accessibilityIdentifier("selected-tailscale-state")
-                LabeledContent("Public Access", value: presentation.publicAccessState)
-                    .accessibilityIdentifier("selected-public-access-state")
-                    .accessibilityLabel("Public Access")
-                    .accessibilityValue(presentation.publicAccessState)
                 if portal.localAppPort != nil {
                     LabeledContent("Local App", value: presentation.localAppReachability)
                         .accessibilityIdentifier("selected-local-app-state")
                 }
             }
+            publicAccessSection(presentation, portalActions)
             Section("Portal URL and addresses") {
                 if let portalURL = connection?.portalURL {
                     LabeledContent(presentation.portalURLLabel, value: portalURL.absoluteString)
@@ -575,6 +573,11 @@ private struct SelectedPortalView: View {
                         .accessibilityIdentifier("selected-edit-destination-remote")
                 }
                 .buttonStyle(.bordered)
+                if portal.publicAccess == .public {
+                    Text(PortalPresentation.remoteAppNeedsPrivate)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("selected-remote-app-needs-private")
+                }
                 if destinationEdit.kind == .localApp {
                     HStack {
                         TextField("Local App Port", text: $destinationEdit.localAppPort)
@@ -665,6 +668,66 @@ private struct SelectedPortalView: View {
         .navigationTitle(portal.name)
         .onChange(of: portal.destination) { _, destination in
             destinationEdit = PortalDestinationEdit(destination: destination)
+            // The warning was about the app this Portal served then.
+            confirmsMakePublic = false
+        }
+        .onChange(of: portalActions.makePublic) { _, isAvailable in
+            if !isAvailable { confirmsMakePublic = false }
+        }
+        .confirmationDialog(
+            "Make Portal “\(portal.name)” public?",
+            isPresented: $confirmsMakePublic,
+            titleVisibility: .visible
+        ) {
+            // Destructive, so Return does not choose it.
+            Button("Make Public", role: .destructive) {
+                controller.makePublic(id: portal.id, confirmed: true)
+            }
+            .accessibilityIdentifier("public-access-confirm")
+            Button("Cancel", role: .cancel) {}
+                .accessibilityIdentifier("public-access-cancel")
+        } message: {
+            Text(PortalPresentation.publicAccessWarning)
+        }
+    }
+
+    private func publicAccessSection(
+        _ presentation: PortalPresentation,
+        _ portalActions: PortalActionAvailability
+    ) -> some View {
+        Section("Public Access") {
+            LabeledContent("Public Access", value: presentation.publicAccessState)
+                .accessibilityIdentifier("selected-public-access-state")
+                .accessibilityLabel("Public Access")
+                .accessibilityValue(presentation.publicAccessState)
+                // As for the desired state: macOS 27 keeps a stale value.
+                .id(presentation.publicAccessState)
+            if portal.publicAccess == .private, !portal.destination.isLocalApp {
+                Text(PortalPresentation.remoteAppCannotBePublic)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("selected-public-access-unavailable")
+            } else {
+                FocusRestoringButton(
+                    title: portal.publicAccess == .public ? "Make Private" : "Make Public…",
+                    isEnabled: portal.publicAccess == .public ? portalActions.makePrivate : portalActions.makePublic
+                ) {
+                    if portal.publicAccess == .public {
+                        controller.makePrivate(id: portal.id)
+                    } else {
+                        confirmsMakePublic = true
+                    }
+                }
+                .accessibilityIdentifier("selected-public-access-toggle")
+            }
+            // A last-known block does not prove that only the tailnet has access now.
+            if portal.isPublicAccessBlocked, !controller.isStale(portal) {
+                Text(PortalPresentation.publicAccessGuidance)
+                    .accessibilityIdentifier("selected-public-access-guidance")
+                Link("How to set up Tailscale Funnel", destination: PortalController.funnelURL)
+                Button("Retry Public Access") { controller.retryPublicAccess(id: portal.id) }
+                    .disabled(!portalActions.retryPublicAccess)
+                    .accessibilityIdentifier("selected-retry-public-access")
+            }
         }
     }
 
@@ -1338,6 +1401,10 @@ private struct PortalStatusIcons: View {
                 if portal.localAppPort != nil {
                     Image(systemName: reachabilitySymbol)
                         .foregroundStyle(reachabilityColor)
+                }
+                if portal.publicAccess == .public || portal.isPublicAccessTurningOff {
+                    Image(systemName: "globe")
+                        .foregroundStyle(portal.isPublicAccessBlocked && !isStale ? .orange : .secondary)
                 }
             }
         }

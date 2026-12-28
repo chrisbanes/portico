@@ -243,6 +243,29 @@ final class ManagementConnectionTests: XCTestCase {
         ])
     }
 
+    func testPublicAccessParamsConfirmOnlyPublic() async throws {
+        connection.start()
+        await wait { self.events == [.connected] }
+        let id = UUID()
+        let portalID = id.uuidString.lowercased()
+        let cases: [(ManagementMutation, String, [String: AnyHashable])] = [
+            (.setPublicAccess(portalID: id, publicAccess: .public), "setPublicAccess",
+             ["portalID": portalID, "publicAccess": "public", "confirmed": true]),
+            (.setPublicAccess(portalID: id, publicAccess: .private), "setPublicAccess",
+             ["portalID": portalID, "publicAccess": "private"]),
+            (.retryPublicAccess(portalID: id), "retryPublicAccess", ["portalID": portalID]),
+        ]
+        for (mutation, method, params) in cases {
+            let request = PendingRequest(expectedRevision: 7, mutation: mutation)
+            let requestID = request.requestID.uuid.uuidString.lowercased()
+            connection.send(request) { _ in }
+            await wait { self.server.calls.contains { $0.json["requestID"] as? String == requestID } }
+            let call = try XCTUnwrap(server.calls.first { $0.json["requestID"] as? String == requestID })
+            XCTAssertEqual(call.method, method)
+            XCTAssertEqual(call.json["params"] as? [String: AnyHashable], params)
+        }
+    }
+
     func testMutationIsUncertainWhenTheConnectionDropsBeforeOrAfterItIsWritten() async {
         let request = PendingRequest(expectedRevision: 7, mutation: .resetTailnet)
         var outcomes: [MutationOutcome] = []

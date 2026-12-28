@@ -8,6 +8,11 @@ struct PortalPresentation {
         "Portal names are published to Certificate Transparency logs when certificates are issued.",
     ]
 
+    static let publicAccessWarning = "Anyone on the internet who has the URL can use a public Portal. Your tailnet policy does not protect public traffic, so the Local App needs its own security."
+    static let publicAccessGuidance = "Only your tailnet can use this Portal now. To make it public, a tailnet administrator must allow Funnel for the Portal device, and MagicDNS and HTTPS certificates must be enabled. Then retry."
+    static let remoteAppCannotBePublic = "A Remote App cannot be public."
+    static let remoteAppNeedsPrivate = "Make this Portal private before choosing a Remote App."
+
     let portalName: String
     let assignedName: String?
     let desiredState: String
@@ -31,7 +36,9 @@ struct PortalPresentation {
         tailscaleState = isStale ? "\(state) — Last Known" : state
         switch portal.publicAccess {
         case .private:
-            publicAccessState = "Private — Off"
+            publicAccessState = portal.isPublicAccessTurningOff
+                ? "Private — Turning off" + (isStale ? " — Last Known" : "")
+                : "Private — Off"
         case .public:
             guard let listener = status?.publicAccessStatus else {
                 publicAccessState = "Public — Status unavailable"
@@ -56,9 +63,12 @@ struct PortalPresentation {
         }
         switch portal.lifecycle {
         case .active:
-            sidebarState = tailscaleState
+            let publicState = portal.publicAccess == .public || portal.isPublicAccessTurningOff
+                ? " • \(publicAccessState)" : ""
+            sidebarState = tailscaleState + publicState
             compactState = "\(tailscaleState) • \(desiredState)"
                 + (portal.localAppPort == nil ? "" : " • \(localAppReachability)")
+                + publicState
         case .pendingRemoval:
             sidebarState = "Removing"
             compactState = sidebarState
@@ -178,6 +188,8 @@ enum PorticoAnnouncementEvent {
     case serviceConnected
     case serviceTerminalFailure
     case portalOnline
+    case publicAccessEnabled
+    case publicAccessBlocked
     case removalSucceeded
     case removalFailed
     case preferenceRestartCompleted
@@ -190,6 +202,8 @@ enum PorticoAnnouncement {
         case .serviceConnected: "Service connected."
         case .serviceTerminalFailure: "Service unavailable."
         case .portalOnline: "Portal online."
+        case .publicAccessEnabled: "Public Access enabled."
+        case .publicAccessBlocked: "Public Access blocked."
         case .removalSucceeded: "Portal removal completed."
         case .removalFailed: "Portal removal failed."
         case .preferenceRestartCompleted: "Logging preference restart completed."

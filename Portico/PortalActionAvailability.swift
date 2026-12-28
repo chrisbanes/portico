@@ -45,6 +45,9 @@ struct PortalActionAvailability: Equatable {
     let openPortalURL: Bool
     let remove: Bool
     let retryRemoval: Bool
+    let makePublic: Bool
+    let makePrivate: Bool
+    let retryPublicAccess: Bool
 
     init(context: PortalActionContext) {
         func installation(_ method: String) -> Bool {
@@ -77,6 +80,9 @@ struct PortalActionAvailability: Equatable {
         authenticate = portalChange("resumeEnrolment")
         remove = portalChange("removePortal")
         retryRemoval = portalChange("retryRemoval")
+        makePublic = portalChange("makePublic")
+        makePrivate = portalChange("makePrivate")
+        retryPublicAccess = portalChange("retryPublicAccess")
         // A last-known URL is still worth copying, but not worth opening.
         copyPortalURL = context.portal?.connection?.portalURL != nil
         openPortalURL = context.isLive && hint("openPortalURL")
