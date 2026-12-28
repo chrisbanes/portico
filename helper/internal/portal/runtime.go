@@ -300,6 +300,7 @@ type portalRuntime struct {
 	node                  Node
 	watcher               Watcher
 	cancel                context.CancelFunc
+	stopRequested         bool // guarded by mu; a stop can arrive before cancel exists
 	runContext            context.Context
 	startupDelivery       chan struct{}
 	startupFailureEvent   *Event
@@ -799,6 +800,9 @@ func (r *portalRuntime) start(ctx, lifetime context.Context, config Config, node
 	r.cancel = cancel
 	r.runContext = watchContext
 	r.startupDelivery = startupDelivery
+	if r.stopRequested {
+		cancel()
+	}
 	r.mu.Unlock()
 	r.watchDone.Add(1)
 	go r.watch(watchContext, watcher, startupDelivery)
@@ -1144,6 +1148,7 @@ func (r *portalRuntime) closeHeld(ctx context.Context, releaseWhenDone bool, onC
 func (r *portalRuntime) requestStop() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.stopRequested = true
 	if r.cancel != nil {
 		r.cancel()
 	}
