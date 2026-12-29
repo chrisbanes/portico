@@ -1893,13 +1893,17 @@ func TestStartAndCloseAreSerialized(t *testing.T) {
 	factory.node.startEntered = make(chan struct{})
 	factory.node.releaseStart = make(chan struct{})
 	runtime := NewRuntime(t.TempDir(), factory.New)
-	startDone := make(chan error, 1)
+	startDone := make(chan []ReconcileEntry, 1)
 	go func() {
-		startDone <- reconcileOne(runtime, Config{PublicAccess: PublicAccessModePrivate, ID: testPortalID, Name: "hermes", Destination: localAppDestination(8787)}, func(Event) {})
+		config := Config{PublicAccess: PublicAccessModePrivate, ID: testPortalID, Name: "hermes", Destination: localAppDestination(8787), DesiredState: DesiredStateEnabled}
+		entries, _ := runtime.Reconcile(context.Background(), []Config{config}, func(Event) {})
+		startDone <- entries
 	}()
 	<-factory.node.startEntered
+	portal := runtime.portal(testPortalID)
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- runtime.Close(context.Background()) }()
+	waitForStopRequest(t, portal)
 
 	select {
 	case <-closeDone:
@@ -1907,8 +1911,8 @@ func TestStartAndCloseAreSerialized(t *testing.T) {
 	default:
 	}
 	close(factory.node.releaseStart)
-	if err := <-startDone; err != nil {
-		t.Fatalf("Start: %v", err)
+	if entries := <-startDone; len(entries) != 1 || entries[0].Outcome != OutcomeStartFailed {
+		t.Fatalf("Start = %+v, want startFailed", entries)
 	}
 	if err := <-closeDone; err != nil {
 		t.Fatalf("Close: %v", err)
@@ -2668,6 +2672,24 @@ func waitForPortalPhase(t *testing.T, portal *portalRuntime, want portalPhase) {
 		select {
 		case <-deadline:
 			t.Fatalf("Portal phase = %q, want %q", phase, want)
+		default:
+		}
+	}
+}
+
+func waitForStopRequest(t *testing.T, portal *portalRuntime) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		portal.mu.Lock()
+		requested := portal.stopRequested
+		portal.mu.Unlock()
+		if requested {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("stop was not requested")
 		default:
 		}
 	}
