@@ -352,8 +352,9 @@ CI runs it on macOS and Linux in the `Service lifecycle` job.
 ## Milestone M (manual)
 
 M proves that a real Portal keeps its Tailscale identity when the service
-takes over. It needs an enrolled Portico app, a running Local App, and a
-second device on the same tailnet. Record only redacted outcomes: a short
+takes over. The [release checklist](release-checklist.md) says when to run it.
+It needs an enrolled Portico app, a running Local App, and a second device on
+the same tailnet. Record only redacted outcomes: a short
 hash of the stable node ID, "unchanged" or "changed", and HTTP status codes.
 Never record node IDs, names, URLs, keys or paths.
 

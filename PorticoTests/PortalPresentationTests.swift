@@ -6,8 +6,8 @@ final class PortalPresentationTests: XCTestCase {
         XCTAssertEqual(
             PortalPresentation.prerequisiteGuidance,
             [
-                "Enable MagicDNS for your tailnet.",
-                "Enable HTTPS certificates for your tailnet.",
+                "A tailnet administrator must enable MagicDNS.",
+                "A tailnet administrator must enable HTTPS certificates.",
                 "Approve the Portal device when your tailnet requires device approval.",
                 "Portal names are published to Certificate Transparency logs when certificates are issued.",
             ]
@@ -103,7 +103,7 @@ final class PortalPresentationTests: XCTestCase {
         for fact in ["Anyone on the internet who has the URL", "tailnet policy does not protect", "needs its own security"] {
             XCTAssertTrue(PortalPresentation.publicAccessWarning.contains(fact), fact)
         }
-        for fact in ["Only your tailnet", "allow Funnel", "MagicDNS", "HTTPS certificates", "retry"] {
+        for fact in ["Only your tailnet", "tailnet administrator", "allow Funnel", "MagicDNS", "HTTPS certificates", "Portico cannot change", "retry"] {
             XCTAssertTrue(PortalPresentation.publicAccessGuidance.contains(fact), fact)
         }
     }

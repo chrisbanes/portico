@@ -2,14 +2,14 @@ import Foundation
 
 struct PortalPresentation {
     static let prerequisiteGuidance = [
-        "Enable MagicDNS for your tailnet.",
-        "Enable HTTPS certificates for your tailnet.",
+        "A tailnet administrator must enable MagicDNS.",
+        "A tailnet administrator must enable HTTPS certificates.",
         "Approve the Portal device when your tailnet requires device approval.",
         "Portal names are published to Certificate Transparency logs when certificates are issued.",
     ]
 
     static let publicAccessWarning = "Anyone on the internet who has the URL can use a public Portal. Your tailnet policy does not protect public traffic, so the Local App needs its own security."
-    static let publicAccessGuidance = "Only your tailnet can use this Portal now. To make it public, a tailnet administrator must allow Funnel for the Portal device, and MagicDNS and HTTPS certificates must be enabled. Then retry."
+    static let publicAccessGuidance = "Only your tailnet can use this Portal now. To make it public, a tailnet administrator must allow Funnel for the Portal device and enable MagicDNS and HTTPS certificates. Portico cannot change these settings. Then retry."
     static let remoteAppCannotBePublic = "A Remote App cannot be public."
     static let remoteAppNeedsPrivate = "Make this Portal private before choosing a Remote App."
 
