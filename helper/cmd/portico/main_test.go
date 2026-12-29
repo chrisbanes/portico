@@ -530,7 +530,7 @@ func TestBlockedGuidance(t *testing.T) {
 	p.PublicAccess, p.Connection.PublicAccessStatus = portal.PublicAccessModePublic, portal.PublicAccessStatusBlocked
 	f := &fake{snap: snapshot(8, p), updates: []service.Snapshot{snapshot(8, p)}}
 	guidance := func(text string) bool {
-		for _, want := range []string{"allow Funnel for this device", "MagicDNS and HTTPS certificates must be on", "retry-public"} {
+		for _, want := range []string{"tailnet administrator must allow Funnel for this device", "turn on MagicDNS and HTTPS certificates", "Portico cannot change", "retry-public"} {
 			if !strings.Contains(text, want) {
 				return false
 			}

@@ -197,8 +197,8 @@ func (s *session) printStatus(p service.PortalSnapshot) {
 }
 
 // blockedGuidance is fixed text: the service does not say why Funnel refused.
-const blockedGuidance = "The Portal is not public; it still serves your tailnet. An administrator must allow Funnel for this device, " +
-	"and MagicDNS and HTTPS certificates must be on in the tailnet. Then run: portico retry-public"
+const blockedGuidance = "The Portal is not public; it still serves your tailnet. A tailnet administrator must allow Funnel for this device " +
+	"and turn on MagicDNS and HTTPS certificates; Portico cannot change these settings. Then run: portico retry-public"
 
 func (s *session) printURL(p service.PortalSnapshot) *failure {
 	u := portalURL(p)

@@ -9,7 +9,8 @@ app, documentation, and code.
 **Portal**:
 A durable private doorway from an HTTPS tailnet address to one Portal
 Destination. A Portal retains its identity until it is removed, even when it
-is repointed to a different Portal Destination.
+is repointed to a different Portal Destination. It is private to its tailnet
+unless the user turns on its Public Access.
 _Avoid_: Mapping, endpoint, tunnel
 
 **Portal Name**:
@@ -38,6 +39,14 @@ _Avoid_: Localhost app, on-device service
 An HTTP or HTTPS service running on another host and reachable through the
 Mac's normal network. It may be on any non-loopback network the Mac can reach.
 _Avoid_: External App, Network App, remote target
+
+**Public Access**:
+An opt-in setting of a Local App Portal that serves its Portal URL to the
+internet through Tailscale Funnel, as well as to the tailnet. It is off by
+default. Tailnet policy does not protect public traffic. Its public status is
+Off, Publishing, Enabled, or Blocked; Enabled means the public listener is set
+up, not that the internet can reach it.
+_Avoid_: Funnel mode, sharing
 
 **Online Portal**:
 A Portal whose Tailscale node is connected to its tailnet. It does not imply

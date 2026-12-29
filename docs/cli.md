@@ -85,14 +85,14 @@ be public.
 | --- | --- |
 | `off` | The Portal is private or stopped |
 | `publishing` | It is saved as public; there is no outcome yet |
-| `enabled` | The public listener is set up. This does not prove that the internet can reach it |
+| `enabled` | The public listener is set up. This does not prove that the internet can reach it: public DNS for a new name can take a while |
 | `blocked` | It is saved as public, but only your tailnet can use it |
 
-If it is `blocked`, an administrator must allow Funnel for the device, and
-MagicDNS and HTTPS certificates must be on in the tailnet. Then run
-`retry-public`. Portico does not retry by itself, except when the Portal or the
-service starts again. A public Portal stays public across `stop`, `start` and
-restarts until you run `make-private`.
+If it is `blocked`, a tailnet administrator must allow Funnel for the device and
+turn on MagicDNS and HTTPS certificates; Portico does not administer any of
+them. Then run `retry-public`. Portico does not retry by itself, except when the
+Portal or the service starts again. A public Portal stays public across `stop`,
+`start` and restarts until you run `make-private`.
 
 ## Logging choice
 

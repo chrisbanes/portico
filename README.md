@@ -3,13 +3,14 @@
 > Your local apps, through a private door.
 
 Portico is a native macOS menu-bar app for giving web services reachable from
-your Mac stable, private HTTPS addresses on a [Tailscale](https://tailscale.com/)
-tailnet.
+your Mac stable HTTPS addresses on a [Tailscale](https://tailscale.com/) tailnet.
+Portals are private by default.
 
 It creates an independent **Portal** for each service. A Portal keeps its own
 Tailscale identity and URL, so you can share a durable private address without
-putting the service on the public internet or routing it through your Mac's
-existing Tailscale node.
+routing it through your Mac's existing Tailscale node. Nothing is on the public
+internet unless you turn on [Public Access](#public-access) for a Local App
+Portal.
 
 ![Portico private doorway](website/assets/og.png)
 
@@ -23,6 +24,8 @@ existing Tailscale node.
   the Mac's normal network.
 - Browser authentication for each Portal, without asking you to manage auth
   keys.
+- Opt-in Public Access for a Local App Portal through Tailscale Funnel, off by
+  default.
 - A menu-bar control and focused management window for daily work.
 - Clear, separate state for the desired state, Tailscale connection, and
   destination reachability.
@@ -60,8 +63,33 @@ window without leaving the menu bar.
 3. **Use the private URL.** Copy or open the Portal URL from the menu bar or
    management window wherever your tailnet can reach it.
 
-Access remains governed by your Tailscale tailnet policy. Portico provides the
-private doorway; it does not add a second application-level authorization layer.
+Your Tailscale tailnet policy governs access to a private Portal. Portico
+provides the doorway; it does not add a second application-level authorization
+layer.
+
+### Public Access
+
+Public Access serves a Local App Portal on the internet through
+[Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel), at the
+same Portal URL, while your tailnet keeps using it. It is off by default. Turn it
+on per Portal with **Make Public…** on the Portal's page, or with
+[`portico make-public`](docs/cli.md#public-access).
+
+**Anyone who has the URL can use a public Portal.** Your tailnet policy does not
+protect public traffic, so the Local App needs its own security. A Remote App
+cannot be public.
+
+A tailnet administrator must allow Funnel for the Portal device and turn on
+MagicDNS and HTTPS certificates. Portico does not administer any of them. Until
+they do, the Portal stays private and reports **Blocked**; choose **Retry Public
+Access** once it is set up. **Make Private** removes public access; **Stop**
+takes the whole Portal offline.
+
+The public status is Off, Publishing, Enabled or Blocked. Enabled means the
+public listener is set up, not that the internet can reach it: public DNS for a
+new name can take a while.
+
+Public Access is not in a release yet; v0.0.2 does not have it.
 
 ### The background service
 
@@ -99,6 +127,10 @@ You will need:
 - A Mac running macOS 14 or later.
 - A Tailscale tailnet with MagicDNS and HTTPS certificates enabled.
 - A web service reachable from the Mac.
+- For Public Access only, Funnel permission for the Portal device.
+
+A tailnet administrator controls MagicDNS, HTTPS certificates and Funnel
+permission; Portico does not administer them.
 
 Portico is a selected working name and has not yet been legally cleared.
 
@@ -265,6 +297,7 @@ service build can be verified locally with:
 
 ## Learn more
 
+- [Release checklist](docs/release-checklist.md)
 - [Domain language](CONTEXT.md)
 - [Phase 1 MVP baseline](docs/portico-mvp-spec.md)
 - [Architectural decisions](docs/adr/)
