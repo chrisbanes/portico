@@ -29,6 +29,7 @@ for paths, expected in (
     (["helper/cmd/portico/main_test.go"], set()),
     (["README.md", "docs/ci.md", "website/index.html", "LICENSE"], set()),
     (["Scripts/package-linux.sh", "Scripts/test-linux-package.sh", "helper/packaging/linux/portico-service.service"], set()),
+    (["Scripts/release-check.sh", "Scripts/test-release-check.sh"], set()),
     (["helper/internal/ipc/endpoint_linux.go", "helper/internal/service/guard_other_test.go"], set()),
     (["Portico/PorticoApp.swift"], APP),
     (["PorticoTests/TestSupport.swift"], {"swift"}),

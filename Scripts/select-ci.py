@@ -18,7 +18,8 @@ RULES = (
     # No macOS job: Linux covers it, or no CI job reads it.
     (
         r"(docs|website|Brand)/.*|[^/]*\.md|LICENSE"
-        r"|Scripts/(test-release\.py|verify-website\.py|test-ui-in-vm\.sh|package-linux\.sh|test-linux-package\.sh)"
+        r"|Scripts/(test-release\.py|verify-website\.py|test-ui-in-vm\.sh|package-linux\.sh|test-linux-package\.sh"
+        r"|release-check\.sh|test-release-check\.sh)"
         r"|helper/cmd/portico/.*_test\.go|helper/packaging/linux/.*"
         r"|helper/.*_(linux|other)(_test)?\.go",
         set(),
