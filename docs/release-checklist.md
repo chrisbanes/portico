@@ -1,6 +1,6 @@
 # Release checklist
 
-Manual acceptance of one signed candidate build: signed service registration
+Acceptance of one signed candidate build: signed service registration
 ([#134](https://github.com/chrisbanes/portico/issues/134)), Public Access on a
 real tailnet ([#80](https://github.com/chrisbanes/portico/issues/80)) and Launch
 at Login ([#87](https://github.com/chrisbanes/portico/issues/87)). Run the steps
@@ -13,28 +13,37 @@ in order. A failed step stops the release, and you do not go on to step 6.
 > you. v0.0.2 cannot use that data afterwards and there is no automatic
 > downgrade.
 
-The expected results come from the code and its tests; this checklist has not
-been run yet. Anything marked **Unverified** is something the code cannot
-settle: record what you see instead of treating a difference as a failure.
+[`Scripts/release-check.sh`](../Scripts/release-check.sh) runs most of steps 1,
+3, 4 and 5 and prints a `PASS` or `FAIL` line for each result. In the app you
+click only **Turn Off** and **Turn On** for the background service, and
+**Enable** and **Disable Launch at Login**. Outside it you may have to allow
+Portico in Login Items, and you approve two Tailscale sign-ins in a browser.
+
+The expected results come from the code and its tests. Neither this checklist
+nor the script has been run against a real Mac yet. Anything marked
+**Unverified** is something the code cannot settle: record what you see instead
+of treating a difference as a failure.
 
 ## Before you start
 
 You need:
 
 - the Mac you build on, with the release credentials;
-- a disposable macOS 26 install and a disposable macOS 27 install (a VM or a
-  spare Mac) with no Portico on it. A second user account on your own Mac is not
-  enough, because it shares `/Applications`;
+- a spare Mac, or two, with a disposable install of macOS 26 and one of
+  macOS 27, with no Portico on either. A second user account on your own Mac is
+  not enough, because it shares `/Applications`. Use an administrator account,
+  work in Terminal while logged in at that Mac, and install the Xcode command
+  line tools for `python3`;
+- the spare Mac **not** on your tailnet. It stands for the public internet;
 - your Mac with the real v0.0.2 install;
 - admin access to your tailnet, with MagicDNS and HTTPS certificates on;
-- a second device on the tailnet, and a device that is **not** on it (for
-  example a phone on mobile data with Tailscale off).
+- a second device that **is** on the tailnet.
 
-Record a pass or fail for each step, with the macOS version
-(`sw_vers -productVersion`). Never record tailnet names, Portal URLs or Assigned
-Names, IP addresses, node IDs, sign-in URLs, keys, tokens, host names or user
-names. `portico status`, the diagnostics report and screenshots contain some of
-these, so redact them before sharing.
+Record the script's output for each step. It is safe to share, except the
+sign-in URLs that `portico login` prints. Never record tailnet names, Portal URLs
+or Assigned Names, IP addresses, node IDs, sign-in URLs, keys, tokens, host names
+or user names. `portico list`, `status`, `url` and `diagnostics` and screenshots
+contain some of these, so redact them before sharing.
 
 ### What this checklist cannot cover
 
@@ -45,7 +54,24 @@ these, so redact them before sharing.
   Public Access is planned for 1.0, so releasing it as 1.0 needs a change to
   both first.
 - **The first-launch Gatekeeper prompt.** A DMG you copy yourself is normally
-  not quarantined. The build still runs `spctl --assess`.
+  not quarantined. The build and the script still run `spctl --assess`.
+- **What is on screen or spoken.** Nothing here checks dialog wording, notes,
+  the menu bar item or VoiceOver on the signed build. See below.
+
+### Covered by automated tests, not by this checklist
+
+These tests run in CI against unit fakes or the debug **Portico Dev** app with a
+fake service, never the signed build.
+
+| Not checked by hand | Tests | Not covered by any test |
+| --- | --- | --- |
+| Make Public warning, cancel and confirm | `PorticoUITests.testNativeDestructiveConfirmationAndRecoveryFocus` (cancels with Escape), `PortalPresentationTests.testPublicAccessWordingStatesTheFacts`, `PortalControllerTests.testMakePublicNeedsTheConfirmedWarningAndIsSentOnce`, `TestConfirmation` (CLI) | |
+| Blocked guidance, Retry, Enabled note, state text | the same UI and wording tests, `PortalPresentationTests.testPublicAccessProjection` | the **How to set up Tailscale Funnel** link |
+| **Blocked** readable without colour | `PortalPresentationTests.testSummariesNamePublicAccessOnlyWhileItMatters` | **Blocked** on the real sidebar icon or menu bar row |
+| VoiceOver announcements | `PortalPresentationTests.testAnnouncementWording`, `PortalControllerTests.testPublicAccessOutcomeIsAnnouncedOncePerChange` | the app posting them to macOS; **nobody hears real VoiceOver on a signed build** |
+| Diagnostics report | `TestPublicAccessDiagnostics` (service), `DiagnosticsTests.testPublicAccessModeAndStatusChangesRecordNewHistoryEntries`, `PortalControllerTests.testSelectionDraftIsolationAndDiagnosticsDispatch` and `testBrowserOpensOnceForTheMatchingRequestOnly` | clicking **Copy Report** |
+| Background service status and approval | `BackgroundServiceTests.testApprovalLeadsToConnection`, `testTurnOffPersistsAndTurnOnRegistersAgain`, `testEnabledIsNotShownAsRunning` | the **Background Service** section and its Turn Off dialog on screen |
+| Launch at Login statuses, and a login item removed in System Settings | `LaunchAtLoginTests.testApprovalAndUnavailableStatesExposeOnlyTheirFixedActions`, `testDisableFailureKeepsLiveStatusAndExternalRefreshDoesNotMutateOfferHistory`, `testApplicationActivationRefreshClearsRegistrationFailureAfterExternalStatusChange` | the **Startup** section on screen, its status words, or a real login item being removed |
 
 ## 0. Build the candidate without publishing
 
@@ -82,6 +108,10 @@ only to test an update in step 3, because no published release contains the
 background service. It comes from the same commit; its signature, and so its
 service's hash, differs.
 
+Copy three files into one folder on the spare Mac: the candidate DMG as
+`candidate.dmg`, the previous one as `previous.dmg`, and
+`Scripts/release-check.sh`. Do not open the DMGs; the script mounts them.
+
 - **Expected:** each build ends with `Portico release artifact verification
   passed`.
 - **Record:** commit, version, Xcode version, both DMG hashes.
@@ -90,57 +120,44 @@ service's hash, differs.
 ## 1. Register, survive quit, unregister (macOS 26 and 27)
 
 This is the first gate in #134. Do all of it on the macOS 26 install, then on
-the macOS 27 install.
+the macOS 27 install, from the folder with the three files.
 
-Check that the machine is clean. Both commands must fail:
+`register` refuses a Mac that has any trace of Portico. It installs and opens
+the candidate, sets operational-support logging to disabled, quits Portico and
+checks that the service carries on, then opens Portico again. It quits Portico
+with SIGTERM, which is not the same as choosing **Quit Portico** from the menu
+bar.
 
 ```shell
-ls ~/Library/Application\ Support/Portico
-launchctl print gui/$(id -u)/dev.chrisbanes.Portico.Service
+bash release-check.sh register candidate.dmg
 ```
 
-1. Copy the candidate DMG to the machine, open it, drag Portico to Applications,
-   eject the DMG and open Portico from Applications.
+If Portico says **Approval required**, allow it in Login Items and **record**
+that macOS asked. Then open Settings from the menu bar item, click **Turn Off…**
+and **Turn Off**, and run this, which also reopens Portico and checks that the
+service stays off:
 
-   **Expected:** the menu bar item and the Portico window appear. If the window
-   says **Approval required**, choose **Open Login Items Settings** and allow
-   Portico. **Record** whether macOS asked.
-2. Choose either operational-support logging button. Then run:
+```shell
+bash release-check.sh turned-off
+```
 
-   ```shell
-   job=gui/$(id -u)/dev.chrisbanes.Portico.Service
-   pid=$(launchctl print $job | awk '$1 == "pid" && $2 == "=" { print $3 }')
-   echo $pid
-   lsof -a -p "$pid" -d txt -Fn | grep '/portico-service$'
-   ```
+In Settings, click **Turn On**, then:
 
-   **Expected:** a process ID, and a path inside
-   `/Applications/Portico.app/Contents/Helpers/`. Under **Settings** >
-   **Background Service**, **Status** is **Connected**.
-3. Choose **Quit Portico** from the menu bar item, wait 30 seconds, and run:
+```shell
+bash release-check.sh turned-on
+```
 
-   ```shell
-   pgrep -x Portico                 # prints nothing
-   launchctl print $job | grep -E 'state =|pid ='
-   /Applications/Portico.app/Contents/Helpers/portico list
-   ```
-
-   **Expected:** the same process ID, `state = running`, and `No Portals.`
-4. Open Portico, open **Settings** (⌘,) and under **Background Service** choose
-   **Turn Off…**, then **Turn Off**.
-
-   **Expected:** **Status** is **Turned off**, `launchctl print $job` fails and
-   `pgrep -x portico-service` prints nothing.
-5. Quit and reopen Portico. **Expected:** still **Turned off**. Choose **Turn
-   On**. **Expected:** **Connected** again.
-
-**If it fails**, the build cannot be released. For **Service could not be
-registered** or **Service not running**, collect the system log, and redact it:
+**If it fails**, the build cannot be released. If the service did not start,
+collect the system log, and redact it:
 
 ```shell
 sudo /usr/bin/log show --last 10m --info --style compact --predicate \
   "process IN {'launchd', 'smd', 'backgroundtaskmanagementd', 'amfid', 'syspolicyd'} AND eventMessage CONTAINS 'dev.chrisbanes.Portico'"
 ```
+
+If macOS stops Terminal from replacing Portico in step 3, allow it under
+**Privacy & Security** > **App Management** and run the command again.
+**Unverified:** whether macOS does this.
 
 ## 2. Milestone M, before any upgrade
 
@@ -161,171 +178,138 @@ not upgrade the install, and it does not test the signed binary; step 6 does.
 
 ## 3. An app update replaces the service
 
-Use one of the installs from step 1, with the candidate installed and the
-service on. **Record** which macOS. Start a Local App that serves only a test
-page (`python3` comes with the Xcode command line tools):
+Use one of the installs from step 1. **Record** which macOS. In a second
+Terminal window, start a Local App that serves only a test page, and leave it
+running until the end of step 4:
 
 ```shell
 d=$(mktemp -d) && echo portico-release-check > "$d/index.html"
 python3 -m http.server 8787 --bind 127.0.0.1 --directory "$d"
 ```
 
-Install the previous build: quit Portico, open the previous DMG, drag Portico to
-Applications, choose **Replace**, eject, and open it. Then create two Portals for
-port 8787, `release-check` and `release-stopped`, choose **Authenticate** for
-each, and once both are **Online**, **Stop** `release-stopped`. Portal names are
-published in Certificate Transparency logs, so keep them generic.
+`portals` installs the previous build and creates the Portals `release-check`
+and `release-stopped`. Approve each sign-in URL it prints. Portal names are
+published in Certificate Transparency logs, so keep them generic. `update` then
+installs the candidate and checks that the service was replaced and that neither
+Portal changed or needs a sign-in:
 
-1. Record the running service:
+```shell
+bash release-check.sh portals previous.dmg
+bash release-check.sh update candidate.dmg
+```
 
-   ```shell
-   job=gui/$(id -u)/dev.chrisbanes.Portico.Service
-   launchctl print $job | grep 'pid ='
-   shasum -a 256 /Applications/Portico.app/Contents/Helpers/portico-service
-   defaults read dev.chrisbanes.Portico BackgroundServiceRegisteredIdentity
-   ```
+Now the same while turned off. In Settings click **Turn Off…** and **Turn Off**,
+run the first command, click **Turn On**, and run the second:
 
-   **Expected:** the two hashes are equal.
-2. Quit Portico (the process ID must not change), install the candidate the same
-   way, and open it. Run the three commands again.
+```shell
+bash release-check.sh update-turned-off previous.dmg candidate.dmg
+bash release-check.sh turned-on
+```
 
-   **Expected:** a new process ID; both hashes equal each other and differ from
-   step 1. `release-check` returns to **Online** with the same URL,
-   `release-stopped` stays **Stopped**, and neither asks you to sign in.
-   **Unverified:** whether macOS asks for approval again; record it.
-3. **Turn Off…** the service, quit, install the previous build and open it.
-   **Expected:** **Turned off**. Quit, install the candidate and open it.
-   **Expected:** still **Turned off**. Choose **Turn On**.
+**Record** whether macOS asked for approval again (**Unverified**).
 
-**Record:** "replaced" or "not replaced", and whether both Portals kept their
-state and URL.
-
-**If it fails:** an unchanged process ID means updated installs keep running the
-old service. A lost or signed-out Portal means updating destroys state. Both
-block the release.
+**If it fails:** an unchanged service means updated installs keep running the
+old one. A lost or signed-out Portal means updating destroys state. Both block
+the release.
 
 ## 4. Public Access on a real tailnet
 
-Use `release-check` from step 3, with the Local App still running. The page it
-serves becomes reachable by **anyone on the internet**, so serve nothing else.
-Replace `<url>` below with the Portal URL; `T` is the tailnet device and `P` is
-the device off the tailnet.
+> [!WARNING]
+> From here the test page becomes reachable by **anyone on the internet**. Serve
+> nothing else on port 8787.
+
+Before you start, make sure your tailnet policy does **not** grant Funnel to this
+Portal's device
+([Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel)). Save
+the current policy so you can restore it. Removing a grant also affects other
+devices that use Funnel.
+
+On the second tailnet device, start this and leave it running for the whole step.
+It shows what your tailnet sees. Get the URL on the spare Mac with
+`/Applications/Portico.app/Contents/Helpers/portico url release-check`, and keep
+it private.
 
 ```shell
-curl -sS -o /dev/null -w '%{http_code}\n' <url>
+url=https://…
+while sleep 5; do
+  echo "$(date -u +%T) $(curl -sS -m 4 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)"
+done
 ```
 
-On a phone, open the URL in a new private tab each time instead, so a cached
-page cannot pass for a live one.
+The script checks what the internet sees from the spare Mac, and refuses if that
+Mac is on a tailnet. To tell "private" from "offline" it also fetches a page from
+`www.apple.com`. Its `UTC` lines show where to look in the loop.
 
-Before you start:
+```shell
+bash release-check.sh public-blocked
+```
 
-- Make sure your tailnet policy does **not** grant Funnel to this Portal's
-  device ([Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel)).
-  Save the current policy so you can restore it. Removing a grant also affects
-  other devices that use Funnel.
-- Turn VoiceOver on (⌘F5).
+Now grant Funnel to the device in the tailnet policy, then:
 
-1. **Private baseline.** The Portal page shows **Public Access: Private — Off**.
-   **Expected:** `T` gets 200; `P` cannot connect.
-2. **Confirmation.** Choose **Make Public…**. **Expected:** a warning that anyone
-   on the internet with the URL can use the Portal and that tailnet policy does
-   not protect public traffic. Choose **Cancel**: nothing changes.
-3. **Blocked fallback.** Choose **Make Public…**, then **Make Public**.
+```shell
+bash release-check.sh public-enable
+bash release-check.sh public-restart
+```
 
-   **Expected:** **Public — Publishing**, possibly too briefly to see, then
-   **Public — Blocked**, with setup guidance, **How to set up Tailscale Funnel**
-   and **Retry Public Access**. VoiceOver says "Public Access publishing for
-   Portal “release-check”." (if Publishing is observed) and "Public Access
-   blocked for Portal “release-check”." `T` still gets 200; `P` cannot connect.
+`public-enable` waits up to 30 minutes for public DNS and prints the delay. An
+earlier failed lookup can be cached and add to it. **Unverified:** how long a
+policy change takes to reach the node; if it is still Blocked, wait a minute and
+run it again.
 
-   **If `P` can connect while Blocked**, the Portal is exposed without saying so:
-   stop the release. If `T` cannot, the private fallback is broken.
-4. **Without sight of colour.** With VoiceOver, move to the Public Access row,
-   the sidebar status icons and the menu bar row. **Expected:** each says
-   **Blocked**.
-5. **Diagnostics.** Open **Diagnostics** (⇧⌘D) and choose **Copy Report**.
-   **Expected:** no sign-in URL, key, request header or raw Funnel error. The
-   service report lists Public Access mode (`public`), status (`blocked`), and
-   fixed setup guidance, and the history lists the Portal's Public Access mode
-   and status.
-6. **Retry.** Grant Funnel to the device in the tailnet policy, then choose
-   **Retry Public Access**. **Expected:** **Public — Enabled**, with the note
-   on the Portal page explaining that Enabled means the public listener is set
-   up, does not prove the internet can reach the Portal, and public DNS for a
-   new name can take a while; VoiceOver says "Public Access publishing for
-   Portal “release-check”." (if Publishing is observed) and "Public Access
-   enabled for Portal “release-check”." **Unverified:** how long a policy change
-   takes to reach the node; if it is still Blocked, wait a minute and retry.
-7. **Same URL, both ways.** **Expected:** the Portal URL is the one from check 1,
-   and `T` and `P` both get 200.
-8. **DNS propagation.** Note how long after **Enabled** `P` first succeeds. The
-   app keeps saying Enabled meanwhile: it reports that the listener is set up,
-   not that the internet can reach it. **Record** the delay, or "not observed".
-   An earlier failed lookup can be cached and add to the delay. If `P` still
-   fails after 30 minutes, treat it as a failure.
-9. **Restart of the service.**
+Restart the Mac, log in, start the Local App again (the commands in step 3) and
+do **not** open Portico. Then:
 
-   ```shell
-   launchctl kickstart -k gui/$(id -u)/dev.chrisbanes.Portico.Service
-   ```
+```shell
+bash release-check.sh public-after-reboot
+bash release-check.sh public-stop-start
+bash release-check.sh public-private
+```
 
-   **Expected:** without clicking anything, **Public — Enabled** returns and `T`
-   and `P` get 200.
-10. **Restart of the machine.** Restart, log in, start the Local App again (the
-    commands in step 3) and do **not** open Portico. **Expected:** `P` gets 200.
-11. **Stop.** Open Portico and choose **Stop**. **Expected:** **Public — Off —
-    Last Known**, VoiceOver says "Public Access off for Portal “release-check”.",
-    and `T` and `P` both fail. Choose **Start**. **Expected:** **Public —
-    Enabled** again without a new warning (VoiceOver may say "Public Access
-    publishing for Portal “release-check”." before "Public Access enabled for
-    Portal “release-check”."), and both get 200.
-12. **Make Private.** Choose **Make Private**. **Expected:** **Private — Turning
-    off** at most briefly, then **Private — Off**, and VoiceOver says "Public
-    Access off for Portal “release-check”."; `P` cannot connect and `T` gets
-    200. Restart the service as in check 9: it stays private.
+**Expected in the tailnet loop:** 200 the whole time, except while the service or
+the Mac restarts, and while the Portal is stopped, when it must fail. If it never
+failed while stopped, or does not return to 200, the step fails.
 
-Then restore your tailnet policy, remove both Portals, delete their devices in
-the Tailscale admin console, turn VoiceOver off and stop the Local App.
+Then remove both Portals (type `yes` for each), restore your tailnet policy,
+delete their devices in the Tailscale admin console, and stop the loop and the
+Local App:
 
-**Record** each check as pass or fail, with HTTP status codes and "same URL" or
-"different URL". **Any failure** in checks 9 to 12 means public exposure does
-not follow what the app shows, or is not restored: it blocks the release.
+```shell
+p=/Applications/Portico.app/Contents/Helpers/portico
+$p remove release-check --wait
+$p remove release-stopped --wait
+```
+
+**If it fails:** make the Portal private first, with `$p make-private
+release-check`. A Portal that the internet reaches while Blocked is exposed
+without saying so. A tailnet device that cannot reach a Blocked Portal means the
+private fallback is broken. Any failure from `public-restart` on means public
+exposure does not follow what you asked for, or is not restored. All of these
+block the release.
 
 ## 5. Launch at Login
 
 Launch at Login only opens the app. The background service starts at login by
-itself, so look for the app and its menu bar item, not the Portals. Use an
-install from step 1.
+itself. Use an install from step 1.
 
-1. Eject every Portico DMG, then check there is one copy:
+Open Portico, open Settings from the menu bar item and, under **Startup**, click
+**Enable Launch at Login**. If macOS needs approval, allow Portico in Login
+Items. **Record** the status Portico shows. Then run this, log out and in without
+opening Portico, and run it again:
 
-   ```shell
-   mdfind "kMDItemCFBundleIdentifier == 'dev.chrisbanes.Portico'"
-   ```
+```shell
+bash release-check.sh login-item on     # before logging out, and again after
+```
 
-   **Expected:** only `/Applications/Portico.app`.
-2. Open **Settings** > **Startup**. Note the **Launch at login** value, then
-   choose **Enable Launch at Login** (or **Disable** first, if it is on).
-   **Expected:** **On**, or **Approval required** with **Open Login Items
-   Settings**; after allowing it, **On**.
-3. Quit Portico. Log out, clearing the option to reopen windows, and log in.
+Open Portico, click **Disable Launch at Login**, **record** the status, and do
+the same:
 
-   **Expected:** after a minute the menu bar item is there and `pgrep -x Portico`
-   prints a process ID.
-4. In **System Settings** > **General** > **Login Items**, remove Portico from
-   the **Open at Login** list (not the background item, which is the service),
-   then return to Portico's Settings. **Expected:** it no longer says **On**.
-   **Unverified:** the labels in System Settings and which value Portico then
-   shows; record it. Enable it again in Portico.
-5. Choose **Disable Launch at Login**. **Expected:** **Off**. Quit, log out and
-   in again. **Expected:** `pgrep -x Portico` prints nothing.
-
-**Record** each status shown, and whether the app opened at each login.
+```shell
+bash release-check.sh login-item off    # before logging out, and again after
+```
 
 **If it fails:** **Unavailable** means macOS cannot resolve this copy, usually
 because there are several. With one copy, a login item that shows **On** but
-does not open the app means #87 is not fixed; record the status text in it.
+does not open the app means #87 is not fixed.
 
 ## 6. Upgrade your real install
 
@@ -339,7 +323,8 @@ does not open the app means #87 is not fixed; record the status text in it.
 > only if nothing changed after the upgrade, which in practice means no Portal
 > started.
 
-Go on only if steps 1 to 5 passed.
+Go on only if steps 1 to 5 passed. The script has no command for this: type these
+yourself.
 
 1. Keep the old installer:
 
@@ -350,10 +335,20 @@ Go on only if steps 1 to 5 passed.
 
 2. With v0.0.2 running and the Portal enabled, record the node ID hash and HTTPS
    status as in Milestone M step 1.
-3. Choose **Quit Portico**. Both `pgrep -x Portico` and `pgrep -x portico-helper`
-   must print nothing.
-4. List your copies with the `mdfind` command from step 5. Extra copies are the
-   likely cause of #87; removing them is your decision.
+3. Quit it. Both `pgrep` commands must print nothing.
+
+   ```shell
+   osascript -e 'quit app id "dev.chrisbanes.Portico"'
+   pgrep -x Portico; pgrep -x portico-helper
+   ```
+
+4. List your copies. Extra copies are the likely cause of #87; removing them is
+   your decision.
+
+   ```shell
+   mdfind "kMDItemCFBundleIdentifier == 'dev.chrisbanes.Portico'"
+   ```
+
 5. Back up the data:
 
    ```shell
@@ -362,36 +357,84 @@ Go on only if steps 1 to 5 passed.
 
    It contains your Portals' private keys: keep it on this Mac and delete it when
    you are satisfied. Restoring it is **not** a supported or tested downgrade.
-6. Open the candidate DMG, drag Portico to Applications, choose **Replace**,
-   eject, and open it. Approve it in Login Items if asked.
-
-   **Expected:** the Portal reaches **Online** with the same Assigned Name and
-   URL, without signing in, and shows **Private — Off**. The node ID hash and
-   HTTPS status are unchanged.
-7. Check the conversion:
+6. Replace the app, from the folder that holds `candidate.dmg`. Its hash must be
+   the candidate's from step 0.
 
    ```shell
+   shasum -a 256 candidate.dmg
+   m=$(mktemp -d)
+   hdiutil attach -readonly -nobrowse -mountpoint "$m" candidate.dmg &&
+     codesign --verify --deep --strict "$m/Portico.app" &&
+     spctl --assess --type execute "$m/Portico.app" &&
+     ditto "$m/Portico.app" /Applications/Portico-new.app &&
+     rm -rf /Applications/Portico.app &&
+     mv /Applications/Portico-new.app /Applications/Portico.app &&
+     hdiutil detach "$m"
+   ```
+
+7. Open it. **This is the step that converts your data.** Allow it in Login Items
+   if macOS asks.
+
+   ```shell
+   open /Applications/Portico.app
+   ```
+
+8. Check the Portal and the conversion:
+
+   ```shell
+   p=/Applications/Portico.app/Contents/Helpers/portico
+   $p list
+   $p status <portal>       # private output: do not paste it anywhere
    cd ~/Library/Application\ Support/Portico
    ls -lO installation-v4.json installation-v5.json    # both show uchg
    cat installation-v4.json; echo   # {"version":2147483647,"porticoServiceGuard":1}
    test -f service/manifest.json && echo committed
    ```
 
-8. Choose **Quit Portico**. **Expected:** the second device still gets the same
-   status from the Portal. Log out and in, and check again.
-9. Open Portico and repeat checks 2, 3 and 5 of step 5 on this Mac.
+   **Expected:** the Portal is `online` with the same Assigned Name and URL,
+   without signing in, and `Public access` is `private`. The node ID hash and
+   HTTPS status are unchanged.
+9. Run `osascript -e 'quit app id "dev.chrisbanes.Portico"'`. **Expected:** the
+   second device still gets the same status from the Portal. Log out and in, and
+   check again.
+10. Check Launch at Login as in step 5, with `pgrep -x Portico` after each login
+    in place of the script: a process ID after **Enable**, nothing after
+    **Disable**.
 
 **Record:** "unchanged" or "changed" for the hash and URL, the status codes, and
 whether the Portal stayed up after quit.
 
 **If it fails:** do not reopen v0.0.2 or delete anything. **Previous Portico
-still running:** quit the other copy and choose **Retry Service**. **Saved
+still running:** quit the other copy, then quit and reopen Portico. **Saved
 configuration unavailable**, or a changed or signed-out Portal: keep the backup,
 turn off the background service, and follow the manual recovery linked above.
 
 **Homebrew.** If v0.0.2 came from the cask (`brew list --cask portico`), Homebrew
 still records 0.0.2. Leave the cask alone until the release is published.
 **Unverified:** how `brew upgrade` handles the replaced app.
+
+## Start over
+
+For a spare Mac where `register` refuses to continue, or before running it with
+another candidate. First click **Turn Off** in Settings if Portico still opens,
+and **Disable Launch at Login** if it is on. Remove any test Portals and delete
+their devices in the Tailscale admin console. The commands do nothing on a Mac
+the script did not set up; never run their contents anywhere else.
+
+```shell
+test -d ~/Library/Application\ Support/portico-release-check && {
+  launchctl bootout gui/$(id -u)/dev.chrisbanes.Portico.Service
+  osascript -e 'quit app id "dev.chrisbanes.Portico"'
+  chflags -R nouchg ~/Library/Application\ Support/Portico
+  rm -rf /Applications/Portico.app ~/Library/Application\ Support/Portico \
+    ~/Library/Application\ Support/dev.chrisbanes.Portico \
+    ~/Library/Application\ Support/portico-release-check
+  defaults delete dev.chrisbanes.Portico
+}
+```
+
+Errors from parts that are already gone are fine. If `register` still refuses,
+erase that macOS install.
 
 ## After publishing
 

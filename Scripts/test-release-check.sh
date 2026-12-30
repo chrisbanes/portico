@@ -1,0 +1,712 @@
+#!/bin/bash
+
+# Checks release-check.sh against a fake Mac in a temporary directory. Every
+# command that could change or reach anything is a stub, and PATH holds only
+# stubs and file tools, so nothing touches the real HOME, /Applications,
+# launchd or network. Needs macOS, for plutil.
+# shellcheck disable=SC1091,SC2329 # the sourced script calls the stubs
+
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+
+bin="$root/bin"
+mkdir "$bin"
+for tool in awk cat chmod cp grep ln ls mkdir mktemp mv plutil rm sed shasum; do
+  ln -s "$(command -v "$tool")" "$bin/$tool"
+done
+for tool in codesign curl date defaults ditto dscacheutil hdiutil id ifconfig launchctl lsof mdfind mdutil \
+  open pgrep pkill killall osascript sleep spctl sw_vers sysctl; do
+  printf '#!/bin/sh\necho "UNSTUBBED %s" >>"%s/unstubbed"\nexit 99\n' "$tool" "$root" >"$bin/$tool"
+  chmod +x "$bin/$tool"
+done
+PATH="$bin"
+
+source "$here/release-check.sh"
+set +e +o pipefail
+
+# --- The fake Mac ------------------------------------------------------------
+
+log() { echo "$*" >>"$W/log"; }
+has() { [[ -e "$W/$1" ]]; }
+value() { cat "$W/$1" 2>/dev/null; }
+put() { echo "$2" >"$W/$1"; }
+next_pid() {
+  local pid=$(($(value last_pid) + 1))
+  put last_pid "$pid"
+  echo "$pid"
+}
+
+id() { if [[ "$1" == -u ]]; then value uid; else echo tester; fi; }
+dscacheutil() { echo "name: tester" && echo "dir: $(value real_home)"; }
+sw_vers() { echo 27.0; }
+sleep() { put clock $(($(value clock) + $1)); }
+date() { if [[ "$1" == -u ]]; then echo 12:00:00; else value clock; fi; }
+ifconfig() { value ifconfig; }
+sysctl() { value boot; }
+mdutil() { value indexing; }
+mdfind() { value copies || true; }
+codesign() { ! has codesign_rejects; }
+spctl() { ! has spctl_rejects; }
+pgrep() {
+  if has pgrep_broken; then return 3; fi
+  [[ -s "$W/proc/$2" ]] || return 1
+  cat "$W/proc/$2"
+}
+lsof() { echo "p$3" && echo "n$(value "exe/$3")"; }
+kill() {
+  local f
+  log "kill $1"
+  for f in "$W"/proc/*; do [[ "$(cat "$f")" != "$1" ]] || rm "$f"; done
+}
+defaults() {
+  if has defaults_broken; then
+    echo "cfprefsd is unavailable" >&2
+    return 1
+  fi
+  if [[ $# -eq 2 ]]; then
+    has prefs && return 0
+    echo "Domain $2 does not exist" >&2
+    return 1
+  fi
+  cat "$W/pref/$3" 2>/dev/null
+}
+start_service() {
+  local pid
+  pid=$(next_pid)
+  put job "$pid"
+  put proc/portico-service "$pid"
+  put "exe/$pid" "$app/Contents/Helpers/portico-service"
+}
+stop_service() { rm -f "$W/job" "$W/proc/portico-service"; }
+launchctl() {
+  case "$1 $2" in
+    "print gui/501") ! has no_gui ;;
+    "print gui/501/$LABEL")
+      has job && printf '\tstate = running\n\tpid = %s\n' "$(value job)" && return 0
+      return "$(value job_rc)"
+      ;;
+    "kickstart -k")
+      log "launchctl kickstart"
+      start_service
+      ;;
+    *) log "launchctl $*" ;;
+  esac
+}
+hdiutil() {
+  local mount dmg build contents
+  if [[ "$1" == detach ]]; then
+    log detach
+    rm -rf "${2:?}/Portico.app"
+    return 0
+  fi
+  has mount_fails && return 1
+  mount=$5 dmg=$6
+  build=$(cat "$dmg")
+  contents="$mount/Portico.app/Contents"
+  mkdir -p "$contents/Helpers" "$contents/MacOS"
+  printf '{"CFBundleIdentifier":"%s","CFBundleShortVersionString":"0.0.3"}' "$(value bundle_id)" >"$contents/Info.plist"
+  echo "service-$build" >"$contents/Helpers/portico-service"
+  echo cli >"$contents/Helpers/portico"
+  echo app >"$contents/MacOS/Portico"
+  chmod +x "$contents/Helpers/portico-service" "$contents/Helpers/portico" "$contents/MacOS/Portico"
+}
+ditto() {
+  log "ditto"
+  cp -R "$1" "$2"
+  ! has ditto_fails
+}
+seed_data() {
+  local service="$W/real/Library/Application Support/Portico/service"
+  mkdir -p "$service/guard"
+  echo '{"schema":1,"generation":"0","phase":"committed","sources":{}}' >"$service/manifest.json"
+  echo '{"schema":1,"source":"","files":{"installation-v4.json":{"present":false},"installation-v5.json":{"present":false}}}' \
+    >"$service/guard/checkpoint.json"
+}
+open() {
+  local pid hash
+  log open
+  pid=$(next_pid)
+  put proc/Portico "$pid"
+  put "exe/$pid" "$app/Contents/MacOS/Portico"
+  [[ "$(value pref/BackgroundServiceTurnedOff)" != 1 ]] || return 0
+  hash=$(sha_of "$app/Contents/Helpers/portico-service")
+  if ! has job || [[ "$(value pref/BackgroundServiceRegisteredIdentity)" != "$hash" ]]; then start_service; fi
+  put pref/BackgroundServiceRegisteredIdentity "$hash"
+  seed_data
+}
+
+# --- Fake Portals and network ------------------------------------------------
+
+portal() { mkdir -p "$W/p/$1" && put "p/$1/$2" "$3"; }
+make_portal() { # make_portal <name> <desired> <state> <public> <status>
+  portal "$1" desired "$2"
+  portal "$1" state "$3"
+  portal "$1" public "$4"
+  portal "$1" status "$5"
+  portal "$1" port 8787
+}
+portico() {
+  local command=$1 name=${2:-} p
+  log "portico $*"
+  p="p/$name"
+  case "$command" in
+    list | logging) ;;
+    status)
+      has "$p" || return 3
+      printf '{"portal":{"desiredState":"%s","publicAccess":"%s","destination":{"kind":"localApp","port":%s},' \
+        "$(value "$p/desired")" "$(value "$p/public")" "$(value "$p/port")"
+      printf '"connection":{"state":"%s","publicAccessStatus":"%s","freshness":"current","portalURL":"%s"}}}\n' \
+        "$(value "$p/state")" "$(value "$p/status")" "$(value portal_url)"
+      ;;
+    create) make_portal "$name" enabled authenticating private off ;;
+    login)
+      echo "portico: sign in at https://login.tailscale.com/a/fake" >&2
+      portal "$name" state online
+      ;;
+    start)
+      portal "$name" desired enabled
+      portal "$name" state online
+      [[ "$(value "$p/public")" != public ]] || portal "$name" status enabled
+      ;;
+    stop)
+      portal "$name" desired stopped
+      portal "$name" state stopped
+      portal "$name" status off
+      ;;
+    make-public)
+      portal "$name" public public
+      if has funnel_granted; then
+        portal "$name" status enabled
+        echo '{"wait":{"satisfied":true}}'
+      else
+        portal "$name" status blocked
+        echo '{"wait":{"satisfied":false,"reason":"blocked"}}'
+        return 7
+      fi
+      ;;
+    retry-public)
+      has funnel_granted || return 7
+      portal "$name" status enabled
+      ;;
+    make-private)
+      portal "$name" public private
+      portal "$name" status off
+      ;;
+    diagnostics)
+      printf '  Public Access: public\n  Public Access status: blocked\n  Public Access guidance: grant it\n'
+      ;;
+  esac
+}
+curl() {
+  local url=${*: -1}
+  log "curl $url"
+  case "$url" in
+    http://127.0.0.1:8787/) value page ;;
+    "$CONTROL_URL") ! has offline ;;
+    *)
+      if ! has offline && { has leak || [[ "$(value "p/release-check/status")" == enabled ]]; }; then
+        printf '%s\n\n%s %s' "$PAGE" "$(value http_code)" "$(value remote_ip)"
+      else
+        printf '\n000 '
+        return 6
+      fi
+      ;;
+  esac
+}
+
+# --- Scenarios ---------------------------------------------------------------
+
+count=0
+failures=0
+
+# A clean Mac with two DMGs.
+fresh() {
+  count=$((count + 1))
+  W="$root/world$count"
+  mkdir -p "$W/real/Library/Application Support" "$W/Applications" "$W/pref" "$W/proc" "$W/exe" "$W/p"
+  apps="$W/Applications"
+  app="$apps/Portico.app"
+  export HOME="$W/real"
+  unset CFFIXED_USER_HOME
+  : >"$W/log"
+  put real_home "$W/real"
+  put uid 501
+  put clock 1000
+  put last_pid 100
+  put job_rc 113
+  put indexing "Indexing enabled."
+  put bundle_id dev.chrisbanes.Portico
+  put ifconfig "inet 192.168.1.2 netmask 0xffffff00"
+  put boot boot-one
+  put page "$PAGE"
+  put portal_url https://release-check.example.ts.net
+  put http_code 200
+  put remote_ip 203.0.113.5
+  echo candidate >"$W/candidate.dmg"
+  echo previous >"$W/previous.dmg"
+}
+
+# A Mac that register has set up, with the candidate running.
+owned() {
+  fresh
+  local marker_dir="$W/real/Library/Application Support/portico-release-check"
+  mkdir -m 700 "$marker_dir"
+  sha_of "$W/candidate.dmg" >"$marker_dir/candidate"
+  hdiutil attach -readonly -nobrowse -mountpoint "$apps" "$W/candidate.dmg"
+  open
+  : >"$W/log"
+}
+
+# The same, after portals: previous build installed, both Portals created.
+with_portals() {
+  owned
+  make_portal release-check enabled online private off
+  make_portal release-stopped stopped stopped private off
+  printf '%s' "$(value portal_url)" | shasum -a 256 | awk '{ print $1 }' \
+    >"$W/real/Library/Application Support/portico-release-check/url"
+}
+
+public_enabled() {
+  with_portals
+  portal release-check public public
+  portal release-check status enabled
+  put funnel_granted yes
+}
+
+run() {
+  # Not in a condition, so that set -e works inside.
+  (
+    set -euo pipefail
+    main "$@"
+  ) >"$W/out" 2>&1
+  rc=$?
+}
+
+wrong() {
+  failures=$((failures + 1))
+  echo "not ok: $scenario: $*" >&2
+  sed 's/^/    /' "$W/out" >&2
+  sed 's/^/    log: /' "$W/log" >&2
+}
+
+# Nothing private may be printed, apart from the sign-in URL. The fake
+# /Applications stands in for the real one.
+check_output() {
+  sed "s|$apps|/Applications|g" "$W/out" | grep -E "ts\.net|$root|203\.0\.113|100\.64\.|/Users/" >/dev/null &&
+    wrong "printed something private"
+  has ../unstubbed && wrong "$(cat "$root/unstubbed")"
+}
+
+ok() { # ok <scenario> <command...>
+  scenario=$1
+  shift
+  run "$@"
+  [[ $rc -eq 0 ]] || wrong "exit $rc, expected success"
+  check_output
+}
+
+no() { # no <scenario> <expected message> <command...>
+  scenario=$1
+  local message=$2
+  shift 2
+  run "$@"
+  [[ $rc -ne 0 ]] || wrong "succeeded, expected a failure"
+  grep -F "$message" "$W/out" >/dev/null || wrong "no \"$message\""
+  check_output
+}
+
+called() { grep -E "$1" "$W/log" >/dev/null; }
+logged() { called "$1" || wrong "expected: $1"; }
+not_logged() { if called "$1"; then wrong "unexpected: $1"; fi; }
+says() { grep -F "$1" "$W/out" >/dev/null || wrong "no \"$1\""; }
+
+# The refusals below must happen before anything is installed, opened, stopped,
+# restarted, changed or fetched.
+readonly CHANGES='^(ditto|open|kill|launchctl|portico|curl)'
+untouched() { not_logged "$CHANGES"; }
+leftovers() { if compgen -G "$apps/.portico-release-check.*" >/dev/null; then wrong "left staging behind"; fi; }
+
+refused_clean() { # refused_clean <scenario> <message>
+  no "register: $1" "$2" register "$W/candidate.dmg"
+  untouched
+  [[ ! -e "$W/real/Library/Application Support/portico-release-check" ]] || wrong "wrote the marker"
+}
+
+# Who and where.
+fresh
+put uid 0
+refused_clean root "as root"
+fresh
+put real_home "$W/elsewhere"
+refused_clean "another HOME" "real home"
+fresh
+put real_home ""
+refused_clean "unknown home" "real home"
+fresh
+export CFFIXED_USER_HOME="$W/elsewhere"
+refused_clean CFFIXED_USER_HOME "real home"
+
+# Not a clean Mac, or a probe that cannot answer.
+data() { echo "$W/real/Library/Application Support/Portico"; }
+fresh
+mkdir "$(data)"
+refused_clean "data directory" "data already exists"
+fresh
+ln -s "$W/nowhere" "$(data)"
+refused_clean "dangling data link" "data already exists"
+fresh
+put prefs yes
+refused_clean preferences "preferences already exist"
+fresh
+put defaults_broken yes
+refused_clean "defaults error" "could not check for Portico preferences"
+fresh
+put no_gui yes
+refused_clean "no GUI session" "login session"
+fresh
+put job 7
+refused_clean "loaded job" "service is loaded"
+fresh
+put job_rc 5
+refused_clean "launchctl error" "launchd could not say"
+for name in Portico portico-helper portico-service; do
+  fresh
+  put "proc/$name" 7
+  refused_clean "$name running" "$name is running"
+done
+fresh
+put pgrep_broken yes
+refused_clean "pgrep error" "could not be listed"
+fresh
+mkdir "$app"
+refused_clean "installed app" "already exists"
+fresh
+ln -s "$W/nowhere" "$app"
+refused_clean "dangling app link" "already exists"
+fresh
+put indexing "Indexing disabled."
+refused_clean "no Spotlight" "indexing is off"
+fresh
+put copies /Users/x/Portico.app
+refused_clean "another copy" "another copy"
+fresh
+chmod 000 "$W/real/Library/Application Support"
+refused_clean "unreadable support" "Application Support"
+chmod 700 "$W/real/Library/Application Support"
+fresh
+put prefs yes
+refused_clean "points at step 6" "step 6"
+
+# A DMG that cannot be trusted is never copied, and sets nothing up.
+fresh
+rm "$W/candidate.dmg"
+refused_clean "no DMG" "does not exist"
+fresh
+put mount_fails yes
+refused_clean "bad DMG" "could not mount"
+fresh
+put bundle_id com.example.Other
+refused_clean "other app" "is not Portico"
+fresh
+put codesign_rejects yes
+refused_clean "bad signature" "codesign rejects"
+fresh
+put spctl_rejects yes
+refused_clean "not notarized" "Gatekeeper rejects"
+logged detach
+
+# register: success, a safe rerun, and an interrupted first run.
+fresh
+ok "register" register "$W/candidate.dmg"
+logged '^ditto'
+logged '^portico logging disabled'
+logged '^kill'
+[[ -d "$app" ]] || wrong "not installed"
+leftovers
+ok "register rerun" register "$W/candidate.dmg"
+says "continuing an earlier register"
+
+fresh
+mkdir -m 700 "$W/real/Library/Application Support/portico-release-check"
+sha_of "$W/candidate.dmg" >"$W/real/Library/Application Support/portico-release-check/candidate"
+put prefs yes
+ok "register resumes before the service ran" register "$W/candidate.dmg"
+no "register with another DMG" "different DMG" register "$W/previous.dmg"
+rm "$(data)/service/manifest.json"
+: >"$W/log"
+no "register over unfinished data" "Start over" register "$W/candidate.dmg"
+untouched
+rm -rf "$(data)"
+put proc/portico-helper 7
+: >"$W/log"
+no "register resume with an old helper" "older Portico" register "$W/candidate.dmg"
+untouched
+
+# Every later command refuses unless register set the Mac up and the candidate
+# created the data.
+later_commands() { # later_commands <scenario> <message>
+  local command
+  for command in turned-off turned-on "portals previous.dmg" "update candidate.dmg" \
+    "update-turned-off previous.dmg candidate.dmg" public-blocked public-enable public-restart \
+    public-after-reboot public-stop-start public-private "login-item on"; do
+    : >"$W/log"
+    # shellcheck disable=SC2086
+    (
+      cd "$W" || exit
+      run $command
+      exit "$rc"
+    )
+    rc=$?
+    scenario="$command: $1"
+    [[ $rc -ne 0 ]] || wrong "succeeded, expected a refusal"
+    grep -F "$2" "$W/out" >/dev/null || wrong "no \"$2\""
+    untouched
+    check_output
+  done
+}
+checkpoint() { echo "$(data)/service/guard/checkpoint.json"; }
+
+with_portals
+rm -rf "$W/real/Library/Application Support/portico-release-check"
+later_commands "no marker" "register has not run"
+with_portals
+mv "$W/real/Library/Application Support/portico-release-check" "$W/marker"
+ln -s "$W/marker" "$W/real/Library/Application Support/portico-release-check"
+later_commands "marker link" "register has not run"
+with_portals
+echo '{"schema":1,"source":"installation-v4.json","files":{"installation-v4.json":{"present":true},"installation-v5.json":{"present":false}}}' >"$(checkpoint)"
+later_commands "converted data" "not data that a candidate created"
+with_portals
+echo '{"schema":1,"source":"","files":{"installation-v4.json":{"present":true},"installation-v5.json":{"present":false}}}' >"$(checkpoint)"
+later_commands "an original record" "not data that a candidate created"
+with_portals
+rm "$(checkpoint)"
+later_commands "no checkpoint" "not data that a candidate created"
+with_portals
+rm "$(data)/service/manifest.json"
+later_commands "no manifest" "not data that a candidate created"
+with_portals
+echo '{"schema":1,"phase":"staged"}' >"$(data)/service/manifest.json"
+later_commands "uncommitted manifest" "not data that a candidate created"
+with_portals
+echo '{"schema":1}' >"$(data)/service/migration-failed.json"
+later_commands "failed migration" "not data that a candidate created"
+with_portals
+rm -rf "$(data)"
+later_commands "no data" "not data that a candidate created"
+
+# Only the installed app is ever signalled.
+with_portals
+put "exe/$(value proc/Portico)" /Volumes/Portico/Portico.app/Contents/MacOS/Portico
+put pref/BackgroundServiceTurnedOff 1
+stop_service
+no "another Portico is running" "other than" turned-off
+not_logged '^(kill|open)'
+
+# A failed copy leaves the installed app alone.
+with_portals
+put ditto_fails yes
+before=$(sha_of "$app/Contents/Helpers/portico-service")
+no "copy fails" "installed app is unchanged" portals "$W/previous.dmg"
+[[ "$(sha_of "$app/Contents/Helpers/portico-service")" == "$before" ]] || wrong "the installed app changed"
+leftovers
+not_logged '^open'
+
+# portals and update.
+with_portals
+rm -rf "$W/p"
+ok "portals" portals "$W/previous.dmg"
+logged '^portico create release-check 8787'
+logged '^portico login release-stopped --wait'
+logged '^portico stop release-stopped'
+says "login.tailscale.com"
+ok "portals rerun" portals "$W/previous.dmg"
+no "update with the wrong DMG" "not the candidate DMG" update "$W/previous.dmg"
+ok "update" update "$W/candidate.dmg"
+says "same Portal URL"
+no "update again" "already installed" update "$W/candidate.dmg"
+
+with_portals
+no "portals with the candidate" "give the previous build" portals "$W/candidate.dmg"
+untouched
+put page "something else"
+no "portals without the test page" "test page" portals "$W/previous.dmg"
+not_logged '^(ditto|open|kill|portico)'
+
+with_portals
+ok "portals before a URL change" portals "$W/previous.dmg"
+put portal_url https://release-check-1.example.ts.net
+no "update changes the URL" "URL changed" update "$W/candidate.dmg"
+
+# Turn Off and Turn On.
+turn_off() {
+  put pref/BackgroundServiceTurnedOff 1
+  stop_service
+}
+with_portals
+turn_off
+ok "turned off" turned-off
+logged '^open'
+ok "update while turned off" update-turned-off "$W/previous.dmg" "$W/candidate.dmg"
+not_logged '^launchctl'
+put pref/BackgroundServiceTurnedOff 0 && open
+ok "turned on" turned-on
+says "stayed stopped"
+
+with_portals
+put pref/BackgroundServiceTurnedOff 1
+no "Turn Off left the service loaded" "still loaded" turned-off
+with_portals
+stop_service
+no "Turn Off was not saved" "no saved choice" turned-off
+
+# Public Access.
+with_portals
+put ifconfig "inet 100.101.2.3 netmask 0xffffffff"
+for command in public-blocked public-enable public-restart public-after-reboot public-stop-start public-private; do
+  : >"$W/log"
+  no "$command on a tailnet" "on a tailnet" "$command"
+  untouched
+done
+with_portals
+put ifconfig "inet6 fd7a:115c:a1e0::1 prefixlen 48"
+no "on a tailnet over IPv6" "on a tailnet" public-blocked
+untouched
+with_portals
+put ifconfig "inet 100.128.0.1 netmask 0xffffffff"
+ok "100.128 is not a tailnet" public-blocked
+
+with_portals
+portal release-check port 3000
+no "another destination" "does not point at" public-blocked
+not_logged '^portico make-public'
+with_portals
+put page "my home directory"
+no "another page" "test page" public-blocked
+not_logged '^portico make-public'
+
+with_portals
+ok "blocked" public-blocked
+says "not reachable from the internet while Blocked"
+logged '^portico make-public release-check --yes --wait --json'
+
+with_portals
+put leak yes
+no "reachable while private" "reachable from the internet while private" public-blocked
+says "make-private release-check"
+not_logged '^portico make-public'
+
+# Reachable only once it is Blocked.
+with_portals
+eval "real_$(declare -f portico)"
+portico() {
+  [[ "$1" != make-public ]] || put leak yes
+  real_portico "$@"
+}
+no "reachable while Blocked" "reachable from the internet while Blocked" public-blocked
+says "make-private release-check"
+put http_code 502 && portal release-check public private && portal release-check status off && rm "$W/leak"
+no "an error page while Blocked" "http 502" public-blocked
+eval "$(declare -f real_portico | sed 's/^real_portico/portico/')"
+
+with_portals
+put offline yes
+no "offline is not private" "cannot reach the internet" public-blocked
+not_logged '^portico make-public'
+
+with_portals
+put funnel_granted yes
+no "policy already grants Funnel" "already grants Funnel" public-blocked
+says "make-private release-check"
+
+with_portals
+portal release-check public public
+portal release-check status blocked
+no "still blocked" "wait a minute" public-enable
+put funnel_granted yes
+ok "enable" public-enable
+says "the internet gets the test page"
+
+public_enabled
+put http_code 404
+no "never gets the page" "within 30 minutes" public-enable
+public_enabled
+put remote_ip 100.64.0.9
+no "answered over the tailnet" "tailnet address" public-enable
+public_enabled
+put portal_url https://release-check-1.example.ts.net
+no "URL changes when public" "URL changed" public-enable
+
+public_enabled
+ok "service restart" public-restart
+logged '^launchctl kickstart'
+no "not rebooted" "has not restarted" public-after-reboot
+put boot boot-two && put proc/Portico 7
+no "opened after reboot" "Portico is open" public-after-reboot
+rm "$W/proc/Portico" && : >"$W/log"
+ok "after reboot" public-after-reboot
+not_logged '^(open|portico (start|retry-public|make-public))'
+
+public_enabled
+ok "stop and start" public-stop-start
+says "not reachable from the internet after Stop"
+public_enabled
+put leak yes
+no "reachable after Stop" "still reachable from the internet 60s after Stop" public-stop-start
+says "make-private release-check"
+not_logged '^portico start'
+
+public_enabled
+ok "make private" public-private
+says "stayed private"
+logged '^launchctl kickstart'
+public_enabled
+put leak yes
+no "reachable after make-private" "still reachable from the internet 60s after make-private" public-private
+says "make-private release-check"
+public_enabled
+put page ""
+ok "make private without the test page" public-private
+
+# Launch at Login: once before logging out, once after.
+login_again() {
+  rm -f "$W/proc/Portico"
+  start_service
+}
+owned
+put copies "$app"
+ok "login-item on, before" login-item on
+logged '^kill'
+no "not logged out" "not logged out" login-item on
+login_again && open
+ok "login-item on, after" login-item on
+says "opened at login"
+ok "login-item on, a new run" login-item on
+login_again
+no "did not open at login" "timed out" login-item on
+
+ok "login-item off, before" login-item off
+login_again
+ok "login-item off, after" login-item off
+ok "login-item off again, before" login-item off
+login_again && open
+no "opened although disabled" "although" login-item off
+
+owned
+put copies "$(printf '%s\n%s' "$app" /Users/x/Portico.app)"
+no "two copies" "exactly one copy" login-item on
+untouched
+no "bad argument" "login-item on" login-item maybe
+
+[[ ! -e "$root/unstubbed" ]] || {
+  cat "$root/unstubbed" >&2
+  failures=$((failures + 1))
+}
+if ((failures > 0)); then
+  echo "$failures release-check expectations failed" >&2
+  exit 1
+fi
+echo "release-check tests passed"

@@ -16,7 +16,7 @@ row it matches:
 | Changed path | macOS jobs |
 | --- | --- |
 | `.github/workflows/**`, `Scripts/select-ci.py`, `Scripts/test-select-ci.py` | all |
-| `docs/**`, `website/**`, `Brand/**`, root `*.md`, `LICENSE`, `Scripts/test-release.py`, `Scripts/verify-website.py`, `Scripts/test-ui-in-vm.sh`, `Scripts/package-linux.sh`, `Scripts/test-linux-package.sh` | none |
+| `docs/**`, `website/**`, `Brand/**`, root `*.md`, `LICENSE`, `Scripts/test-release.py`, `Scripts/verify-website.py`, `Scripts/test-ui-in-vm.sh`, `Scripts/package-linux.sh`, `Scripts/test-linux-package.sh`, `Scripts/release-check.sh`, `Scripts/test-release-check.sh` | none |
 | `helper/cmd/portico/**/*_test.go`, `helper/packaging/linux/**`, `helper/**/*_linux.go`, `*_other.go` and their tests | none |
 | `Portico/**`, `PorticoLauncher/**`, `project.yml`, `fastlane/**`, `Gemfile`, `Gemfile.lock`, `Scripts/generate-xcode-project.sh`, `Scripts/verify-xcode-project-generation.sh`, `Scripts/build-helper.sh`, `helper/cmd/portico/**` | Swift, Service registration |
 | `PorticoTests/**`, `PorticoUITests/**`, `Scripts/smoke-test-local-app.sh`, `.gitignore` | Swift |
