@@ -25,32 +25,36 @@ readonly PAGE=portico-release-check
 # Reached to tell "the Portal is private" from "this Mac is offline".
 readonly CONTROL_URL=https://www.apple.com/library/test/success.html
 
-work="" mounted="" staging="" public_phase="" reported=""
+work="" mounted="" staging="" public_phase=""
 
 pass() { echo "PASS: $*"; }
 info() { echo "INFO: $*"; }
-# To stderr, so that a FAIL inside $(...) is still seen.
+# To stderr, so that a FAIL inside $(...) is still seen. Status 70 tells cleanup
+# that the FAIL line is already out, even from a subshell; it then exits 1.
 fail() {
-  reported=yes
   echo "FAIL: $*" >&2
-  exit 1
+  exit 70
 }
 
 cleanup() {
   local status=$?
   set +e
   if [[ -n "$staging" ]]; then
-    [[ -e "$staging/old.app" && ! -e "$app" ]] && mv "$staging/old.app" "$app"
-    rm -rf "$staging"
+    if [[ -e "$staging/old.app" && ! -e "$app" ]] && ! mv "$staging/old.app" "$app" 2>/dev/null; then
+      echo "Your previous app is at $staging/old.app; move it back to $app" >&2
+    else
+      rm -rf "$staging"
+    fi
   fi
   [[ -n "$mounted" ]] && hdiutil detach "$mounted" >/dev/null 2>&1
   [[ -n "$work" ]] && rm -rf "$work"
   if ((status != 0)); then
-    [[ -n "$reported" ]] || echo "FAIL: the command stopped before it finished" >&2
+    ((status == 70)) || echo "FAIL: the command stopped before it finished" >&2
     if [[ -n "$public_phase" ]]; then
       echo "The Portal may be public. To make it private: \"$app/Contents/Helpers/portico\" make-private $PORTAL" >&2
     fi
   fi
+  ((status != 70)) || exit 1
 }
 
 # --- Who and where -----------------------------------------------------------
@@ -106,7 +110,9 @@ require_clean_mac() {
   rc=0
   out=$(defaults read "$BUNDLE_ID" 2>&1) || rc=$?
   ((rc != 0)) || fail "refused: Portico preferences already exist. $NOT_HERE"
-  [[ "$out" == *"does not exist"* ]] || fail "refused: could not check for Portico preferences. $NOT_HERE"
+  # macOS 27 changed the wording.
+  [[ "$out" == *"Domain $BUNDLE_ID does not exist"* || "$out" == *"Domain '$BUNDLE_ID' not found."* ]] ||
+    fail "refused: could not check for Portico preferences. $NOT_HERE"
   require_gui_session
   job_absent || fail "refused: the Portico service is loaded, or launchd could not say. $NOT_HERE"
   for name in Portico portico-helper portico-service; do
@@ -247,9 +253,18 @@ mount_dmg() { # mount_dmg <dmg>
 
 mounted_service() { sha_of "$mounted/Portico.app/Contents/Helpers/portico-service"; }
 
-# Replaces the installed app with the mounted one, or leaves it as it was.
-install_mounted() {
-  quit_app
+same_build() { [[ ! -L "$app" ]] && diff -rq "$mounted/Portico.app" "$app" >/dev/null 2>&1; }
+
+# The app leaves a service alone while the recorded identity matches, even if its
+# process still runs a file that an interrupted install removed.
+restart_stale_service() {
+  [[ -n "$(service_pid)" ]] || return 0
+  ! service_running || return 0
+  [[ "$(registered_identity)" == "$(sha_of "$app/Contents/Helpers/portico-service")" ]] || return 0
+  launchctl kickstart -k "$job" || fail "could not restart the service"
+}
+
+copy_mounted() {
   staging=$(mktemp -d "$apps/.portico-release-check.XXXXXX")
   ditto "$mounted/Portico.app" "$staging/Portico.app" >/dev/null 2>&1 ||
     fail "could not copy Portico to $apps; the installed app is unchanged"
@@ -259,10 +274,22 @@ install_mounted() {
   mv "$staging/Portico.app" "$app" 2>/dev/null || fail "could not move Portico into $apps; $blocked"
   rm -rf "$staging"
   staging=""
+}
+
+# Replaces the installed app with the mounted one, or leaves it as it was.
+install_mounted() {
+  quit_app
+  # Copying the same build again would leave the service running a removed file.
+  if same_build; then
+    verify_app "$app" "that is installed"
+  else
+    copy_mounted
+  fi
   hdiutil detach "$mounted" >/dev/null 2>&1 || info "the DMG stayed mounted; eject it in Finder"
   mounted=""
   rm -rf "$work"
   work=""
+  restart_stale_service
 }
 
 require_dmg() { [[ -f "$1" ]] || fail "that DMG file does not exist"; }
@@ -306,6 +333,12 @@ portal_exists() {
 portal_online() {
   try_portal "$1" &&
     [[ "$(field portal.connection.state)" == online && "$(field portal.connection.freshness)" == current ]]
+}
+
+require_stayed_stopped() {
+  read_portal "$STOPPED_PORTAL"
+  [[ "$(field portal.desiredState)" == stopped && "$(field portal.connection.state)" != online ]] ||
+    fail "$STOPPED_PORTAL did not stay stopped"
 }
 
 portal_public_is() { # portal_public_is <mode> <status>
@@ -357,10 +390,14 @@ require_off_tailnet() {
 
 # Sets probe to "page", "none" (no HTTP response) or "http <code>".
 probe_portal() {
-  local url out last code address
+  local url host resolved out last code address
   read_portal "$PORTAL"
   url=$(field portal.connection.portalURL)
   [[ "$url" == https://* ]] || fail "the Portal has no URL"
+  # Asked of the system as well: curl reports no address when it cannot connect.
+  host=${url#https://}
+  resolved=$(dscacheutil -q host -a name "${host%%/*}" 2>/dev/null) || fail "could not look up the Portal's address"
+  resolved=$(awk '$1 == "ip_address:" || $1 == "ipv6_address:" { print $2 }' <<<"$resolved")
   # The last line is curl's status code and the address it reached, if any.
   out=$(curl -q -sS --noproxy '*' -m 20 -w '\n%{http_code} %{remote_ip}' "$url" 2>/dev/null) || true
   last=${out##*$'\n'}
@@ -372,13 +409,15 @@ probe_portal() {
     200) if [[ "${out%$'\n'}" == "$PAGE" ]]; then probe=page; else probe="http 200 without the test page"; fi ;;
     *) probe="http $code" ;;
   esac
-  if [[ "$probe" != none ]] && grep -E "^($TAILNET_ADDRESS)" <<<"$address" >/dev/null; then
+  if grep -E "^($TAILNET_ADDRESS)" <<<"$address"$'\n'"$resolved" >/dev/null; then
     fail "the Portal resolved to a tailnet address, so this Mac is not testing public access"
   fi
 }
 
+# The page itself: an error page or a captive portal is not the internet.
 control_works() {
-  curl -q -sS --noproxy '*' -m 20 -o /dev/null "$CONTROL_URL" 2>/dev/null
+  local body
+  body=$(curl -q -fsS --noproxy '*' -m 20 "$CONTROL_URL" 2>/dev/null) && [[ "$body" == *"<BODY>Success</BODY>"* ]]
 }
 
 # "Cannot connect" proves nothing on a Mac that cannot reach anything.
@@ -508,8 +547,7 @@ cmd_turned_on() {
   if portal_exists "$PORTAL"; then
     wait_for 120 "$PORTAL to be online" portal_online "$PORTAL"
     require_same_url
-    read_portal "$STOPPED_PORTAL"
-    [[ "$(field portal.desiredState)" == stopped ]] || fail "$STOPPED_PORTAL did not stay stopped"
+    require_stayed_stopped
     pass "$PORTAL is online and $STOPPED_PORTAL stayed stopped"
   fi
 }
@@ -522,7 +560,7 @@ cmd_portals() { # <previous.dmg>
   pid=$(service_pid)
   mount_dmg "$1"
   # On a rerun the previous build is already in, so nothing replaces the service.
-  [[ "$(mounted_service)" != "$(sha_of "$app/Contents/Helpers/portico-service")" ]] || pid=""
+  ! same_build || pid=""
   install_mounted
   open_app
   wait_for_service "$pid"
@@ -549,6 +587,7 @@ cmd_portals() { # <previous.dmg>
 }
 
 registered_identity() { defaults read "$BUNDLE_ID" BackgroundServiceRegisteredIdentity 2>/dev/null || true; }
+identity_is() { [[ "$(registered_identity)" == "$1" ]]; }
 
 cmd_update() { # <candidate.dmg>
   require_owned
@@ -558,7 +597,7 @@ cmd_update() { # <candidate.dmg>
   pid=$(service_pid)
   [[ -n "$pid" ]] || fail "the service is not running"
   hash=$(sha_of "$app/Contents/Helpers/portico-service")
-  [[ "$(registered_identity)" == "$hash" ]] || fail "the recorded service identity does not match the installed service"
+  [[ "$(registered_identity)" == "$hash" ]] || fail "the recorded service identity does not match the installed service; run portals again"
   pass "before: recorded identity matches the installed service"
   portal_online "$PORTAL" || fail "$PORTAL is not online; run portals first"
   require_same_url
@@ -575,14 +614,12 @@ cmd_update() { # <candidate.dmg>
   open_app
   wait_for_service "$pid"
   pass "the service was replaced (new process)"
-  [[ "$(registered_identity)" == "$new" ]] || fail "the recorded identity is not the candidate's service"
+  wait_for 10 "the recorded identity to be the candidate's service" identity_is "$new"
   pass "recorded identity matches the candidate's service and differs from before"
   wait_for 60 "portico to reach the service" cli_ready
   wait_for 120 "$PORTAL to be online without signing in" portal_online "$PORTAL"
   require_same_url
-  read_portal "$STOPPED_PORTAL"
-  [[ "$(field portal.desiredState)" == stopped && "$(field portal.connection.state)" != online ]] ||
-    fail "$STOPPED_PORTAL did not stay stopped"
+  require_stayed_stopped
   pass "$PORTAL is online without signing in and $STOPPED_PORTAL stayed stopped"
 }
 
@@ -793,12 +830,11 @@ main() {
       public-after-reboot | public-stop-start | public-private) args=0 ;;
     *)
       usage >&2
-      reported=yes
       exit 64
       ;;
   esac
-  [[ $# -eq $args ]] || fail "wrong number of arguments for $name"
   trap cleanup EXIT
+  [[ $# -eq $args ]] || fail "wrong number of arguments for $name"
   info "release-check $name, macOS $(sw_vers -productVersion)"
   "cmd_${name//-/_}" "$@"
 }

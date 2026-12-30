@@ -80,22 +80,25 @@ uploads the DMG to Apple's notary service and publishes nothing. Do not use the
 `mac release` lane or the workflow.
 
 On a clean checkout of the commit you want to release, with Xcode 26.3, XcodeGen
-and Ruby 3.3, and a Developer ID Application certificate in your keychain:
+and Ruby 3.3, and a Developer ID Application certificate in your keychain, run
+the following. `git status` must print nothing, `find-identity` must list the
+certificate, `go1.26.5` is the release workflow's Go version and `VERSION` is an
+unpublished `0.x.y`:
 
 ```shell
 git fetch origin && git switch --detach origin/main
-git status --porcelain          # must print nothing
+git status --porcelain
 git rev-parse HEAD
-export GOTOOLCHAIN=go1.26.5     # the release workflow's Go version
+export GOTOOLCHAIN=go1.26.5
 export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
-security find-identity -v -p codesigning   # needs "Developer ID Application"
+security find-identity -v -p codesigning
 bundle install
 
 export APPLE_NOTARY_KEY_BASE64="$(base64 < /path/to/AuthKey_….p8)"
 export APPLE_NOTARY_KEY_ID=…
 export APPLE_NOTARY_ISSUER_ID=…
 
-VERSION=0.0.3                   # an unpublished 0.x.y
+VERSION=0.0.3
 bundle exec fastlane mac build version:$VERSION
 bundle exec fastlane mac build version:$VERSION \
   output_directory:"$PWD/.build/release-previous"
@@ -297,14 +300,14 @@ Items. **Record** the status Portico shows. Then run this, log out and in withou
 opening Portico, and run it again:
 
 ```shell
-bash release-check.sh login-item on     # before logging out, and again after
+bash release-check.sh login-item on
 ```
 
 Open Portico, click **Disable Launch at Login**, **record** the status, and do
 the same:
 
 ```shell
-bash release-check.sh login-item off    # before logging out, and again after
+bash release-check.sh login-item off
 ```
 
 **If it fails:** **Unavailable** means macOS cannot resolve this copy, usually
@@ -363,14 +366,20 @@ yourself.
    ```shell
    shasum -a 256 candidate.dmg
    m=$(mktemp -d)
+   n=$(mktemp -d /Applications/.portico-upgrade.XXXXXX)
    hdiutil attach -readonly -nobrowse -mountpoint "$m" candidate.dmg &&
      codesign --verify --deep --strict "$m/Portico.app" &&
      spctl --assess --type execute "$m/Portico.app" &&
-     ditto "$m/Portico.app" /Applications/Portico-new.app &&
-     rm -rf /Applications/Portico.app &&
-     mv /Applications/Portico-new.app /Applications/Portico.app &&
-     hdiutil detach "$m"
+     ditto "$m/Portico.app" "$n/Portico.app" &&
+     mv /Applications/Portico.app "$n/old.app" &&
+     { mv "$n/Portico.app" /Applications/Portico.app && echo installed ||
+       mv "$n/old.app" /Applications/Portico.app; }
+   hdiutil detach "$m"
+   test -d /Applications/Portico.app && rm -rf "$n"
    ```
+
+   **Expected:** `installed`. Without it, do not go on: your old app is still in
+   `/Applications`, or, if it is not, in the `.portico-upgrade` folder there.
 
 7. Open it. **This is the step that converts your data.** Allow it in Login Items
    if macOS asks.
@@ -384,14 +393,18 @@ yourself.
    ```shell
    p=/Applications/Portico.app/Contents/Helpers/portico
    $p list
-   $p status <portal>       # private output: do not paste it anywhere
+   $p status <portal>
    cd ~/Library/Application\ Support/Portico
-   ls -lO installation-v4.json installation-v5.json    # both show uchg
-   cat installation-v4.json; echo   # {"version":2147483647,"porticoServiceGuard":1}
+   ls -lO installation-v4.json installation-v5.json
+   cat installation-v4.json; echo
    test -f service/manifest.json && echo committed
    ```
 
-   **Expected:** the Portal is `online` with the same Assigned Name and URL,
+   Do not paste the `status` output anywhere.
+
+   **Expected:** both files show `uchg`, the `cat` prints
+   `{"version":2147483647,"porticoServiceGuard":1}`, the last line prints
+   `committed`, the Portal is `online` with the same Assigned Name and URL,
    without signing in, and `Public access` is `private`. The node ID hash and
    HTTPS status are unchanged.
 9. Run `osascript -e 'quit app id "dev.chrisbanes.Portico"'`. **Expected:** the
@@ -418,11 +431,21 @@ still records 0.0.2. Leave the cask alone until the release is published.
 For a spare Mac where `register` refuses to continue, or before running it with
 another candidate. First click **Turn Off** in Settings if Portico still opens,
 and **Disable Launch at Login** if it is on. Remove any test Portals and delete
-their devices in the Tailscale admin console. The commands do nothing on a Mac
-the script did not set up; never run their contents anywhere else.
+their devices in the Tailscale admin console.
+
+> [!CAUTION]
+> This deletes Portico, its data and its keys for good. Run it only on the spare
+> Mac. The script's marker does not prove the data is disposable, because v0.0.2
+> may have been installed since. So the commands also stop if they find a v0.0.2
+> record, converted or not.
 
 ```shell
-test -d ~/Library/Application\ Support/portico-release-check && {
+d=~/Library/Application\ Support/Portico
+real=$(grep -L porticoServiceGuard "$d/installation-v4.json" "$d/installation-v5.json" 2>/dev/null
+  ls "$d/service/guard/originals" 2>/dev/null)
+if [ -n "$real" ]; then
+  echo "STOP: this Mac holds real Portico data"
+elif test -d ~/Library/Application\ Support/portico-release-check; then
   launchctl bootout gui/$(id -u)/dev.chrisbanes.Portico.Service
   osascript -e 'quit app id "dev.chrisbanes.Portico"'
   chflags -R nouchg ~/Library/Application\ Support/Portico
@@ -430,11 +453,12 @@ test -d ~/Library/Application\ Support/portico-release-check && {
     ~/Library/Application\ Support/dev.chrisbanes.Portico \
     ~/Library/Application\ Support/portico-release-check
   defaults delete dev.chrisbanes.Portico
-}
+fi
 ```
 
-Errors from parts that are already gone are fine. If `register` still refuses,
-erase that macOS install.
+Errors from parts that are already gone are fine. If it prints `STOP`, or
+`register` still refuses, erase that macOS install, after saving any data you
+want from it.
 
 ## After publishing
 

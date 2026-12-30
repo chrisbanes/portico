@@ -14,7 +14,7 @@ trap 'rm -rf "$root"' EXIT
 
 bin="$root/bin"
 mkdir "$bin"
-for tool in awk cat chmod cp grep ln ls mkdir mktemp mv plutil rm sed shasum; do
+for tool in awk cat chmod cp diff grep ln ls mkdir mktemp mv plutil rm sed shasum; do
   ln -s "$(command -v "$tool")" "$bin/$tool"
 done
 for tool in codesign curl date defaults ditto dscacheutil hdiutil id ifconfig launchctl lsof mdfind mdutil \
@@ -40,14 +40,39 @@ next_pid() {
 }
 
 id() { if [[ "$1" == -u ]]; then value uid; else echo tester; fi; }
-dscacheutil() { echo "name: tester" && echo "dir: $(value real_home)"; }
+dscacheutil() {
+  if [[ "$2" == host ]]; then value resolved || true; else echo "name: tester" && echo "dir: $(value real_home)"; fi
+}
 sw_vers() { echo 27.0; }
-sleep() { put clock $(($(value clock) + $1)); }
+sleep() {
+  put clock $(($(value clock) + $1))
+  ! has late_identity || command mv "$W/late_identity" "$W/pref/BackgroundServiceRegisteredIdentity"
+}
+# As lsof does on macOS, a running process follows its file when that is moved.
+mv() {
+  local f path
+  if [[ "${*: -1}" == "$app" ]]; then
+    has app_locked && return 1
+    if has app_locked_once; then
+      rm "$W/app_locked_once"
+      return 1
+    fi
+  fi
+  command mv "$@" || return
+  for f in "$W"/exe/*; do
+    [[ -f "$f" ]] || continue
+    path=$(cat "$f")
+    [[ "$path" != "$1/"* ]] || echo "$2/${path#"$1"/}" >"$f"
+  done
+}
 date() { if [[ "$1" == -u ]]; then echo 12:00:00; else value clock; fi; }
 ifconfig() { value ifconfig; }
 sysctl() { value boot; }
 mdutil() { value indexing; }
-mdfind() { value copies || true; }
+mdfind() {
+  has mdfind_broken && return 1
+  value copies || true
+}
 codesign() { ! has codesign_rejects; }
 spctl() { ! has spctl_rejects; }
 pgrep() {
@@ -68,7 +93,7 @@ defaults() {
   fi
   if [[ $# -eq 2 ]]; then
     has prefs && return 0
-    echo "Domain $2 does not exist" >&2
+    if has missing_message; then value missing_message >&2; else echo "Domain $2 does not exist" >&2; fi
     return 1
   fi
   cat "$W/pref/$3" 2>/dev/null
@@ -134,7 +159,7 @@ open() {
   [[ "$(value pref/BackgroundServiceTurnedOff)" != 1 ]] || return 0
   hash=$(sha_of "$app/Contents/Helpers/portico-service")
   if ! has job || [[ "$(value pref/BackgroundServiceRegisteredIdentity)" != "$hash" ]]; then start_service; fi
-  put pref/BackgroundServiceRegisteredIdentity "$hash"
+  if has slow_identity; then put late_identity "$hash"; else put pref/BackgroundServiceRegisteredIdentity "$hash"; fi
   seed_data
 }
 
@@ -205,12 +230,15 @@ curl() {
   log "curl $url"
   case "$url" in
     http://127.0.0.1:8787/) value page ;;
-    "$CONTROL_URL") ! has offline ;;
+    "$CONTROL_URL")
+      has offline && return 6
+      if has captive; then echo "<HTML>sign in to this network</HTML>"; else echo "<BODY>Success</BODY>"; fi
+      ;;
     *)
       if ! has offline && { has leak || [[ "$(value "p/release-check/status")" == enabled ]]; }; then
         printf '%s\n\n%s %s' "$PAGE" "$(value http_code)" "$(value remote_ip)"
       else
-        printf '\n000 '
+        printf '\n000 %s' "$(value down_ip)"
         return 6
       fi
       ;;
@@ -313,7 +341,8 @@ no() { # no <scenario> <expected message> <command...>
   local message=$2
   shift 2
   run "$@"
-  [[ $rc -ne 0 ]] || wrong "succeeded, expected a failure"
+  [[ $rc -eq 1 ]] || wrong "exit $rc, expected 1"
+  [[ $(grep -c '^FAIL' "$W/out") -eq 1 ]] || wrong "expected one FAIL line"
   grep -F "$message" "$W/out" >/dev/null || wrong "no \"$message\""
   check_output
 }
@@ -400,6 +429,16 @@ fresh
 put prefs yes
 refused_clean "points at step 6" "step 6"
 
+fresh
+put missing_message "Error: Domain 'dev.chrisbanes.Portico' not found."
+ok "macOS 27 wording" register "$W/candidate.dmg"
+fresh
+put missing_message "Error: Domain 'com.example.Other' not found."
+refused_clean "another domain not found" "could not check for Portico preferences"
+fresh
+put mdfind_broken yes
+refused_clean "Spotlight error" "could not be searched"
+
 # A DMG that cannot be trusted is never copied, and sets nothing up.
 fresh
 rm "$W/candidate.dmg"
@@ -426,8 +465,20 @@ logged '^portico logging disabled'
 logged '^kill'
 [[ -d "$app" ]] || wrong "not installed"
 leftovers
+not_logged '^launchctl kickstart'
+: >"$W/log"
 ok "register rerun" register "$W/candidate.dmg"
 says "continuing an earlier register"
+not_logged '^(ditto|launchctl kickstart)'
+echo changed >"$app/Contents/MacOS/Portico"
+ok "register over another build with the same service" register "$W/candidate.dmg"
+logged '^ditto'
+logged '^launchctl kickstart'
+put "exe/$(value job)" /removed
+: >"$W/log"
+ok "register with the service running a removed file" register "$W/candidate.dmg"
+not_logged '^ditto'
+logged '^launchctl kickstart'
 
 fresh
 mkdir -m 700 "$W/real/Library/Application Support/portico-release-check"
@@ -483,6 +534,19 @@ with_portals
 echo '{"schema":1,"source":"","files":{"installation-v4.json":{"present":true},"installation-v5.json":{"present":false}}}' >"$(checkpoint)"
 later_commands "an original record" "not data that a candidate created"
 with_portals
+echo '{"schema":1,"source":"","files":{"installation-v4.json":{"present":false},"installation-v5.json":{"present":true}}}' >"$(checkpoint)"
+later_commands "an original v5 record" "not data that a candidate created"
+with_portals
+echo '{"schema":2,"source":"","files":{"installation-v4.json":{"present":false},"installation-v5.json":{"present":false}}}' >"$(checkpoint)"
+later_commands "unknown checkpoint schema" "not data that a candidate created"
+with_portals
+echo '{"schema":2,"phase":"committed"}' >"$(data)/service/manifest.json"
+later_commands "unknown manifest schema" "not data that a candidate created"
+with_portals
+command mv "$(data)" "$W/linked"
+ln -s "$W/linked" "$(data)"
+later_commands "data link" "not data that a candidate created"
+with_portals
 rm "$(checkpoint)"
 later_commands "no checkpoint" "not data that a candidate created"
 with_portals
@@ -523,10 +587,13 @@ logged '^portico create release-check 8787'
 logged '^portico login release-stopped --wait'
 logged '^portico stop release-stopped'
 says "login.tailscale.com"
+: >"$W/log"
 ok "portals rerun" portals "$W/previous.dmg"
+not_logged '^(ditto|launchctl kickstart)'
 no "update with the wrong DMG" "not the candidate DMG" update "$W/previous.dmg"
 ok "update" update "$W/candidate.dmg"
 says "same Portal URL"
+not_logged '^launchctl kickstart'
 no "update again" "already installed" update "$W/candidate.dmg"
 
 with_portals
@@ -540,6 +607,32 @@ with_portals
 ok "portals before a URL change" portals "$W/previous.dmg"
 put portal_url https://release-check-1.example.ts.net
 no "update changes the URL" "URL changed" update "$W/candidate.dmg"
+
+# An update interrupted after the copy: the new build is installed, but the old
+# service still runs and is still the recorded one.
+with_portals
+echo service-previous >"$W/old-service"
+put pref/BackgroundServiceRegisteredIdentity "$(sha_of "$W/old-service")"
+put "exe/$(value job)" /removed
+no "update after an interrupted one" "run portals again" update "$W/candidate.dmg"
+ok "portals after an interrupted update" portals "$W/previous.dmg"
+logged '^launchctl kickstart'
+
+with_portals
+ok "portals" portals "$W/previous.dmg"
+put slow_identity yes
+ok "identity recorded late" update "$W/candidate.dmg"
+
+with_portals
+put app_locked_once yes
+before=$(sha_of "$app/Contents/Helpers/portico-service")
+no "the new app cannot be moved in" "could not move Portico" portals "$W/previous.dmg"
+[[ "$(sha_of "$app/Contents/Helpers/portico-service")" == "$before" ]] || wrong "the old app is not back"
+leftovers
+with_portals
+put app_locked yes
+no "nothing can be moved in" "Your previous app is at $apps/.portico-release-check." portals "$W/previous.dmg"
+compgen -G "$apps/.portico-release-check.*/old.app" >/dev/null || wrong "deleted the old app"
 
 # Turn Off and Turn On.
 turn_off() {
@@ -555,6 +648,8 @@ not_logged '^launchctl'
 put pref/BackgroundServiceTurnedOff 0 && open
 ok "turned on" turned-on
 says "stayed stopped"
+portal release-stopped state online
+no "a stopped Portal connected" "did not stay stopped" turned-on
 
 with_portals
 put pref/BackgroundServiceTurnedOff 1
@@ -615,6 +710,23 @@ eval "$(declare -f real_portico | sed 's/^real_portico/portico/')"
 with_portals
 put offline yes
 no "offline is not private" "cannot reach the internet" public-blocked
+not_logged '^portico make-public'
+
+with_portals
+put captive yes
+no "a captive portal is not the internet" "cannot reach the internet" public-blocked
+not_logged '^portico make-public'
+
+# Stale split DNS, with and without curl reporting an address.
+with_portals
+put down_ip 100.64.0.9
+no "tailnet address without a response" "tailnet address" public-blocked
+with_portals
+put resolved "ip_address: 100.101.2.3"
+no "name resolves to the tailnet" "tailnet address" public-blocked
+with_portals
+put resolved "ipv6_address: fd7a:115c:a1e0::9"
+no "name resolves to the tailnet over IPv6" "tailnet address" public-blocked
 not_logged '^portico make-public'
 
 with_portals
