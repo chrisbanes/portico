@@ -426,15 +426,26 @@ final class PortalController: ObservableObject {
     }
 
     private func notePublicAccess(since previous: ServiceSnapshot?) {
-        func status(_ portal: ServicePortal) -> PortalPublicAccessStatus? {
-            portal.lifecycle == .active && portal.publicAccess == .public ? portal.connection?.publicAccessStatus : nil
-        }
-        for portal in portals where portal.connection?.freshness == .current {
-            guard let old = previous?.portals.first(where: { $0.id == portal.id }), status(portal) != status(old) else { continue }
-            switch status(portal) {
-            case .enabled: announce(PorticoAnnouncement.text(for: .publicAccessEnabled))
-            case .blocked: announce(PorticoAnnouncement.text(for: .publicAccessBlocked))
-            case .off, .publishing, nil: break
+        guard let previous else { return }
+        for portal in portals where portal.lifecycle == .active {
+            guard let old = previous.portals.first(where: { $0.id == portal.id && $0.lifecycle == .active }),
+                  let currentStatus = portal.connection?.publicAccessStatus
+            else { continue }
+            let previousStatus = old.connection?.publicAccessStatus
+            guard currentStatus != previousStatus else { continue }
+            switch currentStatus {
+            case .off:
+                guard let previousStatus, previousStatus != .off else { continue }
+                announce(PorticoAnnouncement.text(for: .publicAccessOff(portalName: portal.name)))
+            case .publishing:
+                guard portal.publicAccess == .public, portal.connection?.freshness == .current else { continue }
+                announce(PorticoAnnouncement.text(for: .publicAccessPublishing(portalName: portal.name)))
+            case .enabled:
+                guard portal.publicAccess == .public, portal.connection?.freshness == .current else { continue }
+                announce(PorticoAnnouncement.text(for: .publicAccessEnabled(portalName: portal.name)))
+            case .blocked:
+                guard portal.publicAccess == .public, portal.connection?.freshness == .current else { continue }
+                announce(PorticoAnnouncement.text(for: .publicAccessBlocked(portalName: portal.name)))
             }
         }
     }
@@ -1009,6 +1020,8 @@ final class PortalController: ObservableObject {
             name: portal.name,
             desired: portal.desiredState,
             tailscale: portal.connection?.state,
+            publicAccess: portal.publicAccess,
+            publicAccessStatus: portal.connection?.publicAccessStatus,
             reachability: portal.reachability ?? .unknown,
             stale: isStale(portal)
         ))

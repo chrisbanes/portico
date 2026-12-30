@@ -10,6 +10,7 @@ struct PortalPresentation {
 
     static let publicAccessWarning = "Anyone on the internet who has the URL can use a public Portal. Your tailnet policy does not protect public traffic, so the Local App needs its own security."
     static let publicAccessGuidance = "Only your tailnet can use this Portal now. To make it public, a tailnet administrator must allow Funnel for the Portal device and enable MagicDNS and HTTPS certificates. Portico cannot change these settings. Then retry."
+    static let publicAccessEnabledNote = "Enabled means the public listener is set up; it does not prove that the internet can reach this Portal. Public DNS for a new name can take a while."
     static let remoteAppCannotBePublic = "A Remote App cannot be public."
     static let remoteAppNeedsPrivate = "Make this Portal private before choosing a Remote App."
 
@@ -187,8 +188,10 @@ enum PorticoAnnouncementEvent {
     case serviceConnected
     case serviceTerminalFailure
     case portalOnline
-    case publicAccessEnabled
-    case publicAccessBlocked
+    case publicAccessOff(portalName: String)
+    case publicAccessPublishing(portalName: String)
+    case publicAccessEnabled(portalName: String)
+    case publicAccessBlocked(portalName: String)
     case removalSucceeded
     case removalFailed
     case preferenceRestartCompleted
@@ -201,8 +204,10 @@ enum PorticoAnnouncement {
         case .serviceConnected: "Service connected."
         case .serviceTerminalFailure: "Service unavailable."
         case .portalOnline: "Portal online."
-        case .publicAccessEnabled: "Public Access enabled."
-        case .publicAccessBlocked: "Public Access blocked."
+        case let .publicAccessOff(portalName): "Public Access off for Portal “\(portalName)”."
+        case let .publicAccessPublishing(portalName): "Public Access publishing for Portal “\(portalName)”."
+        case let .publicAccessEnabled(portalName): "Public Access enabled for Portal “\(portalName)”."
+        case let .publicAccessBlocked(portalName): "Public Access blocked for Portal “\(portalName)”."
         case .removalSucceeded: "Portal removal completed."
         case .removalFailed: "Portal removal failed."
         case .preferenceRestartCompleted: "Logging preference restart completed."

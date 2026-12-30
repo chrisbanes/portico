@@ -14,6 +14,8 @@ final class DiagnosticsTests: XCTestCase {
                 name: "hermes",
                 desired: .enabled,
                 tailscale: .online,
+                publicAccess: .public,
+                publicAccessStatus: .enabled,
                 reachability: .reachable,
                 stale: index.isMultiple(of: 2)
             ))
@@ -31,7 +33,7 @@ final class DiagnosticsTests: XCTestCase {
         )
         for value in [
             "Portico 1.2 (34)", "Management protocol 1", "Service: Service unavailable",
-            "The service's own report", "Portal hermes: desired enabled, Tailscale online, reachability reachable, facts stale",
+            "The service's own report", "Portal hermes: desired enabled, Tailscale online, Public Access public (enabled), reachability reachable, facts stale",
         ] {
             XCTAssertTrue(report.contains(value), value)
         }
@@ -91,14 +93,41 @@ final class DiagnosticsTests: XCTestCase {
         ])
     }
 
+    func testPublicAccessModeAndStatusChangesRecordNewHistoryEntries() {
+        let history = DiagnosticHistory()
+
+        history.record(portalEvent("hermes", publicAccess: .private, publicAccessStatus: .off))
+        history.record(portalEvent("hermes", publicAccess: .private, publicAccessStatus: .off))
+        history.record(portalEvent("hermes", publicAccess: .public, publicAccessStatus: .off))
+        history.record(portalEvent("hermes", publicAccess: .public, publicAccessStatus: .publishing))
+        history.record(portalEvent("hermes", publicAccess: .public, publicAccessStatus: .blocked))
+        history.record(portalEvent("hermes", publicAccess: .public, publicAccessStatus: nil))
+
+        XCTAssertEqual(history.entries.count, 5)
+        let report = DiagnosticReportRenderer.render(
+            versions: DiagnosticVersions(porticoShort: "1.2", porticoBuild: "34"),
+            status: .connected,
+            serviceReport: nil,
+            history: history.entries
+        )
+        XCTAssertTrue(report.contains("Public Access private (off)"), report)
+        XCTAssertTrue(report.contains("Public Access public (publishing)"), report)
+        XCTAssertTrue(report.contains("Public Access public (blocked)"), report)
+        XCTAssertTrue(report.contains("Public Access public (unknown)"), report)
+    }
+
     private func portalEvent(
         _ name: String,
-        tailscale: PortalTailscaleState = .online
+        tailscale: PortalTailscaleState = .online,
+        publicAccess: PortalPublicAccess = .private,
+        publicAccessStatus: PortalPublicAccessStatus? = .off
     ) -> DiagnosticEvent {
         .portal(
             name: name,
             desired: .enabled,
             tailscale: tailscale,
+            publicAccess: publicAccess,
+            publicAccessStatus: publicAccessStatus,
             reachability: .reachable,
             stale: false
         )

@@ -106,14 +106,19 @@ final class PortalPresentationTests: XCTestCase {
         for fact in ["Only your tailnet", "tailnet administrator", "allow Funnel", "MagicDNS", "HTTPS certificates", "Portico cannot change", "retry"] {
             XCTAssertTrue(PortalPresentation.publicAccessGuidance.contains(fact), fact)
         }
+        for fact in ["public listener is set up", "does not prove", "internet can reach", "public DNS", "take a while"] {
+            XCTAssertTrue(PortalPresentation.publicAccessEnabledNote.localizedCaseInsensitiveContains(fact), fact)
+        }
     }
 
     func testAnnouncementsAreFixedAndContainNoRuntimeFacts() {
         XCTAssertEqual(PorticoAnnouncement.text(for: .serviceConnected), "Service connected.")
         XCTAssertEqual(PorticoAnnouncement.text(for: .serviceTerminalFailure), "Service unavailable.")
         XCTAssertEqual(PorticoAnnouncement.text(for: .portalOnline), "Portal online.")
-        XCTAssertEqual(PorticoAnnouncement.text(for: .publicAccessEnabled), "Public Access enabled.")
-        XCTAssertEqual(PorticoAnnouncement.text(for: .publicAccessBlocked), "Public Access blocked.")
+        XCTAssertEqual(PorticoAnnouncement.text(for: .publicAccessOff(portalName: "first")), "Public Access off for Portal “first”.")
+        XCTAssertEqual(PorticoAnnouncement.text(for: .publicAccessPublishing(portalName: "first")), "Public Access publishing for Portal “first”.")
+        XCTAssertEqual(PorticoAnnouncement.text(for: .publicAccessEnabled(portalName: "first")), "Public Access enabled for Portal “first”.")
+        XCTAssertEqual(PorticoAnnouncement.text(for: .publicAccessBlocked(portalName: "first")), "Public Access blocked for Portal “first”.")
         XCTAssertEqual(PorticoAnnouncement.text(for: .removalSucceeded), "Portal removal completed.")
         XCTAssertEqual(PorticoAnnouncement.text(for: .removalFailed), "Portal removal failed.")
         XCTAssertEqual(PorticoAnnouncement.text(for: .preferenceRestartCompleted), "Logging preference restart completed.")

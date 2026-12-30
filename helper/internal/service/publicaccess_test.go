@@ -278,9 +278,21 @@ func TestRealRuntimePublicAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{string(data), report} {
-		if strings.Contains(text, "Funnel") || strings.Contains(text, "tailscale.com") {
-			t.Fatalf("the raw Funnel error is exposed: %s", text)
+	if strings.Contains(string(data), "Funnel") || strings.Contains(string(data), "tailscale.com") {
+		t.Fatalf("the raw Funnel error is exposed in snapshot: %s", data)
+	}
+	for _, raw := range []string{funnelErrorText, "Funnel not available", "tailscale.com", "no-funnel"} {
+		if strings.Contains(report, raw) {
+			t.Fatalf("the raw Funnel error %q is exposed in diagnostics:\n%s", raw, report)
+		}
+	}
+	for _, want := range []string{
+		"  Public Access: public\n",
+		"  Public Access status: blocked\n",
+		"  Public Access guidance: " + publicAccessBlockedGuidance + "\n",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("blocked diagnostics missing %q:\n%s", want, report)
 		}
 	}
 	node.denied.Store(false)
@@ -291,11 +303,98 @@ func TestRealRuntimePublicAccess(t *testing.T) {
 	if got := h.publicAccess(id); got != portal.PublicAccessStatusEnabled {
 		t.Fatalf("status after the retry = %q, want enabled", got)
 	}
+	report, err = h.session.GetDiagnostics(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"  Public Access: public\n",
+		"  Public Access status: enabled\n",
+		"  Public Access guidance: " + publicAccessEnabledGuidance + "\n",
+	} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("enabled diagnostics missing %q:\n%s", want, report)
+		}
+	}
 	if _, err := h.session.SetPublicAccess(h.req(), SetPublicAccessParams{PortalID: id, PublicAccess: portal.PublicAccessModePrivate}); err != nil {
 		t.Fatal(err)
 	}
 	h.settle()
 	if got := h.publicAccess(id); got != portal.PublicAccessStatusOff || nodes.Load() != 1 {
 		t.Fatalf("status = %q on %d nodes, want off on the original one", got, nodes.Load())
+	}
+	report, err = h.session.GetDiagnostics(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(report, "  Public Access: private\n  Public Access status: off\n") {
+		t.Fatalf("private diagnostics = \n%s", report)
+	}
+	if strings.Contains(report, "Public Access guidance:") {
+		t.Fatalf("private diagnostics should not include guidance:\n%s", report)
+	}
+
+	// Cover remaining Public Access statuses and freshness rules in diagnostics.
+	for name, tc := range map[string]struct {
+		portal     PortalSnapshot
+		want       []string
+		wantAbsent []string
+	}{
+		"public no connection": {
+			portal:     PortalSnapshot{Name: "p", PublicAccess: portal.PublicAccessModePublic},
+			want:       []string{"  Public Access: public\n", "  Public Access status: unknown\n"},
+			wantAbsent: []string{"Public Access guidance:"},
+		},
+		"public publishing": {
+			portal: PortalSnapshot{
+				Name:         "p",
+				PublicAccess: portal.PublicAccessModePublic,
+				Connection:   &Connection{State: portal.StateOnline, PublicAccessStatus: portal.PublicAccessStatusPublishing, Freshness: freshnessCurrent},
+			},
+			want:       []string{"  Public Access: public\n", "  Public Access status: publishing\n"},
+			wantAbsent: []string{"Public Access guidance:"},
+		},
+		"public off": {
+			portal: PortalSnapshot{
+				Name:         "p",
+				PublicAccess: portal.PublicAccessModePublic,
+				Connection:   &Connection{State: portal.StateStopped, PublicAccessStatus: portal.PublicAccessStatusOff, Freshness: freshnessLastKnown},
+			},
+			want:       []string{"  Public Access: public\n", "  Public Access status: off\n"},
+			wantAbsent: []string{"Public Access guidance:"},
+		},
+		"public blocked lastKnown has no guidance": {
+			portal: PortalSnapshot{
+				Name:         "p",
+				PublicAccess: portal.PublicAccessModePublic,
+				Connection:   &Connection{State: portal.StateOnline, PublicAccessStatus: portal.PublicAccessStatusBlocked, Freshness: freshnessLastKnown},
+			},
+			want:       []string{"  Public Access: public\n", "  Public Access status: blocked\n"},
+			wantAbsent: []string{"Public Access guidance:"},
+		},
+		"public enabled lastKnown keeps guidance": {
+			portal: PortalSnapshot{
+				Name:         "p",
+				PublicAccess: portal.PublicAccessModePublic,
+				Connection:   &Connection{State: portal.StateOnline, PublicAccessStatus: portal.PublicAccessStatusEnabled, Freshness: freshnessLastKnown},
+			},
+			want: []string{
+				"  Public Access: public\n",
+				"  Public Access status: enabled\n",
+				"  Public Access guidance: " + publicAccessEnabledGuidance + "\n",
+			},
+		},
+	} {
+		got := renderDiagnostics(Snapshot{Version: 1, Portals: []PortalSnapshot{tc.portal}})
+		for _, want := range tc.want {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: missing %q in:\n%s", name, want, got)
+			}
+		}
+		for _, absent := range tc.wantAbsent {
+			if strings.Contains(got, absent) {
+				t.Errorf("%s: unexpected %q in:\n%s", name, absent, got)
+			}
+		}
 	}
 }
