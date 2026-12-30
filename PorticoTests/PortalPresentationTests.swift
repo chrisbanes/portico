@@ -111,7 +111,7 @@ final class PortalPresentationTests: XCTestCase {
         }
     }
 
-    func testAnnouncementsAreFixedAndContainNoRuntimeFacts() {
+    func testAnnouncementWording() {
         XCTAssertEqual(PorticoAnnouncement.text(for: .serviceConnected), "Service connected.")
         XCTAssertEqual(PorticoAnnouncement.text(for: .serviceTerminalFailure), "Service unavailable.")
         XCTAssertEqual(PorticoAnnouncement.text(for: .portalOnline), "Portal online.")

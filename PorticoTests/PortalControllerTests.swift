@@ -656,6 +656,36 @@ final class PortalControllerTests: XCTestCase {
         push(13, [firstPortal(.public, .off, .lastKnown, desiredState: .stopped, state: .stopped), newPrivateNoStatus])
         push(14, [firstPortal(.public, .off, .lastKnown, desiredState: .stopped, state: .stopped), newPrivateOff])
         XCTAssertEqual(outcomes().count, 6, "a new private Portal first reporting off is not news")
+
+        // Sequence A: enabled -> no connection facts (reconnect) -> off/current with state error announces off once.
+        push(15, [firstPortal(.public, .enabled)])
+        push(16, [.fixture(id: first.id, name: "first", publicAccess: .public, state: nil)])
+        push(17, [firstPortal(.public, .off, .current, state: .error)])
+        XCTAssertEqual(outcomes().suffix(2), [
+            "Public Access enabled for Portal “first”.",
+            "Public Access off for Portal “first”.",
+        ])
+
+        // Service restart: enabled -> no connection facts -> enabled announces nothing.
+        push(18, [firstPortal(.public, .enabled)])
+        let countBeforeRestart = outcomes().count
+        push(19, [.fixture(id: first.id, name: "first", publicAccess: .public, state: nil)])
+        push(20, [firstPortal(.public, .enabled)])
+        XCTAssertEqual(outcomes().count, countBeforeRestart, "reconnecting to the same enabled status is not news")
+
+        // Sequence B: private/off/lastKnown -> public/publishing/lastKnown -> public/publishing/current announces publishing once.
+        push(21, [firstPortal(.private, .off, .lastKnown)])
+        let countBeforePublish = outcomes().count
+        push(22, [firstPortal(.public, .publishing, .lastKnown)])
+        XCTAssertEqual(outcomes().count, countBeforePublish, "lastKnown publishing is ignored")
+        push(23, [firstPortal(.public, .publishing, .current)])
+        XCTAssertEqual(outcomes().count, countBeforePublish + 1)
+        XCTAssertEqual(outcomes().last, "Public Access publishing for Portal “first”.")
+
+        // Controller-level history wiring: Public Access mode and status reach diagnosticReport().
+        let report = controller.diagnosticReport()
+        XCTAssertTrue(report.contains("Portal first: desired enabled, Tailscale online, Public Access public (enabled)"), report)
+        XCTAssertTrue(report.contains("Portal first: desired enabled, Tailscale online, Public Access private (off)"), report)
     }
 
     // MARK: Compact menu

@@ -203,6 +203,7 @@ final class PortalController: ObservableObject {
     /// The request behind each Portal's one sign-in this app may open.
     private var authenticationRequests: [UUID: UUID] = [:]
     private var requestedRemovals: Set<UUID> = []
+    private var lastPublicAccessStatus: [UUID: PortalPublicAccessStatus] = [:]
     private var creationRequestID: UUID?
     private var loggingRestartPending = false
     private var actionMessage: String?
@@ -426,26 +427,36 @@ final class PortalController: ObservableObject {
     }
 
     private func notePublicAccess(since previous: ServiceSnapshot?) {
-        guard let previous else { return }
-        for portal in portals where portal.lifecycle == .active {
-            guard let old = previous.portals.first(where: { $0.id == portal.id && $0.lifecycle == .active }),
-                  let currentStatus = portal.connection?.publicAccessStatus
+        let activePortals = portals.filter { $0.lifecycle == .active }
+        let activeIDs = Set(activePortals.map(\.id))
+        lastPublicAccessStatus = lastPublicAccessStatus.filter { activeIDs.contains($0.key) }
+
+        if previous == nil {
+            for portal in activePortals {
+                if let status = portal.connection?.publicAccessStatus {
+                    lastPublicAccessStatus[portal.id] = status
+                }
+            }
+            return
+        }
+
+        for portal in activePortals {
+            guard let connection = portal.connection,
+                  let status = connection.publicAccessStatus
             else { continue }
-            let previousStatus = old.connection?.publicAccessStatus
-            guard currentStatus != previousStatus else { continue }
-            switch currentStatus {
-            case .off:
-                guard let previousStatus, previousStatus != .off else { continue }
-                announce(PorticoAnnouncement.text(for: .publicAccessOff(portalName: portal.name)))
-            case .publishing:
-                guard portal.publicAccess == .public, portal.connection?.freshness == .current else { continue }
-                announce(PorticoAnnouncement.text(for: .publicAccessPublishing(portalName: portal.name)))
-            case .enabled:
-                guard portal.publicAccess == .public, portal.connection?.freshness == .current else { continue }
-                announce(PorticoAnnouncement.text(for: .publicAccessEnabled(portalName: portal.name)))
-            case .blocked:
-                guard portal.publicAccess == .public, portal.connection?.freshness == .current else { continue }
-                announce(PorticoAnnouncement.text(for: .publicAccessBlocked(portalName: portal.name)))
+            if connection.freshness == .lastKnown, status != .off { continue }
+            if portal.publicAccess == .private, status != .off { continue }
+
+            let previousStatus = lastPublicAccessStatus[portal.id]
+            guard status != previousStatus else { continue }
+            lastPublicAccessStatus[portal.id] = status
+            if status == .off, previousStatus == nil { continue }
+
+            switch status {
+            case .off: announce(PorticoAnnouncement.text(for: .publicAccessOff(portalName: portal.name)))
+            case .publishing: announce(PorticoAnnouncement.text(for: .publicAccessPublishing(portalName: portal.name)))
+            case .enabled: announce(PorticoAnnouncement.text(for: .publicAccessEnabled(portalName: portal.name)))
+            case .blocked: announce(PorticoAnnouncement.text(for: .publicAccessBlocked(portalName: portal.name)))
             }
         }
     }

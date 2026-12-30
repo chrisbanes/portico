@@ -277,8 +277,9 @@ Before you start:
 11. **Stop.** Open Portico and choose **Stop**. **Expected:** **Public — Off —
     Last Known**, VoiceOver says "Public Access off for Portal “release-check”.",
     and `T` and `P` both fail. Choose **Start**. **Expected:** **Public —
-    Enabled** again without a new warning (VoiceOver says "Public Access enabled
-    for Portal “release-check”."), and both get 200.
+    Enabled** again without a new warning (VoiceOver may say "Public Access
+    publishing for Portal “release-check”." before "Public Access enabled for
+    Portal “release-check”."), and both get 200.
 12. **Make Private.** Choose **Make Private**. **Expected:** **Private — Turning
     off** at most briefly, then **Private — Off**, and VoiceOver says "Public
     Access off for Portal “release-check”."; `P` cannot connect and `T` gets

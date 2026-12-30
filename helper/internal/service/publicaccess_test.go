@@ -333,8 +333,9 @@ func TestRealRuntimePublicAccess(t *testing.T) {
 	if strings.Contains(report, "Public Access guidance:") {
 		t.Fatalf("private diagnostics should not include guidance:\n%s", report)
 	}
+}
 
-	// Cover remaining Public Access statuses and freshness rules in diagnostics.
+func TestPublicAccessDiagnostics(t *testing.T) {
 	for name, tc := range map[string]struct {
 		portal     PortalSnapshot
 		want       []string
