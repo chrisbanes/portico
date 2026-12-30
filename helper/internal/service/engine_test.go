@@ -812,28 +812,62 @@ func TestHostileStatusFactsAreSanitized(t *testing.T) {
 	h.chooseLogging(installation.LoggingEnabled)
 	id := h.create("hermes", localApp(8787))
 	h.factory.runtime().emitStatus(id, portal.StatusEvent{
-		State:          "pwned",
-		StableNodeID:   "nSecret",
-		AssignedName:   "Evil Name",
-		PortalURL:      "https://user:pass@evil.example/?token=1",
-		Addresses:      []string{"100.64.0.1", "not-an-ip", "1.2.3.4; rm -rf", "fe80::1%https://login.example/secret"},
-		MagicDNSSuffix: "evil.example",
+		State:              "pwned",
+		PublicAccessStatus: "https://login.example/hostile-status",
+		StableNodeID:       "nSecret",
+		AssignedName:       "Evil Name",
+		PortalURL:          "https://user:pass@evil.example/?token=1",
+		Addresses:          []string{"100.64.0.1", "not-an-ip", "1.2.3.4; rm -rf", "fe80::1%https://login.example/secret"},
+		MagicDNSSuffix:     "evil.example",
 	})
 	c := h.portal(id).Connection
-	if c.State != portal.StateError || c.AssignedName != "" || c.PortalURL != "" || c.MagicDNSSuffix != "" || !slices.Equal(c.Addresses, []string{"100.64.0.1"}) {
+	if c.State != portal.StateError || c.PublicAccessStatus != "" || c.AssignedName != "" || c.PortalURL != "" || c.MagicDNSSuffix != "" || !slices.Equal(c.Addresses, []string{"100.64.0.1"}) {
 		t.Fatalf("hostile facts reached the snapshot: %+v", c)
 	}
 	report, err := h.session.GetDiagnostics("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{"Evil", "evil.example", "user:pass", "token", "nSecret", "rm -rf", "secret", h.dir} {
+	for _, bad := range []string{"Evil", "evil.example", "user:pass", "token", "nSecret", "rm -rf", "secret", "hostile-status", h.dir} {
 		if strings.Contains(report, bad) {
 			t.Fatalf("diagnostics contain %q:\n%s", bad, report)
 		}
 	}
-	if !strings.Contains(report, "Portal Name: hermes") {
+	if !strings.Contains(report, "Portal Name: hermes") || !strings.Contains(report, "Public Access: private") {
 		t.Fatalf("diagnostics = %s", report)
+	}
+	// renderDiagnostics itself must reject unknown or hostile mode and status strings.
+	direct := renderDiagnostics(Snapshot{
+		Version: 1,
+		Portals: []PortalSnapshot{
+			{
+				Name:         "hostile-public",
+				PublicAccess: portal.PublicAccessModePublic,
+				Connection: &Connection{
+					State:              portal.StateOnline,
+					PublicAccessStatus: "https://evil.example/funnel-error",
+					Freshness:          freshnessCurrent,
+				},
+			},
+			{
+				Name:         "hostile-mode",
+				PublicAccess: "funnel-secret-mode",
+				Connection: &Connection{
+					State:              portal.StateOnline,
+					PublicAccessStatus: "funnel-secret-status",
+					Freshness:          freshnessCurrent,
+				},
+			},
+		},
+	})
+	for _, bad := range []string{"evil.example", "funnel-error", "funnel-secret-mode", "funnel-secret-status"} {
+		if strings.Contains(direct, bad) {
+			t.Fatalf("renderDiagnostics leaked %q:\n%s", bad, direct)
+		}
+	}
+	if !strings.Contains(direct, "Public Access: public\n  Public Access status: unknown\n") ||
+		!strings.Contains(direct, "Public Access: unknown\n") {
+		t.Fatalf("renderDiagnostics did not fall back to unknown:\n%s", direct)
 	}
 	if _, err := h.session.GetDiagnostics(newUUID()); !IsCode(err, CodeNotFound) {
 		t.Fatalf("GetDiagnostics(unknown) = %v", err)

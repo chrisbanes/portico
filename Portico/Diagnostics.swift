@@ -6,6 +6,8 @@ enum DiagnosticEvent: Equatable {
         name: String,
         desired: PortalDesiredState,
         tailscale: PortalTailscaleState?,
+        publicAccess: PortalPublicAccess,
+        publicAccessStatus: PortalPublicAccessStatus?,
         reachability: LocalAppReachabilityState,
         stale: Bool
     )
@@ -28,7 +30,7 @@ final class DiagnosticHistory {
     }
 
     func record(_ event: DiagnosticEvent) {
-        if case let .portal(name, _, _, _, _) = event {
+        if case let .portal(name, _, _, _, _, _, _) = event {
             guard lastPortalEvents[name] != event else { return }
             lastPortalEvents[name] = event
         }
@@ -99,8 +101,8 @@ enum DiagnosticReportRenderer {
         switch event {
         case let .service(status):
             return "Service: \(status.title)"
-        case let .portal(name, desired, tailscale, reachability, stale):
-            return "Portal \(name): desired \(desired.rawValue), Tailscale \(tailscale?.rawValue ?? "unknown"), reachability \(reachability.rawValue), facts \(stale ? "stale" : "current")"
+        case let .portal(name, desired, tailscale, publicAccess, publicAccessStatus, reachability, stale):
+            return "Portal \(name): desired \(desired.rawValue), Tailscale \(tailscale?.rawValue ?? "unknown"), Public Access \(publicAccess.rawValue) (\(publicAccessStatus?.rawValue ?? "unknown")), reachability \(reachability.rawValue), facts \(stale ? "stale" : "current")"
         }
     }
 }

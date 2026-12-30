@@ -235,8 +235,9 @@ Before you start:
 
    **Expected:** **Public — Publishing**, possibly too briefly to see, then
    **Public — Blocked**, with setup guidance, **How to set up Tailscale Funnel**
-   and **Retry Public Access**. VoiceOver says "Public Access blocked." `T` still
-   gets 200; `P` cannot connect.
+   and **Retry Public Access**. VoiceOver says "Public Access publishing for
+   Portal “release-check”." (if Publishing is observed) and "Public Access
+   blocked for Portal “release-check”." `T` still gets 200; `P` cannot connect.
 
    **If `P` can connect while Blocked**, the Portal is exposed without saying so:
    stop the release. If `T` cannot, the private fallback is broken.
@@ -245,11 +246,17 @@ Before you start:
    **Blocked**.
 5. **Diagnostics.** Open **Diagnostics** (⇧⌘D) and choose **Copy Report**.
    **Expected:** no sign-in URL, key, request header or raw Funnel error. The
-   report does not list Public Access state.
+   service report lists Public Access mode (`public`), status (`blocked`), and
+   fixed setup guidance, and the history lists the Portal's Public Access mode
+   and status.
 6. **Retry.** Grant Funnel to the device in the tailnet policy, then choose
-   **Retry Public Access**. **Expected:** **Public — Enabled**, and VoiceOver
-   says "Public Access enabled." **Unverified:** how long a policy change takes
-   to reach the node; if it is still Blocked, wait a minute and retry.
+   **Retry Public Access**. **Expected:** **Public — Enabled**, with the note
+   on the Portal page explaining that Enabled means the public listener is set
+   up, does not prove the internet can reach the Portal, and public DNS for a
+   new name can take a while; VoiceOver says "Public Access publishing for
+   Portal “release-check”." (if Publishing is observed) and "Public Access
+   enabled for Portal “release-check”." **Unverified:** how long a policy change
+   takes to reach the node; if it is still Blocked, wait a minute and retry.
 7. **Same URL, both ways.** **Expected:** the Portal URL is the one from check 1,
    and `T` and `P` both get 200.
 8. **DNS propagation.** Note how long after **Enabled** `P` first succeeds. The
@@ -268,11 +275,15 @@ Before you start:
 10. **Restart of the machine.** Restart, log in, start the Local App again (the
     commands in step 3) and do **not** open Portico. **Expected:** `P` gets 200.
 11. **Stop.** Open Portico and choose **Stop**. **Expected:** **Public — Off —
-    Last Known**, and `T` and `P` both fail. Choose **Start**. **Expected:**
-    **Public — Enabled** again without a new warning, and both get 200.
+    Last Known**, VoiceOver says "Public Access off for Portal “release-check”.",
+    and `T` and `P` both fail. Choose **Start**. **Expected:** **Public —
+    Enabled** again without a new warning (VoiceOver may say "Public Access
+    publishing for Portal “release-check”." before "Public Access enabled for
+    Portal “release-check”."), and both get 200.
 12. **Make Private.** Choose **Make Private**. **Expected:** **Private — Turning
-    off** at most briefly, then **Private — Off**; `P` cannot connect and `T`
-    gets 200. Restart the service as in check 9: it stays private.
+    off** at most briefly, then **Private — Off**, and VoiceOver says "Public
+    Access off for Portal “release-check”."; `P` cannot connect and `T` gets
+    200. Restart the service as in check 9: it stays private.
 
 Then restore your tailnet policy, remove both Portals, delete their devices in
 the Tailscale admin console, turn VoiceOver off and stop the Local App.

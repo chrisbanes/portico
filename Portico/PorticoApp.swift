@@ -723,6 +723,11 @@ private struct SelectedPortalView: View {
                 }
                 .accessibilityIdentifier("selected-public-access-toggle")
             }
+            if portal.publicAccess == .public, portal.connection?.publicAccessStatus == .enabled {
+                Text(PortalPresentation.publicAccessEnabledNote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("selected-public-access-enabled-note")
+            }
             // A last-known block does not prove that only the tailnet has access now.
             if portal.isPublicAccessBlocked, !controller.isStale(portal) {
                 Text(PortalPresentation.publicAccessGuidance)

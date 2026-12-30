@@ -94,6 +94,11 @@ func isSafePortalURL(raw, host string) bool {
 // maxDiagnosticsSize bounds the diagnostics report.
 const maxDiagnosticsSize = 64 << 10
 
+const (
+	publicAccessBlockedGuidance = "To make this Portal public, a tailnet administrator must allow Tailscale Funnel for the Portal device and enable MagicDNS and HTTPS certificates; Portico cannot change these settings, so retry once they are enabled."
+	publicAccessEnabledGuidance = "Enabled means the public listener is set up, not proof that the internet can reach this Portal; public DNS for a new name can take a while."
+)
+
 // renderDiagnostics ports the Portal part of Swift's DiagnosticReportRenderer
 // over sanitized facts only: no credentials, auth URLs, command lines or paths.
 func renderDiagnostics(snapshot Snapshot) string {
@@ -116,6 +121,17 @@ func renderDiagnostics(snapshot Snapshot) string {
 			line(&b, "  MagicDNS suffix", c.MagicDNSSuffix)
 		}
 		fmt.Fprintf(&b, "  Tailscale: %s\n  Facts: %s\n", state, freshness)
+		fmt.Fprintf(&b, "  Public Access: %s\n", safePublicAccessMode(p.PublicAccess))
+		publicStatus := safePublicAccessStatus(p.PublicAccess, p.Connection)
+		line(&b, "  Public Access status", publicStatus)
+		if p.PublicAccess == portal.PublicAccessModePublic {
+			switch {
+			case publicStatus == string(portal.PublicAccessStatusBlocked) && freshness == freshnessCurrent:
+				line(&b, "  Public Access guidance", publicAccessBlockedGuidance)
+			case publicStatus == string(portal.PublicAccessStatusEnabled):
+				line(&b, "  Public Access guidance", publicAccessEnabledGuidance)
+			}
+		}
 		line(&b, "  Reachability", string(p.Reachability))
 		line(&b, "  Problem", string(p.Problem))
 		if p.RemovalAssignedName != nil {
@@ -127,6 +143,25 @@ func renderDiagnostics(snapshot Snapshot) string {
 		report = report[:maxDiagnosticsSize] + "\n[truncated]\n"
 	}
 	return report
+}
+
+func safePublicAccessMode(mode portal.PublicAccessMode) string {
+	switch mode {
+	case portal.PublicAccessModePrivate, portal.PublicAccessModePublic:
+		return string(mode)
+	default:
+		return "unknown"
+	}
+}
+
+func safePublicAccessStatus(mode portal.PublicAccessMode, c *Connection) string {
+	if c != nil && knownPublicAccessStatuses[c.PublicAccessStatus] {
+		return string(c.PublicAccessStatus)
+	}
+	if mode == portal.PublicAccessModePublic {
+		return "unknown"
+	}
+	return ""
 }
 
 func line(b *strings.Builder, label, value string) {

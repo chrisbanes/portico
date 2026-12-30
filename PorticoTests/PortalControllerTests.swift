@@ -579,35 +579,113 @@ final class PortalControllerTests: XCTestCase {
     }
 
     func testPublicAccessOutcomeIsAnnouncedOncePerChange() {
+        let secondID = UUID()
         func push(
             _ sequence: UInt64,
-            _ publicAccess: PortalPublicAccess,
-            _ status: PortalPublicAccessStatus,
-            _ freshness: PortalConnection.Freshness = .current
+            _ portals: [ServicePortal]
         ) {
-            self.push(.fixture(sequence: sequence, portals: [
-                .fixture(
-                    id: first.id, name: "first", publicAccess: publicAccess, publicAccessStatus: status, freshness: freshness
-                ),
-            ]))
+            self.push(.fixture(sequence: sequence, portals: portals))
+        }
+        func firstPortal(
+            _ publicAccess: PortalPublicAccess,
+            _ status: PortalPublicAccessStatus?,
+            _ freshness: PortalConnection.Freshness = .current,
+            desiredState: PortalDesiredState = .enabled,
+            state: PortalTailscaleState = .online
+        ) -> ServicePortal {
+            .fixture(
+                id: first.id,
+                name: "first",
+                publicAccess: publicAccess,
+                desiredState: desiredState,
+                state: state,
+                publicAccessStatus: status,
+                freshness: freshness
+            )
         }
         func outcomes() -> [String] { announced.filter { $0.hasPrefix("Public Access") } }
-        start(.fixture(portals: [.fixture(id: first.id, name: "first", publicAccess: .public, publicAccessStatus: .blocked)]))
+        start(.fixture(portals: [firstPortal(.public, .blocked)]))
         XCTAssertEqual(outcomes(), [], "already blocked before launch")
-        push(2, .public, .blocked)
-        push(3, .public, .publishing)
+        push(2, [firstPortal(.public, .blocked)])
         XCTAssertEqual(outcomes(), [])
-        push(4, .public, .enabled)
-        push(5, .public, .enabled)
-        XCTAssertEqual(outcomes(), ["Public Access enabled."])
-        push(6, .public, .blocked)
-        XCTAssertEqual(outcomes(), ["Public Access enabled.", "Public Access blocked."])
-        push(7, .public, .enabled, .lastKnown)
-        push(8, .public, .blocked, .lastKnown)
-        XCTAssertEqual(outcomes().count, 2, "remembered facts are not news")
-        push(9, .private, .enabled)
-        push(10, .private, .off)
-        XCTAssertEqual(outcomes().count, 2, "closing a public listener is not a new outcome")
+        push(3, [firstPortal(.public, .publishing)])
+        XCTAssertEqual(outcomes(), ["Public Access publishing for Portal “first”."])
+        push(4, [firstPortal(.public, .enabled)])
+        push(5, [firstPortal(.public, .enabled)])
+        XCTAssertEqual(outcomes(), [
+            "Public Access publishing for Portal “first”.",
+            "Public Access enabled for Portal “first”.",
+        ])
+        push(6, [firstPortal(.public, .blocked)])
+        XCTAssertEqual(outcomes(), [
+            "Public Access publishing for Portal “first”.",
+            "Public Access enabled for Portal “first”.",
+            "Public Access blocked for Portal “first”.",
+        ])
+        push(7, [firstPortal(.public, .enabled, .lastKnown)])
+        push(8, [firstPortal(.public, .blocked, .lastKnown)])
+        XCTAssertEqual(outcomes().count, 3, "remembered facts are not news")
+        // Make Private: Turning off (.private + .enabled) is not announced, then .off is announced.
+        push(9, [firstPortal(.private, .enabled)])
+        XCTAssertEqual(outcomes().count, 3, "turning off a private Portal must not announce enabled")
+        push(10, [firstPortal(.private, .off)])
+        XCTAssertEqual(outcomes(), [
+            "Public Access publishing for Portal “first”.",
+            "Public Access enabled for Portal “first”.",
+            "Public Access blocked for Portal “first”.",
+            "Public Access off for Portal “first”.",
+        ])
+        // Stop on a public Enabled Portal sets status to off and freshness to lastKnown: Off must still announce.
+        push(11, [firstPortal(.public, .enabled)])
+        push(12, [firstPortal(.public, .off, .lastKnown, desiredState: .stopped, state: .stopped)])
+        XCTAssertEqual(outcomes(), [
+            "Public Access publishing for Portal “first”.",
+            "Public Access enabled for Portal “first”.",
+            "Public Access blocked for Portal “first”.",
+            "Public Access off for Portal “first”.",
+            "Public Access enabled for Portal “first”.",
+            "Public Access off for Portal “first”.",
+        ])
+        // A new private Portal first reporting off is not news.
+        let newPrivateNoStatus = ServicePortal.fixture(
+            id: secondID, name: "second", publicAccess: .private, publicAccessStatus: nil
+        )
+        let newPrivateOff = ServicePortal.fixture(
+            id: secondID, name: "second", publicAccess: .private, publicAccessStatus: .off
+        )
+        push(13, [firstPortal(.public, .off, .lastKnown, desiredState: .stopped, state: .stopped), newPrivateNoStatus])
+        push(14, [firstPortal(.public, .off, .lastKnown, desiredState: .stopped, state: .stopped), newPrivateOff])
+        XCTAssertEqual(outcomes().count, 6, "a new private Portal first reporting off is not news")
+
+        // Sequence A: enabled -> no connection facts (reconnect) -> off/current with state error announces off once.
+        push(15, [firstPortal(.public, .enabled)])
+        push(16, [.fixture(id: first.id, name: "first", publicAccess: .public, state: nil)])
+        push(17, [firstPortal(.public, .off, .current, state: .error)])
+        XCTAssertEqual(outcomes().suffix(2), [
+            "Public Access enabled for Portal “first”.",
+            "Public Access off for Portal “first”.",
+        ])
+
+        // Service restart: enabled -> no connection facts -> enabled announces nothing.
+        push(18, [firstPortal(.public, .enabled)])
+        let countBeforeRestart = outcomes().count
+        push(19, [.fixture(id: first.id, name: "first", publicAccess: .public, state: nil)])
+        push(20, [firstPortal(.public, .enabled)])
+        XCTAssertEqual(outcomes().count, countBeforeRestart, "reconnecting to the same enabled status is not news")
+
+        // Sequence B: private/off/lastKnown -> public/publishing/lastKnown -> public/publishing/current announces publishing once.
+        push(21, [firstPortal(.private, .off, .lastKnown)])
+        let countBeforePublish = outcomes().count
+        push(22, [firstPortal(.public, .publishing, .lastKnown)])
+        XCTAssertEqual(outcomes().count, countBeforePublish, "lastKnown publishing is ignored")
+        push(23, [firstPortal(.public, .publishing, .current)])
+        XCTAssertEqual(outcomes().count, countBeforePublish + 1)
+        XCTAssertEqual(outcomes().last, "Public Access publishing for Portal “first”.")
+
+        // Controller-level history wiring: Public Access mode and status reach diagnosticReport().
+        let report = controller.diagnosticReport()
+        XCTAssertTrue(report.contains("Portal first: desired enabled, Tailscale online, Public Access public (enabled)"), report)
+        XCTAssertTrue(report.contains("Portal first: desired enabled, Tailscale online, Public Access private (off)"), report)
     }
 
     // MARK: Compact menu
