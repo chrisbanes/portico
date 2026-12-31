@@ -141,6 +141,23 @@ func TestLoopbackProber(t *testing.T) {
 	}
 }
 
+func TestLoopbackProberIPv6Only(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+	ctx, cancel := context.WithTimeout(context.Background(), reachabilityProbeTimeout)
+	defer cancel()
+	if !(LoopbackProber{}).Reachable(ctx, port) {
+		t.Fatal("a listening IPv6-only loopback port is unreachable")
+	}
+	listener.Close()
+	if (LoopbackProber{}).Reachable(ctx, port) {
+		t.Fatal("a closed IPv6-only loopback port is reachable")
+	}
+}
+
 // waitForProbes fails unless n probes start well before the periodic tick.
 func waitForProbes(t *testing.T, p *fakeProber, n int) {
 	t.Helper()

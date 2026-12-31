@@ -137,6 +137,39 @@ func TestDiscoverIncludesOnlyAcceptingLoopbackPort(t *testing.T) {
 	}
 }
 
+func TestDiscoverIncludesIPv6OnlyLoopbackPort(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	openPort := uint16(listener.Addr().(*net.TCPAddr).Port)
+
+	closedListener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := uint16(closedListener.Addr().(*net.TCPAddr).Port)
+	closedListener.Close()
+
+	discoverer := newDiscoverer(
+		fakeSource{candidates: []Candidate{
+			reduce(closedPort, "/tmp/closed", []string{"closed"}),
+			reduce(openPort, "/tmp/ipv6-app", []string{"ipv6-app"}),
+		}},
+		loopbackProber{},
+	)
+
+	got, err := discoverer.Discover(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Candidate{{LocalAppPort: openPort, ProcessLabel: "ipv6-app", SuggestedPortalName: "ipv6-app"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Discover() = %+v, want %+v", got, want)
+	}
+}
+
 type fakeSource struct {
 	candidates []Candidate
 	err        error
