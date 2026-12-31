@@ -18,8 +18,7 @@ RULES = (
     # No macOS job: Linux covers it, or no CI job reads it.
     (
         r"(docs|website|Brand)/.*|[^/]*\.md|LICENSE"
-        r"|Scripts/(test-release\.py|verify-website\.py|test-ui-in-vm\.sh|package-linux\.sh|test-linux-package\.sh"
-        r"|release-check\.sh|test-release-check\.sh)"
+        r"|Scripts/(test-release\.py|verify-website\.py|test-ui-in-vm\.sh|package-linux\.sh|test-linux-package\.sh)"
         r"|helper/cmd/portico/.*_test\.go|helper/packaging/linux/.*"
         r"|helper/.*_(linux|other)(_test)?\.go",
         set(),
@@ -31,7 +30,11 @@ RULES = (
         {"swift", "registration"},
     ),
     # The project generation check requires .gitignore to cover the project.
-    (r"(PorticoTests|PorticoUITests)/.*|Scripts/smoke-test-local-app\.sh|\.gitignore", {"swift"}),
+    (
+        r"(PorticoTests|PorticoUITests)/.*|Scripts/(smoke-test-local-app|release-check|test-release-check)\.sh"
+        r"|\.gitignore",
+        {"swift"},
+    ),
     (r"Scripts/test-service-lifecycle\.sh", {"lifecycle"}),
     (
         r"Scripts/(verify-legacy-guard\.sh|test-legacy-exclusion-in-vm\.sh|legacy-guard-probe/.*)",
