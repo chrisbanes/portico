@@ -45,37 +45,35 @@ func TestStoreCommitPersists(t *testing.T) {
 }
 
 func TestInterruptedCommitKeepsPriorDocument(t *testing.T) {
-	for _, phase := range []Phase{PhaseCommitWrite, PhaseCommitRename} {
-		t.Run(string(phase), func(t *testing.T) {
-			dir := t.TempDir()
-			mustOpen(t, dir).Close()
-			s, err := Open(dir, failAt(phase))
-			if err != nil {
-				t.Fatal(err)
-			}
-			prior := stateBytes(t, dir, s)
-			if err := s.Commit(setLogging(installation.LoggingEnabled)); !errors.Is(err, ErrPersistenceUnavailable) {
-				t.Fatalf("Commit() error = %v", err)
-			}
-			if s.State().Revision != 0 || string(stateBytes(t, dir, s)) != string(prior) {
-				t.Fatal("a failed commit changed the authoritative document")
-			}
-			// Writes stay stopped until the store is reopened.
-			s.opts = Options{}
-			if err := s.Commit(setLogging(installation.LoggingEnabled)); !errors.Is(err, ErrPersistenceUnavailable) {
-				t.Fatalf("Commit() after failure error = %v", err)
-			}
-			s.Close()
-			again := mustOpen(t, dir)
-			defer again.Close()
-			if again.State().Revision != 0 {
-				t.Fatalf("reopened state = %+v", again.State())
-			}
-			if err := again.Commit(setLogging(installation.LoggingEnabled)); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
+	t.Run("failed rename", func(t *testing.T) {
+		dir := t.TempDir()
+		mustOpen(t, dir).Close()
+		s, err := Open(dir, failAt(PhaseCommitRename))
+		if err != nil {
+			t.Fatal(err)
+		}
+		prior := stateBytes(t, dir, s)
+		if err := s.Commit(setLogging(installation.LoggingEnabled)); !errors.Is(err, ErrPersistenceUnavailable) {
+			t.Fatalf("Commit() error = %v", err)
+		}
+		if s.State().Revision != 0 || string(stateBytes(t, dir, s)) != string(prior) {
+			t.Fatal("a failed commit changed the authoritative document")
+		}
+		// Writes stay stopped until the store is reopened.
+		s.opts = Options{}
+		if err := s.Commit(setLogging(installation.LoggingEnabled)); !errors.Is(err, ErrPersistenceUnavailable) {
+			t.Fatalf("Commit() after failure error = %v", err)
+		}
+		s.Close()
+		again := mustOpen(t, dir)
+		defer again.Close()
+		if again.State().Revision != 0 {
+			t.Fatalf("reopened state = %+v", again.State())
+		}
+		if err := again.Commit(setLogging(installation.LoggingEnabled)); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	t.Run("uncertain after rename", func(t *testing.T) {
 		dir := t.TempDir()
@@ -95,6 +93,71 @@ func TestInterruptedCommitKeepsPriorDocument(t *testing.T) {
 			t.Fatalf("Commit() after an uncertain outcome error = %v", err)
 		}
 	})
+}
+
+func TestCommitRecoversFromFailureBeforeRename(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// fault makes the next commit fail and returns the repair.
+		fault func(t *testing.T, s *Store, temp string) (repair func())
+	}{
+		{"injected", func(_ *testing.T, s *Store, _ string) func() {
+			s.opts = failAt(PhaseCommitWrite)
+			return func() { s.opts = Options{} }
+		}},
+		{"stale temp cannot be removed", func(t *testing.T, _ *Store, temp string) func() {
+			if err := os.MkdirAll(filepath.Join(temp, "occupied"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return func() {
+				if err := os.RemoveAll(temp); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{"temp cannot be created", func(t *testing.T, _ *Store, temp string) func() {
+			if os.Geteuid() == 0 {
+				t.Skip("root ignores directory permissions")
+			}
+			chmod := func(mode os.FileMode) {
+				if err := os.Chmod(filepath.Dir(temp), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			chmod(0o500)
+			t.Cleanup(func() { chmod(0o700) })
+			return func() { chmod(0o700) }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s := mustOpen(t, dir)
+			temp := filepath.Join(dir, s.generation, stateFileName+".tmp")
+			prior := stateBytes(t, dir, s)
+			repair := tc.fault(t, s, temp)
+			if err := s.Commit(setLogging(installation.LoggingEnabled)); !errors.Is(err, ErrPersistenceUnavailable) {
+				t.Fatalf("Commit() error = %v", err)
+			}
+			if got := s.State(); got.Revision != 0 || got.Installation.Logging != installation.LoggingUndecided ||
+				string(stateBytes(t, dir, s)) != string(prior) {
+				t.Fatalf("a failed commit changed state: %+v", got)
+			}
+			repair()
+			// A partial temp file left behind does not block the next save.
+			if err := os.WriteFile(temp, []byte(`{"sch`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Commit(setLogging(installation.LoggingEnabled)); err != nil {
+				t.Fatalf("Commit() after repair error = %v", err)
+			}
+			s.Close()
+			again := mustOpen(t, dir)
+			defer again.Close()
+			if got := again.State(); got.Revision != 1 || got.Installation.Logging != installation.LoggingEnabled {
+				t.Fatalf("reopened state = %+v", got)
+			}
+		})
+	}
 }
 
 func TestOversizeCommitRejectedBeforeWriting(t *testing.T) {

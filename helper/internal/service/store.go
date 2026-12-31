@@ -135,18 +135,17 @@ func (s *Store) Commit(mutate func(*State) error) error {
 	if err != nil {
 		return err
 	}
+	// Until the rename the old document is intact, so a failure leaves the
+	// store usable.
 	if err := s.opts.hook(PhaseCommitWrite); err != nil {
-		s.failed = true
 		return err
 	}
 	name := path.Join(s.generation, stateFileName)
 	temp := name + ".tmp"
 	if err := s.root.Remove(temp); err != nil && !os.IsNotExist(err) {
-		s.failed = true
 		return persistenceErr(err)
 	}
 	if err := writeFileSync(s.root, temp, data); err != nil {
-		s.failed = true
 		return err
 	}
 	if err := s.opts.hook(PhaseCommitRename); err != nil {
