@@ -351,6 +351,13 @@ Retry rules are deliberately bounded:
    that exact request is safe. Outside the window return `resultExpired`, which
    means unknown, not rejection. A mutation with an expired unseen ID is never
    executed. A known record returns its receipt while retained.
+   Exception: after a clock correction of more than 24 hours (rule 2), an ID
+   can be admissible again. `getRequestResult` can then return `notAccepted` for
+   a request that was accepted but whose receipt was dropped while the clock was
+   ahead; retrying an accepted change gets `revisionConflict`, because accepting
+   it raised the revision, so it does not run twice. A request refused as
+   expired while the clock was ahead, and never accepted, can execute if the
+   revision has not changed.
 5. After expiry clients stop automatic retry. They show uncertainty and inspect
    current Portal inventory/receipts with the user. Names need not be unique and
    absence of a name is not proof that Create failed. A new Create needs an

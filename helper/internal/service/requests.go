@@ -219,7 +219,8 @@ func admissible(now, issuedAt time.Time) error {
 
 // newReceipt records an accepted request, dropping receipts past retention.
 // Retention runs until the later of acceptedAt+24h and issuedAt+24h+5m, so an
-// unexpired timestamp can never become a new operation after compaction.
+// unexpired timestamp can never become a new operation after compaction, unless
+// a clock correction of more than 24 hours follows (see effectiveNow).
 func newReceipt(state *State, now time.Time, req Request, hash string, op Operation, portalID string, outcome Outcome) Receipt {
 	retain := now.Add(recoveryWindow)
 	if late := req.IssuedAt.UTC().Add(recoveryWindow + futureAllowance); late.After(retain) {
