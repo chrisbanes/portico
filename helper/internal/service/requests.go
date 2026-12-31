@@ -130,6 +130,7 @@ const (
 	managementVersion = 1
 	recoveryWindow    = 24 * time.Hour
 	futureAllowance   = 5 * time.Minute
+	maxClockSkew      = 24 * time.Hour
 )
 
 // maxReceipts is the contract's retained-receipt limit; tests lower it.
@@ -155,10 +156,11 @@ func requestHash(op Operation, req Request, params any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// effectiveNow is the clock reading clamped to the durable high-water mark.
+// effectiveNow is the clock reading clamped to the durable high-water mark,
+// unless that mark is more than 24 hours ahead of the clock.
 func effectiveNow(clock time.Time, state State) time.Time {
 	clock = clock.UTC()
-	if clock.Before(state.ClockHighWater) {
+	if clock.Before(state.ClockHighWater) && !state.ClockHighWater.After(clock.Add(maxClockSkew)) {
 		return state.ClockHighWater
 	}
 	return clock
