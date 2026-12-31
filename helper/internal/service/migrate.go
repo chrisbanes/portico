@@ -22,7 +22,8 @@ import (
 )
 
 // Layout under the caller-supplied state root. Originals (installation-v5.json
-// … portal-v1.json and tsnet/<uuid>/) are only ever read.
+// … portal-v1.json and tsnet/<uuid>/) are only ever read, except that removing
+// a Portal deletes its identity (RemoveIdentityCopies).
 const (
 	serviceDir     = "service"
 	manifestFile   = "service/manifest.json"
@@ -819,6 +820,55 @@ func mapIdentities(root *os.Root, in installation.Installation) (map[string]stri
 		mapped[entry.Name()] = id
 	}
 	return mapped, nil
+}
+
+// RemoveIdentityCopies deletes the copies of a removed Portal's identity that
+// the import left: in the checkpoint and in the original tsnet directory. It
+// also syncs the working directory, whose copy the runtime has deleted. All of
+// it is durable on success, and already-deleted copies are not an error.
+func (s *Store) RemoveIdentityCopies(portalID string) error {
+	if err := syncDir(s.root, path.Join(s.generation, identitiesDir)); err != nil {
+		return err
+	}
+	checkpoint := path.Join(checkpointsDir, path.Base(s.generation), identitiesDir)
+	for _, dir := range []string{checkpoint, identitiesDir} {
+		if err := removeIdentity(s.root, dir, portalID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeIdentity deletes dir's children named portalID in any case, refusing
+// a symlinked or unsafely owned directory on the way to it.
+func removeIdentity(root *os.Root, dir, portalID string) error {
+	parent := ""
+	for _, name := range strings.Split(dir, "/") {
+		parent = path.Join(parent, name)
+		info, err := root.Lstat(parent)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return persistenceErr(err)
+		} else if !info.IsDir() || checkOwned(info) != nil {
+			return unsafeErr(parent)
+		}
+	}
+	entries, err := readDir(root, dir)
+	if err != nil {
+		return persistenceErr(err)
+	}
+	for _, entry := range entries {
+		if strings.ToLower(entry.Name()) != portalID {
+			continue
+		}
+		if err := root.RemoveAll(path.Join(dir, entry.Name())); err != nil {
+			return persistenceErr(err)
+		}
+	}
+	// Synced even with nothing to delete: an earlier attempt may have stopped
+	// between its delete and its sync.
+	return syncDir(root, dir)
 }
 
 // hashTree walks dir without following symlinks and returns each entry's

@@ -321,7 +321,8 @@ does not open the app means #87 is not fixed.
 > replaces `installation-v4.json` and `installation-v5.json` with a guard marked
 > immutable, so v0.0.2 can neither load nor save. It keeps copies of the old
 > records in `service/guard/originals/`, leaves the old `tsnet/` directories
-> alone and runs on copies of them. The documented
+> alone and runs on copies of them. The exception is **Remove**, which deletes
+> every copy of that Portal's identity, including the old one. The documented
 > [manual recovery](service-lifecycle.md#recovery-and-downgrade-macos) applies
 > only if nothing changed after the upgrade, which in practice means no Portal
 > started.
