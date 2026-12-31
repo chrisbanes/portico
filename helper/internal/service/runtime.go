@@ -321,7 +321,6 @@ func (e *Engine) finishRejection(id string, unsaved map[string]bool) {
 	if e.closing {
 		return // the next start repeats the cleanup
 	}
-	delete(unsaved, id)
 	err := e.commitInternal(func(st *State, now time.Time) error {
 		i := portalIndex(st, id)
 		if i < 0 || st.Installation.Portals[i].Lifecycle != installation.LifecyclePendingTailnetRejection {
@@ -351,10 +350,12 @@ func (e *Engine) finishRejection(id string, unsaved map[string]bool) {
 	if err != nil && !errors.Is(err, errUnchanged) {
 		if e.store.failed {
 			e.cleanupFailed[id] = true // only reopening the store recovers
+			delete(unsaved, id)
 		} else {
 			e.problems[id], unsaved[id] = ProblemCleanupFailed, true
 		}
 	} else {
+		delete(unsaved, id) // not before the save: run is ranging over unsaved
 		delete(e.cleanupFailed, id)
 		delete(e.live, id)
 		delete(e.problems, id)
