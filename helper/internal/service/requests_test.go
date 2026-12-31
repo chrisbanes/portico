@@ -161,7 +161,7 @@ func TestReceiptConflictExpiryAndCapacity(t *testing.T) {
 		h := newHarness(t)
 		h.chooseLogging(installation.LoggingEnabled)
 		accepted := h.clock.Now()
-		h.clock.set(accepted.Add(-48 * time.Hour))
+		h.clock.set(accepted.Add(-12 * time.Hour))
 		stale := h.req()
 		stale.IssuedAt = accepted.Add(-30 * time.Hour)
 		_, err := h.session.CreatePortal(stale, hermesParams)
@@ -171,6 +171,76 @@ func TestReceiptConflictExpiryAndCapacity(t *testing.T) {
 		wantCode(t, err, CodeResultExpired)
 		if !h.disk().ClockHighWater.Equal(accepted) {
 			t.Fatalf("high-water = %v, want %v", h.disk().ClockHighWater, accepted)
+		}
+	})
+	t.Run("clock skew boundary clamps at 24h and resets above 24h", func(t *testing.T) {
+		h := newHarness(t)
+		h.chooseLogging(installation.LoggingEnabled)
+		mark := h.clock.Now()
+		const skewLimit = 24 * time.Hour
+
+		atBoundary := mark.Add(-skewLimit)
+		if got := effectiveNow(atBoundary, State{ClockHighWater: mark}); !got.Equal(mark) {
+			t.Fatalf("effectiveNow at 24h skew = %v, want %v", got, mark)
+		}
+		justOver := mark.Add(-skewLimit - time.Nanosecond)
+		if got := effectiveNow(justOver, State{ClockHighWater: mark}); !got.Equal(justOver) {
+			t.Fatalf("effectiveNow above 24h skew = %v, want %v", got, justOver)
+		}
+
+		// Exactly 24 hours behind the saved mark still clamps to the mark.
+		h.clock.set(atBoundary)
+		stale := h.req()
+		stale.IssuedAt = atBoundary.Add(-time.Second)
+		_, err := h.session.CreatePortal(stale, hermesParams)
+		wantCode(t, err, CodeResultExpired)
+		if !h.disk().ClockHighWater.Equal(mark) {
+			t.Fatalf("high-water at 24h skew = %v, want %v", h.disk().ClockHighWater, mark)
+		}
+
+		// Just over 24 hours behind ignores the saved mark and replaces it on commit.
+		corrected := mark.Add(-skewLimit - time.Second)
+		h.clock.set(corrected)
+		if _, err := h.session.CreatePortal(h.req(), hermesParams); err != nil {
+			t.Fatalf("create above 24h skew: %v", err)
+		}
+		if !h.disk().ClockHighWater.Equal(corrected) {
+			t.Fatalf("high-water after >24h skew = %v, want %v", h.disk().ClockHighWater, corrected)
+		}
+	})
+	t.Run("far-ahead clock does not lock out Stop or Make Private after correction", func(t *testing.T) {
+		h := newHarness(t)
+		h.chooseLogging(installation.LoggingEnabled)
+		id := h.create("hermes", localApp(8787))
+		h.makePublic(id)
+		h.factory.runtime().emitStatus(id, publicStatus(portal.PublicAccessStatusEnabled))
+		h.settle()
+
+		corrected := h.clock.Now()
+		ahead := corrected.AddDate(1, 0, 0)
+		h.clock.set(ahead)
+		if _, err := h.session.SetDestination(h.req(), SetDestinationParams{PortalID: id, Destination: localApp(8788)}); err != nil {
+			t.Fatalf("change with far-ahead clock: %v", err)
+		}
+		if !h.disk().ClockHighWater.Equal(ahead) {
+			t.Fatalf("high-water after far-ahead change = %v, want %v", h.disk().ClockHighWater, ahead)
+		}
+
+		h.clock.set(corrected)
+		h.restart()
+
+		if _, err := h.session.SetDesiredState(h.req(), SetDesiredStateParams{PortalID: id, State: portal.DesiredStateStopped}); err != nil {
+			t.Fatalf("Stop after clock correction: %v", err)
+		}
+		if _, err := h.session.SetPublicAccess(h.req(), SetPublicAccessParams{PortalID: id, PublicAccess: portal.PublicAccessModePrivate}); err != nil {
+			t.Fatalf("Make Private after clock correction: %v", err)
+		}
+		if !h.disk().ClockHighWater.Equal(corrected) {
+			t.Fatalf("high-water after recovery = %v, want %v", h.disk().ClockHighWater, corrected)
+		}
+		p := h.portal(id)
+		if p.DesiredState != portal.DesiredStateStopped || p.PublicAccess != portal.PublicAccessModePrivate {
+			t.Fatalf("portal after recovery = (%s, %s), want (stopped, private)", p.DesiredState, p.PublicAccess)
 		}
 	})
 	t.Run("capacity rejects new requests but still recovers duplicates", func(t *testing.T) {

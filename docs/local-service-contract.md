@@ -333,9 +333,15 @@ Retry rules are deliberately bounded:
    and at most 5 minutes in the future. Retain each record until the later of
    acceptedAt + 24 hours or issuedAt + 24 hours + 5 minutes, so an unexpired
    timestamp cannot become a new operation after compaction. Keep a durable
-   nondecreasing clock high-water mark to prevent clock rollback reopening an
-   expired admission window. Clock jumps can close a window early; report expiry
-   and require inspection rather than guessing acceptance.
+   clock high-water mark, nondecreasing for rollbacks of up to 24 hours, to
+   prevent ordinary clock rollback reopening an expired admission window. If the
+   saved mark is more than 24 hours ahead of the clock, replace it with the
+   current clock reading on the next commit so a far-ahead clock cannot lock out
+   changes; the trade-off is that after a clock correction of more than 24 hours,
+   a request that had already expired or whose receipt was already dropped can be
+   admitted again if its `issuedAt` falls inside the corrected clock's window.
+   Clock jumps can close a window early; report expiry and require inspection
+   rather than guessing acceptance.
 3. Maximum 10,000 retained receipts and 64 MiB state document. Reject new
    mutations with `capacityExceeded` before either limit; never truncate active
    records. Duplicate recovery is still permitted at capacity. Reads/snapshots
@@ -345,6 +351,13 @@ Retry rules are deliberately bounded:
    that exact request is safe. Outside the window return `resultExpired`, which
    means unknown, not rejection. A mutation with an expired unseen ID is never
    executed. A known record returns its receipt while retained.
+   Exception: after a clock correction of more than 24 hours (rule 2), an ID
+   can be admissible again. `getRequestResult` can then return `notAccepted` for
+   a request that was accepted but whose receipt was dropped while the clock was
+   ahead; retrying an accepted change gets `revisionConflict`, because accepting
+   it raised the revision, so it does not run twice. A request refused as
+   expired while the clock was ahead, and never accepted, can execute if the
+   revision has not changed.
 5. After expiry clients stop automatic retry. They show uncertainty and inspect
    current Portal inventory/receipts with the user. Names need not be unique and
    absence of a name is not proof that Create failed. A new Create needs an
