@@ -30,6 +30,74 @@ const (
 	remoteExpectContinueTimeout = time.Second
 )
 
+var (
+	loopbackDialer = &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	defaultLoopbackTransport = newLoopbackTransport()
+)
+
+// DialLoopback connects to a Local App port on loopback, trying 127.0.0.1
+// before ::1 and never resolving hostnames or trying non-loopback addresses.
+func DialLoopback(ctx context.Context, port uint16) (net.Conn, error) {
+	return dialLoopbackWith(ctx, loopbackDialer.DialContext, port)
+}
+
+func dialLoopbackWith(
+	ctx context.Context,
+	dial func(context.Context, string, string) (net.Conn, error),
+	port uint16,
+) (net.Conn, error) {
+	if port == 0 {
+		return nil, errors.New("invalid Local App port")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	portText := strconv.Itoa(int(port))
+	conn, ipv4Err := dial(ctx, "tcp4", net.JoinHostPort("127.0.0.1", portText))
+	if ipv4Err == nil {
+		return conn, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn, ipv6Err := dial(ctx, "tcp6", net.JoinHostPort("::1", portText))
+	if ipv6Err == nil {
+		return conn, nil
+	}
+	return nil, errors.Join(ipv4Err, ipv6Err)
+}
+
+func newLoopbackTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, _, address string) (net.Conn, error) {
+		host, portText, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if host != "127.0.0.1" && host != "::1" {
+			return nil, errors.New("non-loopback Local App destination")
+		}
+		port, err := parseLoopbackPort(portText)
+		if err != nil {
+			return nil, err
+		}
+		return DialLoopback(ctx, port)
+	}
+	return transport
+}
+
+func parseLoopbackPort(portText string) (uint16, error) {
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, errors.New("invalid Local App port")
+	}
+	return uint16(port), nil
+}
+
 func newLoopbackProxy(port int) (http.Handler, error) {
 	return newLoopbackProxyWithTransport(port, nil)
 }
@@ -37,6 +105,9 @@ func newLoopbackProxy(port int) (http.Handler, error) {
 func newLoopbackProxyWithTransport(port int, transport http.RoundTripper) (http.Handler, error) {
 	if port < 1 || port > 65535 {
 		return nil, errors.New("invalid Local App port")
+	}
+	if transport == nil {
+		transport = defaultLoopbackTransport
 	}
 	target := loopbackDestination(port)
 	proxy := &httputil.ReverseProxy{

@@ -2195,3 +2195,211 @@ func (l *flakyCloseListener) Close() error {
 func safeRemoteDialer(resolve func(context.Context, string, string) ([]netip.Addr, error)) func(context.Context, string, string) (net.Conn, error) {
 	return safeRemoteDialerWithDependencies(remoteTransportDependencies{resolve: resolve})
 }
+
+func TestDialLoopbackOrderAndConstraints(t *testing.T) {
+	t.Run("prefers IPv4 without dialing IPv6", func(t *testing.T) {
+		var attempts []string
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		conn, err := dialLoopbackWith(context.Background(), func(_ context.Context, network, address string) (net.Conn, error) {
+			attempts = append(attempts, network+" "+address)
+			return client, nil
+		}, 8787)
+		if err != nil {
+			t.Fatalf("dialLoopbackWith: %v", err)
+		}
+		if conn != client {
+			t.Fatal("returned unexpected connection")
+		}
+		if len(attempts) != 1 || attempts[0] != "tcp4 127.0.0.1:8787" {
+			t.Fatalf("attempts = %v, want only tcp4 127.0.0.1:8787", attempts)
+		}
+	})
+
+	t.Run("falls back to IPv6 loopback and tries nothing else", func(t *testing.T) {
+		var attempts []string
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		conn, err := dialLoopbackWith(context.Background(), func(_ context.Context, network, address string) (net.Conn, error) {
+			attempts = append(attempts, network+" "+address)
+			if network == "tcp4" {
+				return nil, errors.New("v4 refused")
+			}
+			return client, nil
+		}, 8787)
+		if err != nil {
+			t.Fatalf("dialLoopbackWith: %v", err)
+		}
+		if conn != client {
+			t.Fatal("returned unexpected connection")
+		}
+		want := []string{"tcp4 127.0.0.1:8787", "tcp6 [::1]:8787"}
+		if len(attempts) != len(want) || attempts[0] != want[0] || attempts[1] != want[1] {
+			t.Fatalf("attempts = %v, want %v", attempts, want)
+		}
+	})
+
+	t.Run("rejects port zero without dialing", func(t *testing.T) {
+		dialed := false
+		if conn, err := dialLoopbackWith(context.Background(), func(context.Context, string, string) (net.Conn, error) {
+			dialed = true
+			return nil, errors.New("unexpected dial")
+		}, 0); err == nil || conn != nil {
+			t.Fatalf("dialLoopbackWith(0) = (%v, %v), want error", conn, err)
+		}
+		if dialed {
+			t.Fatal("dialed port 0")
+		}
+	})
+
+	t.Run("stops before IPv6 when context is canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts []string
+		conn, err := dialLoopbackWith(ctx, func(_ context.Context, network, address string) (net.Conn, error) {
+			attempts = append(attempts, network+" "+address)
+			cancel()
+			return nil, context.Canceled
+		}, 8787)
+		if !errors.Is(err, context.Canceled) || conn != nil {
+			t.Fatalf("dialLoopbackWith = (%v, %v), want context.Canceled", conn, err)
+		}
+		if len(attempts) != 1 || attempts[0] != "tcp4 127.0.0.1:8787" {
+			t.Fatalf("attempts = %v, want only IPv4 before cancellation", attempts)
+		}
+	})
+
+	t.Run("loopback transport rejects non-loopback address", func(t *testing.T) {
+		conn, err := defaultLoopbackTransport.DialContext(context.Background(), "tcp", "192.0.2.1:80")
+		if err == nil || conn != nil {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("DialContext(non-loopback) = (%v, %v), want error", conn, err)
+		}
+	})
+}
+
+func startIPv6OnlyServer(t *testing.T, handler http.Handler) (*httptest.Server, int, string) {
+	t.Helper()
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatalf("listen tcp6 [::1]:0: %v", err)
+	}
+	server := httptest.NewUnstartedServer(handler)
+	server.Listener = listener
+	server.Start()
+	t.Cleanup(server.Close)
+	port := listener.Addr().(*net.TCPAddr).Port
+	return server, port, strconv.Itoa(port)
+}
+
+func TestLoopbackProxyReachesIPv6OnlyServer(t *testing.T) {
+	_, port, portText := startIPv6OnlyServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("X-Local-App-Host", request.Host)
+		_, _ = io.WriteString(writer, request.URL.RequestURI())
+	}))
+
+	proxy, err := newLoopbackProxy(port)
+	if err != nil {
+		t.Fatalf("newLoopbackProxy: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "https://portal.example.ts.net/ipv6/path?ok=1", nil)
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK || response.Body.String() != "/ipv6/path?ok=1" {
+		t.Fatalf("response = (%d, %q), want proxied IPv6 response", response.Code, response.Body.String())
+	}
+	wantHost := "127.0.0.1:" + portText
+	if got := response.Header().Get("X-Local-App-Host"); got != wantHost {
+		t.Fatalf("Local App Host = %q, want %q", got, wantHost)
+	}
+}
+
+func TestLoopbackProxyUpgradesWebSocketToIPv6OnlyServer(t *testing.T) {
+	_, port, _ := startIPv6OnlyServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		connection, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer connection.CloseNow()
+		messageType, message, err := connection.Read(request.Context())
+		if err != nil {
+			return
+		}
+		_ = connection.Write(request.Context(), messageType, append([]byte("ipv6-app:"), message...))
+	}))
+
+	proxyHandler, err := newLoopbackProxy(port)
+	if err != nil {
+		t.Fatalf("newLoopbackProxy: %v", err)
+	}
+	proxy := httptest.NewServer(proxyHandler)
+	defer proxy.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	connection, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(proxy.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer connection.CloseNow()
+	if err := connection.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	messageType, message, err := connection.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if messageType != websocket.MessageText || string(message) != "ipv6-app:hello" {
+		t.Fatalf("WebSocket response = (%v, %q), want ipv6-app:hello", messageType, message)
+	}
+}
+
+func TestLoopbackProxyPrefersIPv4WhenBothListen(t *testing.T) {
+	var v4Listener, v6Listener net.Listener
+	var port int
+	for range 10 {
+		l4, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidatePort := l4.Addr().(*net.TCPAddr).Port
+		l6, err := net.Listen("tcp6", net.JoinHostPort("::1", strconv.Itoa(candidatePort)))
+		if err != nil {
+			_ = l4.Close()
+			continue
+		}
+		v4Listener, v6Listener, port = l4, l6, candidatePort
+		break
+	}
+	if v4Listener == nil || v6Listener == nil {
+		t.Fatal("could not bind the same port on both 127.0.0.1 and ::1")
+	}
+
+	v4Server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(writer, "ipv4")
+	}))
+	v4Server.Listener = v4Listener
+	v4Server.Start()
+	defer v4Server.Close()
+
+	v6Server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(writer, "ipv6")
+	}))
+	v6Server.Listener = v6Listener
+	v6Server.Start()
+	defer v6Server.Close()
+
+	proxy, err := newLoopbackProxy(port)
+	if err != nil {
+		t.Fatalf("newLoopbackProxy: %v", err)
+	}
+	response := httptest.NewRecorder()
+	proxy.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "https://portal.example.ts.net/", nil))
+	if response.Code != http.StatusOK || response.Body.String() != "ipv4" {
+		t.Fatalf("response = (%d, %q), want IPv4 preference", response.Code, response.Body.String())
+	}
+}

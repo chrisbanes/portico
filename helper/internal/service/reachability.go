@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"net"
-	"strconv"
 	"sync"
 	"time"
 
@@ -21,7 +19,7 @@ const (
 	ReachabilityUnavailable Reachability = "unavailable"
 )
 
-// Prober checks whether 127.0.0.1:port accepts a TCP connection before ctx ends.
+// Prober checks whether loopback on port accepts a TCP connection before ctx ends.
 type Prober interface {
 	Reachable(ctx context.Context, port uint16) bool
 }
@@ -31,15 +29,14 @@ const (
 	reachabilityInterval     = 10 * time.Second
 )
 
-// LoopbackProber dials 127.0.0.1, like Swift's LoopbackTCPProbe.
+// LoopbackProber dials loopback (127.0.0.1, then ::1).
 type LoopbackProber struct{}
 
 func (LoopbackProber) Reachable(ctx context.Context, port uint16) bool {
 	if port == 0 {
 		return false
 	}
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))))
+	conn, err := portal.DialLoopback(ctx, port)
 	if err != nil {
 		return false
 	}

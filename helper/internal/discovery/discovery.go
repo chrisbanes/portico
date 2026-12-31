@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/chrisbanes/portico/helper/internal/portal"
 )
 
 const (
@@ -144,8 +145,7 @@ func (d *Discoverer) reachablePorts(ctx context.Context, ports []uint16) map[uin
 type loopbackProber struct{}
 
 func (loopbackProber) reachableAtLoopback(ctx context.Context, port uint16) bool {
-	dialer := net.Dialer{}
-	connection, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
+	connection, err := portal.DialLoopback(ctx, port)
 	if err != nil {
 		return false
 	}

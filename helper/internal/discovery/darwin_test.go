@@ -41,3 +41,23 @@ func TestDarwinDiscoveryObservesCurrentProcessListenerWithoutSensitiveFields(t *
 		}
 	}
 }
+
+func TestDarwinDiscoveryObservesIPv6OnlyListener(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+
+	candidates, err := New().Discover(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range candidates {
+		if candidate.LocalAppPort == port {
+			return
+		}
+	}
+	t.Fatalf("current-process IPv6-only listener on port %d was not discovered", port)
+}
