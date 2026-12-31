@@ -16,10 +16,10 @@ end
 
 LANES = {}
 
-def default_platform(_name) = nil
-def opt_out_usage = nil
-def desc(_text) = nil
-def platform(_name) = yield
+def default_platform(_name); end
+def opt_out_usage; end
+def desc(_text); end
+def platform(_name); yield; end
 def lane(name, &block)
   LANES[name] = block
 end
