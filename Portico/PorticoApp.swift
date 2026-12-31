@@ -1636,7 +1636,7 @@ private struct LaunchAtLoginSettingsView: View {
         Section("Startup") {
             LabeledContent("Launch at login", value: launchAtLogin.status.title)
                 .accessibilityIdentifier("launch-at-login-status")
-            if launchAtLogin.status == .notRegistered {
+            if launchAtLogin.status.canRegister {
                 Button("Enable Launch at Login") { launchAtLogin.setEnabled(true) }
                     .disabled(
                         controller.launchAtLoginOffer != .accepted
@@ -1646,21 +1646,22 @@ private struct LaunchAtLoginSettingsView: View {
             } else if launchAtLogin.status == .enabled {
                 Button("Disable Launch at Login") { launchAtLogin.setEnabled(false) }
                     .accessibilityIdentifier("disable-launch-at-login")
-            } else if launchAtLogin.status == .requiresApproval || launchAtLogin.status == .notFound {
-                if launchAtLogin.status == .notFound {
-                    // SMAppService reports notFound when it cannot resolve this copy, e.g. duplicate installs.
-                    Label(
-                        "macOS can't find this app's login item. Keep one copy of Portico in Applications, then reopen it.",
-                        systemImage: "exclamationmark.circle"
-                    )
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("launch-at-login-unavailable")
-                }
+            }
+            if launchAtLogin.status == .notFound {
+                // SMAppService reports notFound when it cannot resolve this copy, e.g. duplicate installs.
+                Label(
+                    "macOS can't find this app's login item. Keep one copy of Portico in Applications, then reopen it.",
+                    systemImage: "exclamationmark.circle"
+                )
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("launch-at-login-unavailable")
+            }
+            if launchAtLogin.status == .requiresApproval || launchAtLogin.status == .notFound {
                 Button("Open Login Items Settings") { launchAtLogin.openLoginItemsSettings() }
                     .accessibilityIdentifier("open-login-items-settings")
             }
             if controller.launchAtLoginOffer == .accepted,
-               launchAtLogin.status == .notRegistered,
+               launchAtLogin.status.canRegister,
                launchAtLogin.errorMessage != nil {
                 Button("Retry Launch at Login") { launchAtLogin.retryRegistration() }
                     .accessibilityIdentifier("retry-launch-at-login")

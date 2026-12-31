@@ -131,22 +131,69 @@ final class LaunchAtLoginTests: XCTestCase {
         let controller = makeController(service, offers)
 
         controller.refreshStatus()
+        controller.setEnabled(true)
+        controller.retryRegistration()
         controller.openLoginItemsSettings()
 
         XCTAssertEqual(controller.status, .requiresApproval)
+        XCTAssertEqual(service.registerCount, 0)
         XCTAssertEqual(service.openSettingsCount, 1)
 
         service.status = .notFound
         controller.refreshStatus()
-        controller.retryRegistration()
         controller.openLoginItemsSettings()
         XCTAssertEqual(controller.status, .notFound)
-        XCTAssertEqual(service.registerCount, 0)
         XCTAssertEqual(service.openSettingsCount, 2)
 
         service.status = .notRegistered
         controller.openLoginItemsSettings()
         XCTAssertEqual(service.openSettingsCount, 2)
+    }
+
+    func testNotFoundCanEnableAfterDecline() {
+        let service = FakeLaunchAtLoginService(status: .notFound)
+        let offers = FakeOffers(.declined)
+        let controller = makeController(service, offers)
+
+        XCTAssertTrue(LaunchAtLoginStatus.notFound.canRegister)
+        XCTAssertTrue(LaunchAtLoginStatus.notRegistered.canRegister)
+        XCTAssertFalse(LaunchAtLoginStatus.enabled.canRegister)
+        XCTAssertFalse(LaunchAtLoginStatus.requiresApproval.canRegister)
+
+        controller.setEnabled(true)
+        XCTAssertEqual(offers.requested, [.accepted])
+        XCTAssertEqual(service.registerCount, 0)
+
+        offers.commit(on: controller)
+        XCTAssertEqual(service.registerCount, 1)
+        XCTAssertEqual(controller.status, .enabled)
+        XCTAssertNil(controller.errorMessage)
+    }
+
+    func testNotFoundReportsRegistrationFailureAndSupportsRetryAndSettings() {
+        struct ExpectedFailure: Error {}
+        let service = FakeLaunchAtLoginService(status: .notFound)
+        service.registerError = ExpectedFailure()
+        let offers = FakeOffers(.accepted)
+        let controller = makeController(service, offers)
+
+        controller.setEnabled(true)
+        XCTAssertEqual(service.registerCount, 1)
+        XCTAssertEqual(controller.status, .notFound)
+        XCTAssertEqual(controller.errorMessage, "Launch at login could not be enabled.")
+
+        controller.refreshStatusAfterApplicationActivation()
+        XCTAssertEqual(controller.status, .notFound)
+        XCTAssertEqual(controller.errorMessage, "Launch at login could not be enabled.")
+
+        controller.openLoginItemsSettings()
+        XCTAssertEqual(service.openSettingsCount, 1)
+
+        service.registerError = nil
+        controller.retryRegistration()
+        XCTAssertEqual(service.registerCount, 2)
+        XCTAssertEqual(controller.status, .enabled)
+        XCTAssertNil(controller.errorMessage)
     }
 
     func testApplicationActivationRefreshPreservesRegistrationFailure() {

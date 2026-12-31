@@ -7,6 +7,10 @@ enum LaunchAtLoginStatus: Equatable {
     case requiresApproval
     case notFound
 
+    var canRegister: Bool {
+        self == .notRegistered || self == .notFound
+    }
+
     init(_ status: SMAppService.Status) {
         switch status {
         case .notRegistered: self = .notRegistered
@@ -132,7 +136,7 @@ final class LaunchAtLoginController: ObservableObject {
     /// The service holds the choice durably, so registration may follow it.
     func offerCommitted(_ state: LaunchAtLoginOfferState) {
         refreshStatus()
-        guard state == .accepted, status == .notRegistered || status == .notFound else { return }
+        guard state == .accepted, status.canRegister else { return }
         register()
     }
 
@@ -142,14 +146,14 @@ final class LaunchAtLoginController: ObservableObject {
 
     func retryRegistration() {
         refreshStatus()
-        guard status == .notRegistered else { return }
+        guard status.canRegister else { return }
         register()
     }
 
     func setEnabled(_ enabled: Bool) {
         refreshStatus()
         if enabled {
-            guard status == .notRegistered else { return }
+            guard status.canRegister else { return }
             guard offerState() == .accepted else {
                 request(.accepted)
                 return
