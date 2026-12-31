@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chrisbanes/portico/helper/internal/installation"
 	"github.com/chrisbanes/portico/helper/internal/portal"
@@ -634,6 +636,150 @@ func TestRejectionEvidenceSurvivesRestartBeforeCleanupFinishes(t *testing.T) {
 	h.factory.set(func(f *fakeFactory) { f.onCleanup = nil })
 	h.restart()
 	assertRejectionAlert(t, h)
+}
+
+// saveFailureHarness rejects one Portal whose cleanup succeeds, after which
+// saves fail at phase while failSave is set.
+type saveFailureHarness struct {
+	*harness
+	failSave       atomic.Bool
+	saves          atomic.Int64 // failed save attempts
+	keep, rejected string
+}
+
+func newSaveFailureHarness(t *testing.T, phase Phase, retryEvery time.Duration) *saveFailureHarness {
+	t.Helper()
+	interval := cleanupRetryInterval
+	t.Cleanup(func() { cleanupRetryInterval = interval })
+	cleanupRetryInterval = retryEvery
+	f := &saveFailureHarness{}
+	f.harness = newHarness(t, func(h *harness) {
+		h.storeOpt = Options{Hook: func(p Phase) error {
+			if f.failSave.Load() && p == phase {
+				f.saves.Add(1)
+				return errors.New("disk full")
+			}
+			return nil
+		}}
+	})
+	f.chooseLogging(installation.LoggingEnabled)
+	f.keep = f.create("keep", localApp(1))
+	f.rejected = f.create("rejected", localApp(2))
+	f.factory.set(func(ff *fakeFactory) { ff.onCleanup = func() { f.failSave.Store(true) } })
+	return f
+}
+
+func (f *saveFailureHarness) cleanups() int {
+	return len(f.factory.callsNamed("cleanup:" + f.rejected))
+}
+
+// assertNothingRetries waits a few retry intervals and expects no publication,
+// which every save retry makes.
+func (f *saveFailureHarness) assertNothingRetries() {
+	f.t.Helper()
+	f.settle()
+	f.engine.syncReachability()
+	before := f.session.GetSnapshot().Sequence
+	time.Sleep(5 * cleanupRetryInterval)
+	if after := f.session.GetSnapshot().Sequence; after != before {
+		f.t.Fatalf("published %d snapshots while nothing should retry", after-before)
+	}
+	if p := f.portal(f.rejected); p == nil || p.Lifecycle != installation.LifecyclePendingTailnetRejection {
+		f.t.Fatalf("rejected Portal = %+v, want still pending", p)
+	}
+	if n := f.cleanups(); n != 1 {
+		f.t.Fatalf("cleanup calls = %d, want 1", n)
+	}
+}
+
+func TestRejectionCleanupRetriesOnlyTheSave(t *testing.T) {
+	f := newSaveFailureHarness(t, PhaseCommitWrite, 10*time.Millisecond)
+	rejectAfterBinding(f.harness, f.keep, f.rejected)
+
+	// Every snapshot while the save keeps failing reports the problem.
+	var unreported atomic.Bool
+	f.session.Subscribe(func(s Snapshot) {
+		for _, p := range s.Portals {
+			if f.failSave.Load() && p.ID == f.rejected && p.Problem != ProblemCleanupFailed {
+				unreported.Store(true)
+			}
+		}
+	})
+	waitFor(t, "repeated save attempts", func() bool { return f.saves.Load() >= 3 })
+	if unreported.Load() {
+		t.Fatal("a snapshot between attempts dropped the cleanup problem")
+	}
+	if alerts := f.disk().Installation.Alerts; len(alerts) != 0 {
+		t.Fatalf("alerts while saving fails = %+v", alerts)
+	}
+
+	// Saving works again; no restart and no new mutation.
+	f.failSave.Store(false)
+	waitFor(t, "cleanup to finish", func() bool { return f.portal(f.rejected) == nil })
+	f.settle()
+	assertRejectionAlert(t, f.harness)
+	if n := f.cleanups(); n != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", n)
+	}
+}
+
+func TestWaitingRejectionSaveLeavesTheRuntimeAlone(t *testing.T) {
+	f := newSaveFailureHarness(t, PhaseCommitWrite, 10*time.Millisecond)
+	broken := f.create("broken", localApp(3))
+	f.factory.set(func(ff *fakeFactory) { ff.outcomes[broken] = portal.OutcomeStartFailed })
+	rejectAfterBinding(f.harness, f.keep, f.rejected)
+
+	reconciles := len(f.factory.callsNamed("reconcile"))
+	waitFor(t, "repeated save attempts", func() bool { return f.saves.Load() >= 3 })
+	if n := len(f.factory.callsNamed("reconcile")); n != reconciles {
+		t.Fatalf("save retries reconciled %d more times", n-reconciles)
+	}
+}
+
+func TestMutationWhileRejectionSaveWaitsDoesNotRepeatCleanup(t *testing.T) {
+	f := newSaveFailureHarness(t, PhaseCommitWrite, time.Hour)
+	rejectAfterBinding(f.harness, f.keep, f.rejected)
+	f.factory.set(func(ff *fakeFactory) {
+		ff.onCleanup = nil
+		ff.outcomes[f.rejected] = portal.OutcomeCloseFailed
+	})
+	f.failSave.Store(false)
+	f.create("another", localApp(3))
+	if n := f.cleanups(); n != 1 {
+		t.Fatalf("cleanup calls after a mutation = %d, want 1", n)
+	}
+	if p := f.portal(f.rejected); p == nil || p.Problem != ProblemCleanupFailed {
+		t.Fatalf("waiting Portal after a mutation = %+v", p)
+	}
+}
+
+func TestNoRejectionRetryAfterSaveFailsAtRename(t *testing.T) {
+	f := newSaveFailureHarness(t, PhaseCommitRename, 10*time.Millisecond)
+	rejectAfterBinding(f.harness, f.keep, f.rejected)
+	f.assertNothingRetries()
+}
+
+func TestNoRejectionRetryAfterRuntimeCleanupFails(t *testing.T) {
+	f := newSaveFailureHarness(t, PhaseCommitWrite, 10*time.Millisecond)
+	f.factory.set(func(ff *fakeFactory) { ff.onCleanup, ff.cleanupErr = nil, errors.New("cleanup failed") })
+	rejectAfterBinding(f.harness, f.keep, f.rejected)
+	f.assertNothingRetries()
+}
+
+func TestWaitingRejectionSaveDoesNotCommitAfterClose(t *testing.T) {
+	f := newSaveFailureHarness(t, PhaseCommitWrite, time.Hour)
+	rejectAfterBinding(f.harness, f.keep, f.rejected)
+	f.failSave.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := f.engine.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The retry the timer would make, run after the worker has exited.
+	f.engine.finishRejection(f.rejected, map[string]bool{f.rejected: true})
+	if disk := f.disk(); len(disk.Installation.Alerts) != 0 || len(disk.Rejections) != 1 {
+		t.Fatalf("committed after Close: alerts %+v, rejections %+v", disk.Installation.Alerts, disk.Rejections)
+	}
 }
 
 func TestInvalidRejectionEvidenceFailsClosed(t *testing.T) {

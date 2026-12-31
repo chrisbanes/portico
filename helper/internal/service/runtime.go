@@ -30,6 +30,10 @@ type RuntimeFactory func(stateRoot string, logging installation.Logging) (Runtim
 // runtimeCallTimeout bounds each runtime call the engine makes; tests lower it.
 var runtimeCallTimeout = 30 * time.Second
 
+// cleanupRetryInterval spaces retries of a rejected-Portal cleanup whose final
+// save failed; tests lower it.
+var cleanupRetryInterval = 5 * time.Second
+
 // runtimeFailure is why no usable runtime exists. Each is recoverable through
 // retryRuntime; persistence and ownership failures are not runtime failures.
 type runtimeFailure string
@@ -62,15 +66,28 @@ type convergedAt struct {
 // durable commit that requested it.
 func (e *Engine) run() {
 	defer close(e.stopped)
+	// unsaved holds rejected Portals whose runtime cleanup succeeded but whose
+	// final save failed with the store still usable; only the save is retried.
+	unsaved := map[string]bool{}
+	var retry <-chan time.Time
 	for {
 		select {
 		case <-e.stop:
 			return
+		case <-retry:
+			retry = nil
+			for id := range unsaved {
+				e.finishRejection(id, unsaved)
+			}
 		case <-e.kick:
-			e.converge()
+			e.converge(unsaved)
 		case reply := <-e.syncReq:
-			e.converge()
+			e.converge(unsaved)
 			close(reply)
+		}
+		// Armed once, so later wakes cannot postpone it.
+		if retry == nil && len(unsaved) > 0 {
+			retry = time.After(cleanupRetryInterval)
 		}
 	}
 }
@@ -82,7 +99,7 @@ func (e *Engine) wake() {
 	}
 }
 
-func (e *Engine) converge() {
+func (e *Engine) converge(unsaved map[string]bool) {
 	e.mu.Lock()
 	state := e.store.State()
 	logging := state.Installation.Logging
@@ -161,6 +178,8 @@ func (e *Engine) converge() {
 	e.mu.Lock()
 	for _, p := range state.Installation.Portals {
 		switch {
+		case unsaved[p.ID]:
+			// Stays reported until its save succeeds.
 		case err != nil && p.Lifecycle == installation.LifecycleActive:
 			e.problems[p.ID] = ProblemStartFailed
 		case err != nil && p.Lifecycle == installation.LifecyclePendingRemoval:
@@ -217,7 +236,7 @@ func (e *Engine) converge() {
 			e.finishRemoval(p.ID)
 		case installation.LifecyclePendingTailnetRejection:
 			e.mu.Lock()
-			skip := e.cleanupFailed[p.ID]
+			skip := e.cleanupFailed[p.ID] || unsaved[p.ID]
 			e.mu.Unlock()
 			if skip {
 				continue
@@ -229,7 +248,7 @@ func (e *Engine) converge() {
 				e.mu.Unlock()
 				continue
 			}
-			e.finishRejection(p.ID)
+			e.finishRejection(p.ID, unsaved)
 		}
 	}
 }
@@ -294,10 +313,14 @@ func (e *Engine) finishRemoval(id string) {
 }
 
 // finishRejection replaces a cleaned-up rejected Portal with an alert built
-// from sanitized evidence.
-func (e *Engine) finishRejection(id string) {
+// from sanitized evidence. A failed save that left the store usable adds the
+// Portal to unsaved.
+func (e *Engine) finishRejection(id string, unsaved map[string]bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closing {
+		return // the next start repeats the cleanup
+	}
 	err := e.commitInternal(func(st *State, now time.Time) error {
 		i := portalIndex(st, id)
 		if i < 0 || st.Installation.Portals[i].Lifecycle != installation.LifecyclePendingTailnetRejection {
@@ -325,8 +348,14 @@ func (e *Engine) finishRejection(id string) {
 		return nil
 	})
 	if err != nil && !errors.Is(err, errUnchanged) {
-		e.cleanupFailed[id] = true
+		if e.store.failed {
+			e.cleanupFailed[id] = true // only reopening the store recovers
+			delete(unsaved, id)
+		} else {
+			e.problems[id], unsaved[id] = ProblemCleanupFailed, true
+		}
 	} else {
+		delete(unsaved, id) // not before the save: run is ranging over unsaved
 		delete(e.cleanupFailed, id)
 		delete(e.live, id)
 		delete(e.problems, id)
