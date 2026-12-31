@@ -157,6 +157,9 @@ platform :mac do
 
   desc "Publish a GitHub release and its Homebrew cask"
   lane :release do |options|
+    # The tap update installs the cask and deletes Portico's data, so only a disposable runner may run this.
+    UI.user_error!("The release lane runs only on GitHub Actions") unless ENV["GITHUB_ACTIONS"] == "true"
+
     version = options[:version] || ENV["VERSION"]
     UI.user_error!("Pass version:<0.x.y> or set VERSION") if version.nil?
     validate_version(version)
