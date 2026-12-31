@@ -3,6 +3,7 @@
 """Credential-free checks for the externally visible release contract."""
 
 from pathlib import Path
+import subprocess
 
 
 ROOT = Path(__file__).parents[1]
@@ -165,5 +166,7 @@ assert 'for binary in "$app_executable" "$service_path" "$cli_path"; do' in ARTI
 assert "Identifier=dev.chrisbanes.Portico.CLI" in ARTIFACT_VERIFIER
 assert 'ARCHS="$architecture"' in HELPER_VERIFIER
 assert '[[ "$architectures" == "$architecture" ]]' in HELPER_VERIFIER
+
+subprocess.run(["ruby", str(ROOT / "Scripts" / "test-homebrew-tap.rb")], check=True)
 
 print("Portico release contract passed")
