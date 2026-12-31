@@ -11,7 +11,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -99,15 +98,7 @@ func request(ctx context.Context, c *management.Client, file string) (*managemen
 	if err := c.Call(ctx, "getSnapshot", nil, nil, &s); err != nil {
 		return nil, err
 	}
-	m = management.Mutation{RequestID: uuid(), IssuedAt: time.Now().UTC(), ExpectedRevision: s.Revision}
+	m = management.Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now().UTC(), ExpectedRevision: s.Revision}
 	data, _ := json.Marshal(m)
 	return &m, os.WriteFile(file, data, 0o600)
-}
-
-func uuid() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

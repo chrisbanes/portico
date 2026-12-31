@@ -32,11 +32,11 @@ func TestRuntimeDoesNotHoldRegistryDuringAnotherPortalStartup(t *testing.T) {
 		t.Fatal("slow Portal startup did not begin")
 	}
 	authenticated := make(chan error, 1)
-	go func() { authenticated <- runtime.Authenticate(context.Background(), initial.ID) }()
+	go func() { authenticated <- runtime.AuthenticateAttempt(context.Background(), initial.ID, "") }()
 	select {
 	case err := <-authenticated:
 		if err != nil {
-			t.Fatalf("Authenticate = %v, want existing Portal available", err)
+			t.Fatalf("AuthenticateAttempt = %v, want existing Portal available", err)
 		}
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("slow Portal startup held the Runtime registry")

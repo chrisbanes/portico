@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/chrisbanes/portico/helper/internal/installation"
 	"github.com/chrisbanes/portico/helper/internal/portal"
 )
 
@@ -57,7 +58,7 @@ func sanitizeStatus(status portal.StatusEvent) Connection {
 	if dnsLabelPattern.MatchString(status.AssignedName) {
 		c.AssignedName = status.AssignedName
 	}
-	if isMagicDNSSuffix(status.MagicDNSSuffix) {
+	if installation.IsMagicDNSSuffix(status.MagicDNSSuffix) {
 		c.MagicDNSSuffix = status.MagicDNSSuffix
 	}
 	if c.AssignedName != "" && c.MagicDNSSuffix != "" && isSafePortalURL(status.PortalURL, c.AssignedName+"."+c.MagicDNSSuffix) {
@@ -70,18 +71,6 @@ func sanitizeStatus(status portal.StatusEvent) Connection {
 		}
 	}
 	return c
-}
-
-func isMagicDNSSuffix(suffix string) bool {
-	if !strings.HasSuffix(suffix, ".ts.net") {
-		return false
-	}
-	for _, label := range strings.Split(suffix, ".") {
-		if !dnsLabelPattern.MatchString(label) {
-			return false
-		}
-	}
-	return true
 }
 
 func isSafePortalURL(raw, host string) bool {

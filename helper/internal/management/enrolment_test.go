@@ -113,8 +113,8 @@ func TestNoFrameExposesPathsOrTheURL(t *testing.T) {
 		if err := c.Call(ctx(t), "getDiagnostics", nil, nil, &report); err != nil {
 			t.Fatal(err)
 		}
-		_ = c.Call(ctx(t), "getDiagnostics", nil, DiagnosticsParams{PortalID: newUUID()}, nil)
-		_, _ = mutate(t, c, "resumeEnrolment", service.ResumeEnrolmentParams{PortalID: newUUID()})
+		_ = c.Call(ctx(t), "getDiagnostics", nil, DiagnosticsParams{PortalID: service.NewUUID()}, nil)
+		_, _ = mutate(t, c, "resumeEnrolment", service.ResumeEnrolmentParams{PortalID: service.NewUUID()})
 	}
 	_ = snapshot(t, e.requester)
 

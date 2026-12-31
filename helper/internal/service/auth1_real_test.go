@@ -45,7 +45,7 @@ func TestRealRuntimeAuth1ResumeAcrossDisconnectAndRestart(t *testing.T) {
 		store.Close()
 	}
 	request := func(s *Session) Request {
-		return Request{ID: newUUID(), IssuedAt: time.Now(), ExpectedRevision: s.GetSnapshot().Revision}
+		return Request{ID: NewUUID(), IssuedAt: time.Now(), ExpectedRevision: s.GetSnapshot().Revision}
 	}
 	authenticating := func(s *Session, id string) {
 		deadline := time.Now().Add(2 * time.Minute)

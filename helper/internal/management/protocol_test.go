@@ -96,18 +96,18 @@ func TestEnvelopeValidation(t *testing.T) {
 		field string
 	}{
 		"unknown method":                {rawCall("explode", map[string]any{}), "method"},
-		"read with requestID":           {withField(rawCall("getSnapshot", map[string]any{}), "requestID", newUUID()), "requestID"},
+		"read with requestID":           {withField(rawCall("getSnapshot", map[string]any{}), "requestID", service.NewUUID()), "requestID"},
 		"read with issuedAt":            {withField(rawCall("getSnapshot", map[string]any{}), "issuedAt", "2026-11-15T12:00:00Z"), "issuedAt"},
 		"read with expectedRevision":    {withField(rawCall("getSnapshot", map[string]any{}), "expectedRevision", 0), "expectedRevision"},
 		"read with params":              {rawCall("getSnapshot", map[string]any{"x": 1}), "params"},
 		"missing params":                {without(rawCall("getSnapshot", nil), "params"), "params"},
 		"mutation without requestID":    {without(rawMutation("retryRuntime", map[string]any{}, 0), "requestID"), "requestID"},
-		"mutation upper-case requestID": {withField(rawMutation("retryRuntime", map[string]any{}, 0), "requestID", strings.ToUpper(newUUID())), "requestID"},
+		"mutation upper-case requestID": {withField(rawMutation("retryRuntime", map[string]any{}, 0), "requestID", strings.ToUpper(service.NewUUID())), "requestID"},
 		"mutation offset issuedAt":      {withField(rawMutation("retryRuntime", map[string]any{}, 0), "issuedAt", "2026-11-15T13:00:00+01:00"), "issuedAt"},
 		"mutation without issuedAt":     {without(rawMutation("retryRuntime", map[string]any{}, 0), "issuedAt"), "issuedAt"},
 		"mutation without revision":     {without(rawMutation("retryRuntime", map[string]any{}, 0), "expectedRevision"), "expectedRevision"},
 		"mutation unknown param":        {rawMutation("createPortal", map[string]any{"name": "web", "colour": "red"}, 0), "params"},
-		"result with bad issuedAt":      {rawCall("getRequestResult", map[string]any{"requestID": newUUID(), "issuedAt": "yesterday"}), "issuedAt"},
+		"result with bad issuedAt":      {rawCall("getRequestResult", map[string]any{"requestID": service.NewUUID(), "issuedAt": "yesterday"}), "issuedAt"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			writeJSON(t, c, tc.call)
@@ -173,7 +173,7 @@ func TestEveryMethodRoundTrips(t *testing.T) {
 	wantCode(t, err, service.CodeNotAvailable, "")
 
 	// dismissAlert
-	_, err = mutate(t, c, "dismissAlert", service.DismissAlertParams{AlertID: newUUID()})
+	_, err = mutate(t, c, "dismissAlert", service.DismissAlertParams{AlertID: service.NewUUID()})
 	wantCode(t, err, service.CodeNotFound, "alertID")
 	mustMutate(t, c, "dismissAlert", service.DismissAlertParams{AlertID: everyMethodAlert})
 
@@ -197,12 +197,12 @@ func TestEveryMethodRoundTrips(t *testing.T) {
 	}
 
 	// setDesiredState
-	_, err = mutate(t, c, "setDesiredState", service.SetDesiredStateParams{PortalID: newUUID(), State: portal.DesiredStateStopped})
+	_, err = mutate(t, c, "setDesiredState", service.SetDesiredStateParams{PortalID: service.NewUUID(), State: portal.DesiredStateStopped})
 	wantCode(t, err, service.CodeNotFound, "")
 	mustMutate(t, c, "setDesiredState", service.SetDesiredStateParams{PortalID: id, State: portal.DesiredStateStopped})
 
 	// setDestination
-	_, err = mutate(t, c, "setDestination", service.SetDestinationParams{PortalID: newUUID(), Destination: localApp(9090)})
+	_, err = mutate(t, c, "setDestination", service.SetDestinationParams{PortalID: service.NewUUID(), Destination: localApp(9090)})
 	wantCode(t, err, service.CodeNotFound, "")
 	mustMutate(t, c, "setDestination", service.SetDestinationParams{PortalID: id, Destination: localApp(9090)})
 
@@ -249,7 +249,7 @@ func TestEveryMethodRoundTrips(t *testing.T) {
 	if err := c.Call(ctx(t), "getDiagnostics", nil, DiagnosticsParams{PortalID: id}, &report); err != nil || !strings.Contains(report.Report, "Portal Name: web") {
 		t.Fatalf("getDiagnostics = %q, %v", report.Report, err)
 	}
-	wantCode(t, c.Call(ctx(t), "getDiagnostics", nil, DiagnosticsParams{PortalID: newUUID()}, nil), service.CodeNotFound, "")
+	wantCode(t, c.Call(ctx(t), "getDiagnostics", nil, DiagnosticsParams{PortalID: service.NewUUID()}, nil), service.CodeNotFound, "")
 
 	// getRequestResult
 	var result RequestResult
@@ -257,10 +257,10 @@ func TestEveryMethodRoundTrips(t *testing.T) {
 		t.Fatalf("getRequestResult = %+v, %v; want %+v", result.Receipt, err, created)
 	}
 	result = RequestResult{}
-	if err := c.Call(ctx(t), "getRequestResult", nil, resultParams(newUUID(), time.Now()), &result); err != nil || !result.NotAccepted || result.Receipt != nil {
+	if err := c.Call(ctx(t), "getRequestResult", nil, resultParams(service.NewUUID(), time.Now()), &result); err != nil || !result.NotAccepted || result.Receipt != nil {
 		t.Fatalf("getRequestResult for an unseen request = %+v, %v", result, err)
 	}
-	wantCode(t, c.Call(ctx(t), "getRequestResult", nil, resultParams(newUUID(), time.Now().Add(-48*time.Hour)), nil), service.CodeResultExpired, "")
+	wantCode(t, c.Call(ctx(t), "getRequestResult", nil, resultParams(service.NewUUID(), time.Now().Add(-48*time.Hour)), nil), service.CodeResultExpired, "")
 
 	// discoverLocalApps, then on a service without discovery.
 	var found DiscoverResult
@@ -280,7 +280,7 @@ func TestEveryMethodRoundTrips(t *testing.T) {
 	})
 
 	// retryRemoval
-	_, err = mutate(t, c, "retryRemoval", service.RetryRemovalParams{PortalID: newUUID()})
+	_, err = mutate(t, c, "retryRemoval", service.RetryRemovalParams{PortalID: service.NewUUID()})
 	wantCode(t, err, service.CodeNotFound, "")
 	h.factory.set(func(f *fakeFactory) { f.removeErr = nil })
 	mustMutate(t, c, "retryRemoval", service.RetryRemovalParams{PortalID: id})
@@ -309,7 +309,7 @@ func authenticating(t *testing.T, h *harness, c *Client, id string) {
 func TestIdentifierParamsMustBeCanonical(t *testing.T) {
 	h := newHarness(t)
 	c := h.dial()
-	bad := "/tmp/" + strings.ToUpper(newUUID())
+	bad := "/tmp/" + strings.ToUpper(service.NewUUID())
 	for _, tc := range []struct {
 		method string
 		params map[string]any

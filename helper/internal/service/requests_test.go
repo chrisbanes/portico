@@ -305,7 +305,7 @@ func TestConcurrentCommandsAtOneRevision(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range errs {
 		wg.Go(func() {
-			req := Request{ID: newUUID(), IssuedAt: h.clock.Now(), ExpectedRevision: revision}
+			req := Request{ID: NewUUID(), IssuedAt: h.clock.Now(), ExpectedRevision: revision}
 			_, errs[i] = h.session.CreatePortal(req, hermesParams)
 		})
 	}
@@ -330,8 +330,8 @@ func TestRequestValidation(t *testing.T) {
 	h := newHarness(t)
 	for _, req := range []Request{
 		{ID: "not-a-uuid", IssuedAt: h.clock.Now()},
-		{ID: strings.ToUpper(newUUID()), IssuedAt: h.clock.Now()},
-		{ID: newUUID()},
+		{ID: strings.ToUpper(NewUUID()), IssuedAt: h.clock.Now()},
+		{ID: NewUUID()},
 	} {
 		_, err := h.session.SetOperationalLogging(req, SetOperationalLoggingParams{Logging: installation.LoggingEnabled})
 		wantCode(t, err, CodeInvalidRequest)

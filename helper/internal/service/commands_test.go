@@ -27,7 +27,7 @@ func TestAddressedPortalOnly(t *testing.T) {
 	if got := h.portal(atlas); got.Destination != localApp(8788) || got.Name != "atlas" {
 		t.Fatalf("unaddressed Portal changed: %+v", got)
 	}
-	_, err := h.session.SetDestination(h.req(), SetDestinationParams{PortalID: newUUID(), Destination: localApp(9001)})
+	_, err := h.session.SetDestination(h.req(), SetDestinationParams{PortalID: NewUUID(), Destination: localApp(9001)})
 	wantCode(t, err, CodeNotFound)
 }
 
@@ -169,7 +169,7 @@ func TestAuthoritativeOperationMatrix(t *testing.T) {
 	// A Portal awaiting rejection cleanup offers nothing.
 	rt := h.factory.runtime()
 	rt.emitStatus(enabled, online("enabled", "one.ts.net", "tailnet-a"))
-	h.factory.set(func(f *fakeFactory) { f.cleanupErr = errors.New("cleanup failed") })
+	h.factory.set(func(f *fakeFactory) { f.removeErr = errors.New("cleanup failed") })
 	rt.emitStatus(stopped, online("stopped", "two.ts.net", "tailnet-b"))
 	h.settle()
 	rejected := h.portal(stopped)
@@ -290,13 +290,13 @@ func TestPendingCleanupRetainsRecord(t *testing.T) {
 	rejected := h.create("rejected", localApp(2))
 	rt := h.factory.runtime()
 	rt.emitStatus(keep, online("keep", "one.ts.net", "tailnet-a"))
-	h.factory.set(func(f *fakeFactory) { f.cleanupErr = errors.New("cleanup failed") })
+	h.factory.set(func(f *fakeFactory) { f.removeErr = errors.New("cleanup failed") })
 	rt.emitStatus(rejected, online("rejected", "two.ts.net", "tailnet-b"))
 	h.settle()
 	if p := h.portal(rejected); p == nil || p.Lifecycle != installation.LifecyclePendingTailnetRejection || p.Problem != ProblemCleanupFailed {
 		t.Fatalf("rejected Portal after failed cleanup = %+v", p)
 	}
-	h.factory.set(func(f *fakeFactory) { f.cleanupErr = nil })
+	h.factory.set(func(f *fakeFactory) { f.removeErr = nil })
 	h.restart()
 	if h.portal(rejected) != nil {
 		t.Fatal("pending cleanup did not resume after restart")
@@ -306,7 +306,7 @@ func TestPendingCleanupRetainsRecord(t *testing.T) {
 	}
 }
 
-func TestRejectionCleanupAlertsAndReset(t *testing.T) {
+func TestRejectionRemoveAlertsAndReset(t *testing.T) {
 	h := newHarness(t)
 	h.chooseLogging(installation.LoggingEnabled)
 	keep := h.create("keep", localApp(1))
@@ -319,7 +319,7 @@ func TestRejectionCleanupAlertsAndReset(t *testing.T) {
 	}
 	rt.emitStatus(rejected, online("rejected", "two.ts.net", "tailnet-b"))
 	h.settle()
-	cleanups := h.factory.callsNamed("cleanup:" + rejected)
+	cleanups := h.factory.callsNamed("remove:" + rejected)
 	if len(cleanups) != 1 {
 		t.Fatalf("cleanup calls = %d", len(cleanups))
 	}
@@ -603,12 +603,12 @@ func TestRejectionEvidenceSurvivesRestartAfterCleanupFailure(t *testing.T) {
 	h.chooseLogging(installation.LoggingEnabled)
 	keep := h.create("keep", localApp(1))
 	rejected := h.create("rejected", localApp(2))
-	h.factory.set(func(f *fakeFactory) { f.cleanupErr = errors.New("cleanup failed") })
+	h.factory.set(func(f *fakeFactory) { f.removeErr = errors.New("cleanup failed") })
 	rejectAfterBinding(h, keep, rejected)
 	if r := h.disk().Rejections; len(r) != 1 || r[0].PortalID != rejected || r[0].AssignedName != "rejected-1" {
 		t.Fatalf("persisted evidence = %+v", r)
 	}
-	h.factory.set(func(f *fakeFactory) { f.cleanupErr = nil })
+	h.factory.set(func(f *fakeFactory) { f.removeErr = nil })
 	h.restart()
 	assertRejectionAlert(t, h)
 }
@@ -627,13 +627,13 @@ func TestRejectionEvidenceSurvivesRestartBeforeCleanupFinishes(t *testing.T) {
 	keep := h.create("keep", localApp(1))
 	rejected := h.create("rejected", localApp(2))
 	// The identity cleanup succeeds, but the commit that finishes it does not.
-	h.factory.set(func(f *fakeFactory) { f.onCleanup = func() { failFinish.Store(true) } })
+	h.factory.set(func(f *fakeFactory) { f.onRemove = func() { failFinish.Store(true) } })
 	rejectAfterBinding(h, keep, rejected)
 	if p := h.portal(rejected); p == nil || p.Lifecycle != installation.LifecyclePendingTailnetRejection {
 		t.Fatalf("rejected Portal before restart = %+v", p)
 	}
 	failFinish.Store(false)
-	h.factory.set(func(f *fakeFactory) { f.onCleanup = nil })
+	h.factory.set(func(f *fakeFactory) { f.onRemove = nil })
 	h.restart()
 	assertRejectionAlert(t, h)
 }
@@ -665,12 +665,12 @@ func newSaveFailureHarness(t *testing.T, phase Phase, retryEvery time.Duration) 
 	f.chooseLogging(installation.LoggingEnabled)
 	f.keep = f.create("keep", localApp(1))
 	f.rejected = f.create("rejected", localApp(2))
-	f.factory.set(func(ff *fakeFactory) { ff.onCleanup = func() { f.failSave.Store(true) } })
+	f.factory.set(func(ff *fakeFactory) { ff.onRemove = func() { f.failSave.Store(true) } })
 	return f
 }
 
 func (f *saveFailureHarness) cleanups() int {
-	return len(f.factory.callsNamed("cleanup:" + f.rejected))
+	return len(f.factory.callsNamed("remove:" + f.rejected))
 }
 
 // assertNothingRetries waits a few retry intervals and expects no publication,
@@ -692,7 +692,7 @@ func (f *saveFailureHarness) assertNothingRetries() {
 	}
 }
 
-func TestRejectionCleanupRetriesOnlyTheSave(t *testing.T) {
+func TestRejectionRemoveRetriesOnlyTheSave(t *testing.T) {
 	f := newSaveFailureHarness(t, PhaseCommitWrite, 10*time.Millisecond)
 	rejectAfterBinding(f.harness, f.keep, f.rejected)
 
@@ -740,7 +740,7 @@ func TestMutationWhileRejectionSaveWaitsDoesNotRepeatCleanup(t *testing.T) {
 	f := newSaveFailureHarness(t, PhaseCommitWrite, time.Hour)
 	rejectAfterBinding(f.harness, f.keep, f.rejected)
 	f.factory.set(func(ff *fakeFactory) {
-		ff.onCleanup = nil
+		ff.onRemove = nil
 		ff.outcomes[f.rejected] = portal.OutcomeCloseFailed
 	})
 	f.failSave.Store(false)
@@ -761,7 +761,7 @@ func TestNoRejectionRetryAfterSaveFailsAtRename(t *testing.T) {
 
 func TestNoRejectionRetryAfterRuntimeCleanupFails(t *testing.T) {
 	f := newSaveFailureHarness(t, PhaseCommitWrite, 10*time.Millisecond)
-	f.factory.set(func(ff *fakeFactory) { ff.onCleanup, ff.cleanupErr = nil, errors.New("cleanup failed") })
+	f.factory.set(func(ff *fakeFactory) { ff.onRemove, ff.removeErr = nil, errors.New("cleanup failed") })
 	rejectAfterBinding(f.harness, f.keep, f.rejected)
 	f.assertNothingRetries()
 }
@@ -833,7 +833,7 @@ func TestImportedPendingRejectionIsCleanedUpWithoutEvidence(t *testing.T) {
 		write(t, filepath.Join(h.dir, "installation-v3.json"), fixture(t, "v3.json"), 0o600)
 	})
 	h.settle()
-	if n := len(h.factory.callsNamed("cleanup:" + hermesID)); n != 1 {
+	if n := len(h.factory.callsNamed("remove:" + hermesID)); n != 1 {
 		t.Fatalf("cleanup calls for the imported rejection = %d", n)
 	}
 	disk := h.disk()

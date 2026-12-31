@@ -3,10 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 
@@ -207,7 +205,7 @@ func (s *session) mutate(ctx context.Context, revision uint64, p service.PortalS
 	case "retry-public":
 		method, params = "retryPublicAccess", service.RetryPublicAccessParams{PortalID: p.ID}
 	}
-	receipt, failed := s.send(ctx, method, &management.Mutation{RequestID: newRequestID(), IssuedAt: time.Now().UTC(), ExpectedRevision: revision}, params)
+	receipt, failed := s.send(ctx, method, &management.Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now().UTC(), ExpectedRevision: revision}, params)
 	if failed != nil {
 		return failed
 	}
@@ -409,12 +407,4 @@ func portalIn(snap service.Snapshot, id string) *service.PortalSnapshot {
 		}
 	}
 	return nil
-}
-
-func newRequestID() string {
-	var b [16]byte
-	_, _ = io.ReadFull(rand.Reader, b[:])
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

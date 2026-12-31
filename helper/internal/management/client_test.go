@@ -18,9 +18,9 @@ import (
 )
 
 func smallSnapshot(portals int) service.Snapshot {
-	s := service.Snapshot{Version: 1, Epoch: newUUID(), Sequence: 7, Revision: 3, Alerts: []installation.Alert{}, Portals: []service.PortalSnapshot{}}
+	s := service.Snapshot{Version: 1, Epoch: service.NewUUID(), Sequence: 7, Revision: 3, Alerts: []installation.Alert{}, Portals: []service.PortalSnapshot{}}
 	for i := range portals {
-		s.Portals = append(s.Portals, service.PortalSnapshot{ID: newUUID(), Name: strings.Repeat("n", 40+i), Destination: localApp(uint16(1000 + i))})
+		s.Portals = append(s.Portals, service.PortalSnapshot{ID: service.NewUUID(), Name: strings.Repeat("n", 40+i), Destination: localApp(uint16(1000 + i))})
 	}
 	return s
 }
@@ -197,7 +197,7 @@ func TestCallsHonourTheirContextWhileTheServerStopsReading(t *testing.T) {
 	// The mutation's write stalls; the read queued behind it keeps its own
 	// deadline, and the stalled mutation ends at its deadline as uncertain.
 	start := time.Now()
-	stalled := call(2*time.Second, &Mutation{RequestID: newUUID(), IssuedAt: time.Now()})
+	stalled := call(2*time.Second, &Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now()})
 	waitFor(t, "the mutation to hold the write slot", func() bool { return len(c.writeSlot) == 1 })
 	queued := call(100*time.Millisecond, nil)
 	for _, want := range []struct {
@@ -265,7 +265,7 @@ func TestCancellationEndsAStalledHandshake(t *testing.T) {
 
 func TestCloseDoesNotWaitForUndrainedChannels(t *testing.T) {
 	snapshotFrame, _ := json.Marshal(snapshotFrame{Type: "snapshot", Snapshot: smallSnapshot(0)})
-	eventFrame, _ := json.Marshal(enrolmentFrame{Type: "enrolment", Event: service.EnrolmentFailed, RequestID: newUUID(), PortalID: newUUID(), Nonce: newUUID()})
+	eventFrame, _ := json.Marshal(enrolmentFrame{Type: "enrolment", Event: service.EnrolmentFailed, RequestID: service.NewUUID(), PortalID: service.NewUUID(), Nonce: service.NewUUID()})
 	for name, payload := range map[string][]byte{"Snapshots": snapshotFrame, "Enrolment": eventFrame} {
 		client, server := socketPair(t)
 		go func() {

@@ -95,7 +95,7 @@ func (s *Session) CreatePortal(req Request, p CreatePortalParams) (Receipt, erro
 		if p.PublicAccess != portal.PublicAccessModePrivate {
 			return change{}, invalid("publicAccess")
 		}
-		id := newUUID()
+		id := NewUUID()
 		st.Installation.Portals = append(st.Installation.Portals, installation.Portal{
 			ID:           id,
 			Name:         p.Name,

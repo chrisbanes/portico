@@ -87,7 +87,7 @@ func TestSubscribersSeeEverySequenceInOrder(t *testing.T) {
 				var revision service.Snapshot
 				err := c.Call(ctx(t), "getSnapshot", nil, nil, &revision)
 				if err == nil {
-					m := &Mutation{RequestID: newUUID(), IssuedAt: time.Now(), ExpectedRevision: revision.Revision}
+					m := &Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now(), ExpectedRevision: revision.Revision}
 					if err = c.Call(ctx(t), "setDestination", m, params, nil); err == nil {
 						return
 					}
@@ -203,7 +203,7 @@ func seedPortals(n int) string {
 	portals := make([]string, n)
 	for i := range portals {
 		portals[i] = fmt.Sprintf(`{"id":"%s","name":"portal-%d","destination":{"kind":"remoteApp","scheme":"https","host":"%s","port":443},`+
-			`"publicAccess":"private","createdAt":800000000,"desiredState":"stopped","lifecycle":"active"}`, newUUID(), i, host)
+			`"publicAccess":"private","createdAt":800000000,"desiredState":"stopped","lifecycle":"active"}`, service.NewUUID(), i, host)
 	}
 	return `{"version":5,"portals":[` + strings.Join(portals, ",") + `],"alerts":[],"operationalLogging":"enabled","launchAtLoginOffer":"notOffered"}`
 }

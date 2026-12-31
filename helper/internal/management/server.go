@@ -50,7 +50,7 @@ func Serve(listener *ipc.Listener, engine *service.Engine) error {
 func ServeStartupFailure(listener *ipc.Listener, reason service.Code) error {
 	failure := &service.Snapshot{
 		Version: Version,
-		Epoch:   newUUID(),
+		Epoch:   service.NewUUID(),
 		Service: service.ServiceState{Runtime: "unavailable", StartupFailure: reason},
 		// Nothing loaded, so the enums take their neutral values.
 		Logging:            installation.LoggingUndecided,

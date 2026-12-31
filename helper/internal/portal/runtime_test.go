@@ -664,7 +664,7 @@ func TestRuntimeKeepsTwoIndependentPortalsOnline(t *testing.T) {
 	}
 }
 
-func TestCleanupRejectedPortalClosesAndDeletesOnlyAddressedPortal(t *testing.T) {
+func TestRemovePortalAfterRejectionIsIdempotent(t *testing.T) {
 	root := t.TempDir()
 	nodes := make(map[string]*fakeNode)
 	runtime := NewRuntime(root, func(dir, _ string) Node {
@@ -686,8 +686,8 @@ func TestCleanupRejectedPortalClosesAndDeletesOnlyAddressedPortal(t *testing.T) 
 	}
 	t.Cleanup(func() { _ = runtime.Close(context.Background()) })
 
-	if err := runtime.CleanupRejectedPortal(context.Background(), testPortalID); err != nil {
-		t.Fatalf("CleanupRejectedPortal: %v", err)
+	if err := runtime.RemovePortal(context.Background(), testPortalID); err != nil {
+		t.Fatalf("RemovePortal: %v", err)
 	}
 	if !nodes[testPortalID].closed {
 		t.Fatal("rejected Portal node was not closed")
@@ -701,10 +701,10 @@ func TestCleanupRejectedPortalClosesAndDeletesOnlyAddressedPortal(t *testing.T) 
 	if _, err := os.Stat(filepath.Join(root, secondPortalID)); err != nil {
 		t.Fatalf("unrelated Portal state was affected: %v", err)
 	}
-	if err := runtime.Authenticate(context.Background(), secondPortalID); err != nil {
+	if err := runtime.AuthenticateAttempt(context.Background(), secondPortalID, ""); err != nil {
 		t.Fatalf("unrelated Portal is no longer online: %v", err)
 	}
-	if err := runtime.CleanupRejectedPortal(context.Background(), testPortalID); err != nil {
+	if err := runtime.RemovePortal(context.Background(), testPortalID); err != nil {
 		t.Fatalf("repeated cleanup should be idempotent: %v", err)
 	}
 }
@@ -977,7 +977,7 @@ func TestRuntimeEmitsStartupEventAfterReleasingPortalGate(t *testing.T) {
 	if _, err := runtime.Reconcile(context.Background(), []Config{config}, func(Event) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		defer cancel()
-		if err := runtime.Authenticate(ctx, testPortalID); err != nil {
+		if err := runtime.AuthenticateAttempt(ctx, testPortalID, ""); err != nil {
 			t.Errorf("startup event held the Portal gate: %v", err)
 		}
 	}); err != nil {
@@ -1200,7 +1200,7 @@ func TestRemovePortalRejectsUntrustedTargetsWithoutClosingRuntime(t *testing.T) 
 	if _, err := os.Lstat(filepath.Join(root, testPortalID)); err != nil {
 		t.Fatalf("rejected symlink was changed: %v", err)
 	}
-	if err := runtime.Authenticate(context.Background(), testPortalID); err != nil {
+	if err := runtime.AuthenticateAttempt(context.Background(), testPortalID, ""); err != nil {
 		t.Fatalf("runtime ownership was lost: %v", err)
 	}
 }
@@ -1232,7 +1232,7 @@ func TestRemovePortalPreservesStateAndOwnershipWhenCloseFails(t *testing.T) {
 	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "keep" {
 		t.Fatalf("identity state = %q, %v", got, err)
 	}
-	if err := runtime.Authenticate(context.Background(), testPortalID); err != nil {
+	if err := runtime.AuthenticateAttempt(context.Background(), testPortalID, ""); err != nil {
 		t.Fatalf("runtime ownership was lost: %v", err)
 	}
 	if err := runtime.RemovePortal(context.Background(), testPortalID); err != nil {
@@ -1279,7 +1279,7 @@ func TestRemovePortalCanonicalizesSymlinkedTrustedRoot(t *testing.T) {
 	}
 }
 
-func TestCleanupRejectedPortalRejectsUntrustedDeletionTargets(t *testing.T) {
+func TestRemovePortalRejectsUntrustedDeletionTargets(t *testing.T) {
 	root := t.TempDir()
 	protected := filepath.Join(root, secondPortalID)
 	if err := os.MkdirAll(protected, 0o700); err != nil {
@@ -1288,8 +1288,8 @@ func TestCleanupRejectedPortalRejectsUntrustedDeletionTargets(t *testing.T) {
 	runtime := NewRuntime(root, func(_, _ string) Node { return &fakeNode{watcher: newFakeWatcher()} })
 
 	for _, portalID := range []string{"../" + secondPortalID, "not-a-uuid", testPortalID + "/child"} {
-		if err := runtime.CleanupRejectedPortal(context.Background(), portalID); err == nil {
-			t.Fatalf("CleanupRejectedPortal(%q) = nil, want error", portalID)
+		if err := runtime.RemovePortal(context.Background(), portalID); err == nil {
+			t.Fatalf("RemovePortal(%q) = nil, want error", portalID)
 		}
 	}
 	if _, err := os.Stat(protected); err != nil {
@@ -1315,7 +1315,7 @@ func TestCleanupWaitsForStartBeforeDeletingAnyPortalState(t *testing.T) {
 	}()
 	<-blocked.startEntered
 	cleanupDone := make(chan error, 1)
-	go func() { cleanupDone <- runtime.CleanupRejectedPortal(context.Background(), secondPortalID) }()
+	go func() { cleanupDone <- runtime.RemovePortal(context.Background(), secondPortalID) }()
 
 	select {
 	case <-cleanupDone:
@@ -1330,7 +1330,7 @@ func TestCleanupWaitsForStartBeforeDeletingAnyPortalState(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	if err := <-cleanupDone; err != nil {
-		t.Fatalf("CleanupRejectedPortal: %v", err)
+		t.Fatalf("RemovePortal: %v", err)
 	}
 	_ = runtime.Close(context.Background())
 }
@@ -1448,7 +1448,7 @@ func TestAuthenticateEmitsTransientURLFromFreshNotification(t *testing.T) {
 	defer runtime.Close(context.Background())
 	<-events
 
-	if err := runtime.Authenticate(context.Background(), testPortalID); err != nil {
+	if err := runtime.AuthenticateAttempt(context.Background(), testPortalID, ""); err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
 	factory.node.watcher.send(Notification{AuthURL: "https://login.tailscale.com/a/secret"})
@@ -1499,7 +1499,7 @@ func TestAuthenticateAttemptLabelsItsURL(t *testing.T) {
 		t.Fatalf("attempt = %q, want the latest attempt", event.AuthenticationAttempt)
 	}
 
-	if err := runtime.Authenticate(context.Background(), testPortalID); err != nil {
+	if err := runtime.AuthenticateAttempt(context.Background(), testPortalID, ""); err != nil {
 		t.Fatal(err)
 	}
 	factory.node.watcher.send(Notification{AuthURL: "https://login.tailscale.com/a/secret"})
@@ -1520,7 +1520,7 @@ func TestAuthenticationCanBringANeedsLoginPortalOnlineAndStartListener(t *testin
 	if initial.Status == nil || initial.Status.State != StateAuthenticating {
 		t.Fatalf("initial event = %+v, want NeedsLogin authentication state", initial)
 	}
-	if err := runtime.Authenticate(context.Background(), testPortalID); err != nil {
+	if err := runtime.AuthenticateAttempt(context.Background(), testPortalID, ""); err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
 	node.status = Status{BackendState: "Running", DNSName: "hermes.example.ts.net.", CertDomains: []string{"hermes.example.ts.net"}}
@@ -1838,7 +1838,7 @@ func TestRuntimeCloseSuppressesQueuedAuthenticationAfterWatcherCancellation(t *t
 		t.Fatalf("initial Reconcile: %v", err)
 	}
 	<-events
-	if err := runtime.Authenticate(context.Background(), testPortalID); err != nil {
+	if err := runtime.AuthenticateAttempt(context.Background(), testPortalID, ""); err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
 	node.watcher.send(Notification{AuthURL: "https://login.tailscale.com/a/transient"})
