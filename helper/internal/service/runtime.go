@@ -205,7 +205,12 @@ func (e *Engine) converge() {
 				e.failRemoval(p.ID)
 				continue
 			}
-			if err := callRuntime(func(ctx context.Context) error { return rt.RemovePortal(ctx, p.ID) }); err != nil {
+			err := callRuntime(func(ctx context.Context) error { return rt.RemovePortal(ctx, p.ID) })
+			if err == nil {
+				// The other copies go before the record, so a failure is retried.
+				err = e.store.RemoveIdentityCopies(p.ID)
+			}
+			if err != nil {
 				e.failRemoval(p.ID)
 				continue
 			}
