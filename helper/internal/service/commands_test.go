@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chrisbanes/portico/helper/internal/installation"
 	"github.com/chrisbanes/portico/helper/internal/portal"
@@ -633,6 +634,50 @@ func TestRejectionEvidenceSurvivesRestartBeforeCleanupFinishes(t *testing.T) {
 	failFinish.Store(false)
 	h.factory.set(func(f *fakeFactory) { f.onCleanup = nil })
 	h.restart()
+	assertRejectionAlert(t, h)
+}
+
+func TestRejectionCleanupRetriesAfterFailedSave(t *testing.T) {
+	interval := cleanupRetryInterval
+	t.Cleanup(func() { cleanupRetryInterval = interval })
+	cleanupRetryInterval = 10 * time.Millisecond
+	var failSave atomic.Bool
+	h := newHarness(t, func(h *harness) {
+		h.storeOpt = Options{Hook: func(p Phase) error {
+			if failSave.Load() && p == PhaseCommitWrite {
+				return errors.New("disk full")
+			}
+			return nil
+		}}
+	})
+	h.chooseLogging(installation.LoggingEnabled)
+	keep := h.create("keep", localApp(1))
+	rejected := h.create("rejected", localApp(2))
+	h.factory.set(func(f *fakeFactory) { f.onCleanup = func() { failSave.Store(true) } })
+	rejectAfterBinding(h, keep, rejected)
+
+	// Every snapshot while the save keeps failing reports the problem.
+	var unreported atomic.Bool
+	h.session.Subscribe(func(s Snapshot) {
+		for _, p := range s.Portals {
+			if failSave.Load() && p.ID == rejected && p.Problem != ProblemCleanupFailed {
+				unreported.Store(true)
+			}
+		}
+	})
+	waitFor(t, "repeated cleanup attempts", func() bool { return len(h.factory.callsNamed("cleanup:"+rejected)) >= 3 })
+	if unreported.Load() {
+		t.Fatal("a snapshot between attempts dropped the cleanup problem")
+	}
+	if alerts := h.disk().Installation.Alerts; len(alerts) != 0 {
+		t.Fatalf("alerts while saving fails = %+v", alerts)
+	}
+
+	// Saving works again; no restart and no new mutation.
+	h.factory.set(func(f *fakeFactory) { f.onCleanup = nil })
+	failSave.Store(false)
+	waitFor(t, "cleanup to finish", func() bool { return h.portal(rejected) == nil })
+	h.settle()
 	assertRejectionAlert(t, h)
 }
 
