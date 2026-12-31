@@ -54,13 +54,6 @@ that the Portal is accepting tailnet requests or that the Portal Destination
 is reachable or healthy.
 _Avoid_: Healthy Portal, available app
 
-**Portal Destination**:
-The one configured Local App or Remote App to which a Portal forwards requests.
-
-**Remote App**:
-An HTTP or HTTPS service reached through the Mac network that a Portal makes
-available to its tailnet. A Remote App is configured by scheme, host, and port.
-
 **Background Service**:
 The per-user process that owns Portico's saved state and runs its Portals. The
 app is one of its clients, and quitting the app does not stop it.

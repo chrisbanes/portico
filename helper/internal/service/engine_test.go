@@ -139,17 +139,6 @@ func (r *fakeRuntime) emitURL(id, rawURL string) {
 	emit(portal.Event{PortalID: id, AuthenticationURL: rawURL, AuthenticationAttempt: attempt})
 }
 
-func (r *fakeRuntime) CleanupRejectedPortal(ctx context.Context, id string) error {
-	r.f.record("cleanup:" + id)
-	r.f.noteCtx(ctx)
-	r.f.mu.Lock()
-	defer r.f.mu.Unlock()
-	if r.f.onCleanup != nil {
-		r.f.onCleanup()
-	}
-	return r.f.cleanupErr
-}
-
 func (r *fakeRuntime) RemovePortal(ctx context.Context, id string) error {
 	r.f.record("remove:" + id)
 	r.f.noteCtx(ctx)
@@ -244,7 +233,6 @@ type fakeFactory struct {
 	buildErr     error
 	reconcileErr error
 	removeErr    error
-	cleanupErr   error
 	closeErr     error
 	authErr      error
 	authGate     chan struct{} // holds AuthenticateAttempt until closed
@@ -252,7 +240,6 @@ type fakeFactory struct {
 	closeBlock   chan struct{}
 	outcomes     map[string]portal.ReconcileOutcome
 	onRemove     func()
-	onCleanup    func()
 	// reconcileDelay slows Reconcile; expiredCalls counts runtime calls that
 	// arrived with their deadline already passed.
 	reconcileDelay time.Duration
@@ -417,7 +404,7 @@ func (h *harness) restart() {
 }
 
 func (h *harness) req() Request {
-	return Request{ID: newUUID(), IssuedAt: h.clock.Now(), ExpectedRevision: h.session.GetSnapshot().Revision}
+	return Request{ID: NewUUID(), IssuedAt: h.clock.Now(), ExpectedRevision: h.session.GetSnapshot().Revision}
 }
 
 func (h *harness) settle() { h.engine.sync() }
@@ -720,7 +707,7 @@ func TestSetDesiredStateIsIdempotentIntent(t *testing.T) {
 	}
 	_, err := h.session.SetDesiredState(h.req(), SetDesiredStateParams{PortalID: id, State: "paused"})
 	wantCode(t, err, CodeInvalidRequest)
-	_, err = h.session.SetDesiredState(h.req(), SetDesiredStateParams{PortalID: newUUID(), State: portal.DesiredStateStopped})
+	_, err = h.session.SetDesiredState(h.req(), SetDesiredStateParams{PortalID: NewUUID(), State: portal.DesiredStateStopped})
 	wantCode(t, err, CodeNotFound)
 }
 
@@ -869,7 +856,7 @@ func TestHostileStatusFactsAreSanitized(t *testing.T) {
 		!strings.Contains(direct, "Public Access: unknown\n") {
 		t.Fatalf("renderDiagnostics did not fall back to unknown:\n%s", direct)
 	}
-	if _, err := h.session.GetDiagnostics(newUUID()); !IsCode(err, CodeNotFound) {
+	if _, err := h.session.GetDiagnostics(NewUUID()); !IsCode(err, CodeNotFound) {
 		t.Fatalf("GetDiagnostics(unknown) = %v", err)
 	}
 }

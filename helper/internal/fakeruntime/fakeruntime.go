@@ -85,10 +85,6 @@ func (r *Runtime) AuthenticateAttempt(_ context.Context, portalID, _ string) err
 	return r.log(Entry{Call: "authenticate", PortalID: portalID})
 }
 
-func (r *Runtime) CleanupRejectedPortal(_ context.Context, portalID string) error {
-	return r.log(Entry{Call: "cleanupRejected", PortalID: portalID})
-}
-
 func (r *Runtime) RemovePortal(_ context.Context, portalID string) error {
 	_, err := os.Lstat(filepath.Join(r.dir, FailRemovalName))
 	failed := err == nil

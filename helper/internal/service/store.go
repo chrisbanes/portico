@@ -229,7 +229,7 @@ func validateRejections(state State) error {
 		i := portalIndex(&state, r.PortalID)
 		if seen[r.PortalID] || i < 0 || state.Installation.Portals[i].Lifecycle != installation.LifecyclePendingTailnetRejection ||
 			(r.AssignedName != "" && !dnsLabelPattern.MatchString(r.AssignedName)) ||
-			(r.RejectedMagicDNSSuffix != "" && !isMagicDNSSuffix(r.RejectedMagicDNSSuffix)) {
+			(r.RejectedMagicDNSSuffix != "" && !installation.IsMagicDNSSuffix(r.RejectedMagicDNSSuffix)) {
 			return errors.New("invalid rejection evidence")
 		}
 		seen[r.PortalID] = true

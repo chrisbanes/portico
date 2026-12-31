@@ -56,7 +56,6 @@ func (fakeRuntime) Reconcile(_ context.Context, configs []portal.Config, _ func(
 	return entries, nil
 }
 func (fakeRuntime) AuthenticateAttempt(context.Context, string, string) error { return nil }
-func (fakeRuntime) CleanupRejectedPortal(context.Context, string) error       { return nil }
 func (fakeRuntime) RemovePortal(context.Context, string) error                { return nil }
 func (f fakeRuntime) Close(context.Context) error {
 	f.r.mu.Lock()

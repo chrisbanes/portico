@@ -268,7 +268,7 @@ type Event struct {
 	Status            *StatusEvent
 	AuthenticationURL string
 	// AuthenticationAttempt is the attempt passed to AuthenticateAttempt that
-	// the URL answers; empty for Authenticate.
+	// the URL answers; may be empty.
 	AuthenticationAttempt string
 	// PublicAccessAttempt is the Config.PublicAccessAttempt that Status reflects.
 	PublicAccessAttempt uint64
@@ -574,13 +574,9 @@ func (r *Runtime) current(portalID string, portal *portalRuntime) bool {
 	return r.portals[portalID] == portal
 }
 
-func (r *Runtime) Authenticate(ctx context.Context, portalID string) error {
-	return r.AuthenticateAttempt(ctx, portalID, "")
-}
-
-// AuthenticateAttempt is Authenticate with an attempt identity that the
-// resulting AuthenticationURL event carries, so a caller can tell a URL that
-// answers this attempt from one answering an earlier attempt.
+// AuthenticateAttempt starts a login. The resulting AuthenticationURL event
+// carries attempt, so a caller can tell a URL that answers this attempt from
+// one answering an earlier attempt.
 func (r *Runtime) AuthenticateAttempt(ctx context.Context, portalID, attempt string) error {
 	portalID, err := normalizePortalID(portalID)
 	if err != nil {
@@ -593,15 +589,7 @@ func (r *Runtime) AuthenticateAttempt(ctx context.Context, portalID, attempt str
 	return portal.authenticate(ctx, attempt)
 }
 
-func (r *Runtime) CleanupRejectedPortal(ctx context.Context, portalID string) error {
-	return r.cleanupPortal(ctx, portalID)
-}
-
 func (r *Runtime) RemovePortal(ctx context.Context, portalID string) error {
-	return r.cleanupPortal(ctx, portalID)
-}
-
-func (r *Runtime) cleanupPortal(ctx context.Context, portalID string) error {
 	portalID, err := normalizePortalID(portalID)
 	if err != nil {
 		return errors.New("invalid portal ID")

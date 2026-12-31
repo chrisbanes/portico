@@ -56,7 +56,7 @@ func TestSetPublicAccessRefusals(t *testing.T) {
 		"unknown mode":        {SetPublicAccessParams{local, "funnel", true}, Error{Code: CodeInvalidRequest, Field: "publicAccess"}},
 		"missing mode":        {SetPublicAccessParams{local, "", true}, Error{Code: CodeInvalidRequest, Field: "publicAccess"}},
 		"unconfirmed":         {SetPublicAccessParams{local, portal.PublicAccessModePublic, false}, Error{Code: CodeConfirmationRequired}},
-		"unknown Portal":      {SetPublicAccessParams{newUUID(), portal.PublicAccessModePublic, true}, Error{Code: CodeNotFound}},
+		"unknown Portal":      {SetPublicAccessParams{NewUUID(), portal.PublicAccessModePublic, true}, Error{Code: CodeNotFound}},
 		"Remote App":          {SetPublicAccessParams{remote, portal.PublicAccessModePublic, true}, Error{Code: CodeNotAvailable, Field: "publicAccess", PortalID: remote}},
 		"removing":            {SetPublicAccessParams{removing, portal.PublicAccessModePublic, true}, Error{Code: CodeNotAvailable, PortalID: removing}},
 		"removing to private": {SetPublicAccessParams{removing, portal.PublicAccessModePrivate, false}, Error{Code: CodeNotAvailable, PortalID: removing}},
@@ -121,7 +121,7 @@ func TestAcceptedPublicCreateKeepsItsReceipt(t *testing.T) {
 	h := newHarness(t)
 	h.chooseLogging(installation.LoggingEnabled)
 	req, params := h.req(), CreatePortalParams{Name: "x", Destination: localApp(1), PublicAccess: portal.PublicAccessModePublic}
-	accepted, err := h.engine.mutate(OpCreatePortal, req, params, func(*State, time.Time) (change, error) { return accepted(newUUID()), nil })
+	accepted, err := h.engine.mutate(OpCreatePortal, req, params, func(*State, time.Time) (change, error) { return accepted(NewUUID()), nil })
 	if err != nil {
 		t.Fatal(err)
 	}

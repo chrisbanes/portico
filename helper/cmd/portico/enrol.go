@@ -29,7 +29,7 @@ func (s *session) logging(ctx context.Context, snap service.Snapshot) *failure {
 		}
 		return nil
 	}
-	m := &management.Mutation{RequestID: newRequestID(), IssuedAt: time.Now().UTC(), ExpectedRevision: snap.Revision}
+	m := &management.Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now().UTC(), ExpectedRevision: snap.Revision}
 	receipt, failed := s.send(ctx, "setOperationalLogging", m, service.SetOperationalLoggingParams{Logging: installation.Logging(s.o.args[0])})
 	if failed != nil {
 		return failed
@@ -67,7 +67,7 @@ func (s *session) discover(ctx context.Context) *failure {
 // create saves a new private Portal; the service validates every value.
 func (s *session) create(ctx context.Context, revision uint64) *failure {
 	name := s.o.args[0]
-	m := &management.Mutation{RequestID: newRequestID(), IssuedAt: time.Now().UTC(), ExpectedRevision: revision}
+	m := &management.Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now().UTC(), ExpectedRevision: revision}
 	receipt, failed := s.send(ctx, "createPortal", m, service.CreatePortalParams{Name: name, Destination: s.o.destinationInput, PublicAccess: portal.PublicAccessModePrivate})
 	if failed != nil {
 		if failed.wire.Code == "uncertain" {
@@ -182,7 +182,7 @@ func (s *session) enrol(ctx context.Context, portalID string, minRevision uint64
 			if requestID != "" || !p.Availability[service.OpResumeEnrolment].Available {
 				continue
 			}
-			m := &management.Mutation{RequestID: newRequestID(), IssuedAt: time.Now().UTC(), ExpectedRevision: snap.Revision}
+			m := &management.Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now().UTC(), ExpectedRevision: snap.Revision}
 			var receipt management.Receipt
 			err := s.call(ctx, "resumeEnrolment", m, service.ResumeEnrolmentParams{PortalID: portalID}, &receipt)
 			var refused *management.Error

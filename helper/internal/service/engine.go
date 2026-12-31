@@ -101,7 +101,7 @@ func New(store *Store, opts EngineOptions) (*Engine, error) {
 	e := &Engine{
 		store:          store,
 		opts:           opts,
-		epoch:          newUUID(),
+		epoch:          NewUUID(),
 		sessions:       map[*Session]struct{}{},
 		live:           map[string]Connection{},
 		problems:       map[string]Problem{},
@@ -553,8 +553,8 @@ func (e *Engine) publishLocked() {
 	}
 }
 
-// newUUID returns a lowercase random (version 4) UUID.
-func newUUID() string {
+// NewUUID returns a lowercase random (version 4) UUID.
+func NewUUID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		panic(err)

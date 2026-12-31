@@ -31,7 +31,7 @@ func TestConcurrentCreatesAtOneRevision(t *testing.T) {
 	var wg sync.WaitGroup
 	for i, c := range []*Client{a, b} {
 		wg.Go(func() {
-			m := &Mutation{RequestID: newUUID(), IssuedAt: time.Now(), ExpectedRevision: revision}
+			m := &Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now(), ExpectedRevision: revision}
 			errs[i] = c.Call(ctx(t), "createPortal", m, web, nil)
 		})
 	}

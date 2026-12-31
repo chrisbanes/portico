@@ -314,10 +314,14 @@ step 6 "unsupported manifest: startupFailure=unsupportedState over IPC, mutation
 pid=$(service_pid)
 if [[ "$os" == Darwin ]]; then
   command -v lsof >/dev/null || fail "lsof is required to check for TCP listeners"
-  if lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN 2>/dev/null | grep -q LISTEN; then fail "the service listens on TCP"; fi
+  # Capture first: under pipefail, grep -q closing a pipe early can hide a match.
+  # lsof exits 1 when nothing matches.
+  listeners=$(lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN 2>/dev/null || true)
+  if grep -q LISTEN <<<"$listeners"; then fail "the service listens on TCP"; fi
 else
   command -v ss >/dev/null || fail "ss is required to check for TCP listeners"
-  if ss -ltnpH 2>/dev/null | grep -q "pid=$pid,"; then fail "the service listens on TCP"; fi
+  listeners=$(ss -ltnpH 2>/dev/null)
+  if grep -q "pid=$pid," <<<"$listeners"; then fail "the service listens on TCP"; fi
 fi
 for dir in "$state" "$state/service" "$generation" "$run_dir/portico-test"; do
   [[ $(file_mode "$dir") == 700 ]] || fail "mode $(file_mode "$dir") on a private directory"

@@ -113,8 +113,6 @@ func (r *fakeRuntime) AuthenticateAttempt(_ context.Context, id, attempt string)
 	return nil
 }
 
-func (r *fakeRuntime) CleanupRejectedPortal(context.Context, string) error { return nil }
-
 func (r *fakeRuntime) RemovePortal(context.Context, string) error {
 	r.f.mu.Lock()
 	defer r.f.mu.Unlock()
@@ -332,7 +330,7 @@ func snapshot(t *testing.T, c *Client) service.Snapshot {
 
 func newMutation(t *testing.T, c *Client) *Mutation {
 	t.Helper()
-	return &Mutation{RequestID: newUUID(), IssuedAt: time.Now(), ExpectedRevision: snapshot(t, c).Revision}
+	return &Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now(), ExpectedRevision: snapshot(t, c).Revision}
 }
 
 func mutate(t *testing.T, c *Client, method string, params any) (Receipt, error) {
@@ -348,7 +346,7 @@ func tryMutate(t *testing.T, c *Client, method string, params any) error {
 	if err := c.Call(ctx(t), "getSnapshot", nil, nil, &s); err != nil {
 		return err
 	}
-	return c.Call(ctx(t), method, &Mutation{RequestID: newUUID(), IssuedAt: time.Now(), ExpectedRevision: s.Revision}, params, nil)
+	return c.Call(ctx(t), method, &Mutation{RequestID: service.NewUUID(), IssuedAt: time.Now(), ExpectedRevision: s.Revision}, params, nil)
 }
 
 func mustMutate(t *testing.T, c *Client, method string, params any) Receipt {
@@ -474,12 +472,12 @@ func rawHello(t *testing.T, c net.Conn) {
 }
 
 func rawCall(method string, params any) map[string]any {
-	return map[string]any{"type": "call", "callID": newUUID(), "method": method, "params": params}
+	return map[string]any{"type": "call", "callID": service.NewUUID(), "method": method, "params": params}
 }
 
 func rawMutation(method string, params any, revision uint64) map[string]any {
 	call := rawCall(method, params)
-	call["requestID"] = newUUID()
+	call["requestID"] = service.NewUUID()
 	call["issuedAt"] = time.Now().UTC().Format(time.RFC3339)
 	call["expectedRevision"] = revision
 	return call

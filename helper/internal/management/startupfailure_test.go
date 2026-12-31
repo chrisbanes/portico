@@ -69,7 +69,7 @@ func TestStartupFailureServesItsSnapshotAndRefusesTheRest(t *testing.T) {
 				method string
 				params any
 			}{
-				{"getRequestResult", RequestResultParams{RequestID: newUUID(), IssuedAt: time.Now().UTC().Format(time.RFC3339)}},
+				{"getRequestResult", RequestResultParams{RequestID: service.NewUUID(), IssuedAt: time.Now().UTC().Format(time.RFC3339)}},
 				{"subscribe", nil},
 				{"discoverLocalApps", nil},
 				{"getDiagnostics", nil},

@@ -228,7 +228,7 @@ func (c *Client) Call(ctx context.Context, method string, mutation *Mutation, pa
 	if params == nil {
 		params = struct{}{}
 	}
-	id := newUUID()
+	id := service.NewUUID()
 	frame := callFrame{Type: "call", CallID: id, Method: method, Params: params}
 	if mutation != nil {
 		issuedAt := mutation.IssuedAt.UTC().Format(time.RFC3339Nano)

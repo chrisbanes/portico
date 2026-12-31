@@ -130,7 +130,7 @@ func Validate(in Installation) error {
 			return errInvalid
 		}
 	}
-	if b := in.Binding; b != nil && (b.Name == "" || !isMagicDNSSuffix(b.MagicDNSSuffix)) {
+	if b := in.Binding; b != nil && (b.Name == "" || !IsMagicDNSSuffix(b.MagicDNSSuffix)) {
 		return errInvalid
 	}
 	alertIDs := map[string]bool{}
@@ -138,8 +138,8 @@ func Validate(in Installation) error {
 		if alertIDs[a.ID] || !uuidPattern.MatchString(a.ID) || a.Kind != AlertCrossTailnetRejection ||
 			!dnsLabelPattern.MatchString(a.PortalName) ||
 			(a.AssignedName != nil && !dnsLabelPattern.MatchString(*a.AssignedName)) ||
-			(a.ExpectedMagicDNSSuffix != nil && !isMagicDNSSuffix(*a.ExpectedMagicDNSSuffix)) ||
-			(a.RejectedMagicDNSSuffix != nil && !isMagicDNSSuffix(*a.RejectedMagicDNSSuffix)) {
+			(a.ExpectedMagicDNSSuffix != nil && !IsMagicDNSSuffix(*a.ExpectedMagicDNSSuffix)) ||
+			(a.RejectedMagicDNSSuffix != nil && !IsMagicDNSSuffix(*a.RejectedMagicDNSSuffix)) {
 			return errInvalid
 		}
 		alertIDs[a.ID] = true
@@ -147,7 +147,8 @@ func Validate(in Installation) error {
 	return nil
 }
 
-func isMagicDNSSuffix(suffix string) bool {
+// IsMagicDNSSuffix reports whether suffix is a lowercase .ts.net DNS name.
+func IsMagicDNSSuffix(suffix string) bool {
 	if !strings.HasSuffix(suffix, ".ts.net") {
 		return false
 	}

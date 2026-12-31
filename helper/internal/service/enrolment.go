@@ -134,7 +134,7 @@ func (e *Engine) enrolmentAvailability(state State, p installation.Portal) Avail
 // start the login outside the lock. Callers hold e.mu, after the commit.
 func (e *Engine) startLeaseLocked(s *Session, requestID, portalID string) {
 	e.dropLeaseLocked(portalID)
-	l := &lease{session: s, requestID: requestID, portalID: portalID, gen: e.runtimeGen, nonce: newUUID()}
+	l := &lease{session: s, requestID: requestID, portalID: portalID, gen: e.runtimeGen, nonce: NewUUID()}
 	e.leases[portalID] = l
 	rt := e.runtime
 	starts := e.authStarts[portalID]

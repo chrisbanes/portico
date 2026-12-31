@@ -208,7 +208,7 @@ func TestEnrolmentResumeAcrossDisconnectAndRestart(t *testing.T) {
 	for _, snapshots := range []*[]Snapshot{aSnapshots, observerSnapshots} {
 		record(*snapshots)
 	}
-	_, err = b2.ResumeEnrolment(h.req(), ResumeEnrolmentParams{PortalID: newUUID()})
+	_, err = b2.ResumeEnrolment(h.req(), ResumeEnrolmentParams{PortalID: NewUUID()})
 	exposed = append(exposed, err.Error())
 	for i, text := range exposed {
 		if strings.Contains(text, enrolmentURL) || strings.Contains(text, "login.tailscale.com") {
@@ -270,7 +270,7 @@ func TestEnrolmentRefusals(t *testing.T) {
 		{online, CodeNotAvailable},
 		{stopped, CodeNotAvailable},
 		{removing, CodeNotAvailable},
-		{newUUID(), CodeNotFound},
+		{NewUUID(), CodeNotFound},
 	} {
 		_, err := h.session.ResumeEnrolment(h.req(), ResumeEnrolmentParams{PortalID: tc.id})
 		wantCode(t, err, tc.code)

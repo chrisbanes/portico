@@ -18,7 +18,6 @@ type Runtime interface {
 	// AuthenticateAttempt starts an interactive login; the AuthenticationURL
 	// event that answers it carries attempt.
 	AuthenticateAttempt(ctx context.Context, portalID, attempt string) error
-	CleanupRejectedPortal(ctx context.Context, portalID string) error
 	RemovePortal(ctx context.Context, portalID string) error
 	Close(ctx context.Context) error
 }
@@ -241,7 +240,7 @@ func (e *Engine) converge(unsaved map[string]bool) {
 			if skip {
 				continue
 			}
-			if err := callRuntime(func(ctx context.Context) error { return rt.CleanupRejectedPortal(ctx, p.ID) }); err != nil {
+			if err := callRuntime(func(ctx context.Context) error { return rt.RemovePortal(ctx, p.ID) }); err != nil {
 				e.mu.Lock()
 				e.cleanupFailed[p.ID] = true
 				e.publishLocked()
@@ -332,7 +331,7 @@ func (e *Engine) finishRejection(id string, unsaved map[string]bool) {
 			st.Rejections = slices.Delete(st.Rejections, j, j+1)
 		}
 		alert := installation.Alert{
-			ID:                     newUUID(),
+			ID:                     NewUUID(),
 			Kind:                   installation.AlertCrossTailnetRejection,
 			PortalName:             st.Installation.Portals[i].Name,
 			AssignedName:           optional(evidence.AssignedName),

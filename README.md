@@ -38,12 +38,12 @@ The management window keeps the important facts together: the Portal's
 identity, assigned name, connection state, destination reachability, and
 private URL.
 
-![Portico Portal detail showing identity, state, and URL](docs/assets/portal-detail.png)
+![Portico Portal detail showing identity, state, and URL](website/assets/portal-detail.png)
 
 Creating a Portal starts with a detected Local App or an explicitly configured
 Local App or Remote App destination.
 
-![Portico Add Portal sheet](docs/assets/add-portal.png)
+![Portico Add Portal sheet](website/assets/add-portal.png)
 
 The screenshots use example data from the native UI test fixture; they do not
 represent a released build or a live tailnet.
@@ -52,7 +52,7 @@ The menu-bar popover is the everyday control surface: check Portal state,
 open a private URL, or jump to settings, diagnostics, and the full management
 window without leaving the menu bar.
 
-![Portico menu-bar popover](docs/assets/menu-bar.png)
+![Portico menu-bar popover](website/assets/menu-bar.png)
 
 ## How it works
 
