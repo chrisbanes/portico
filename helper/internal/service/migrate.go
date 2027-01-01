@@ -23,7 +23,7 @@ import (
 
 // Layout under the caller-supplied state root. Originals (installation-v5.json
 // … portal-v1.json and tsnet/<uuid>/) are only ever read, except that removing
-// a Portal deletes its identity (RemoveIdentityCopies).
+// or tailnet-rejecting a Portal deletes its identity (RemoveIdentityCopies).
 const (
 	serviceDir     = "service"
 	manifestFile   = "service/manifest.json"
@@ -822,10 +822,11 @@ func mapIdentities(root *os.Root, in installation.Installation) (map[string]stri
 	return mapped, nil
 }
 
-// RemoveIdentityCopies deletes the copies of a removed Portal's identity that
-// the import left: in the checkpoint and in the original tsnet directory. It
-// also syncs the working directory, whose copy the runtime has deleted. All of
-// it is durable on success, and already-deleted copies are not an error.
+// RemoveIdentityCopies deletes the copies of a removed or rejected Portal's
+// identity that the import left: in the checkpoint and in the original tsnet
+// directory. It also syncs the working directory, whose copy the runtime has
+// deleted. All of it is durable on success, and already-deleted copies are not
+// an error.
 func (s *Store) RemoveIdentityCopies(portalID string) error {
 	if err := syncDir(s.root, path.Join(s.generation, identitiesDir)); err != nil {
 		return err

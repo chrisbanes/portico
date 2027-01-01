@@ -498,7 +498,7 @@ allowed. Startup/approval failure is visible and never starts a local UI owner.
    and opaque identity trees; verify bytes, UUID mapping, permissions and no
    symlink escape. Stage a *working copy* of identity trees and normalised state
    in a new service-owned generation directory; do not move/delete originals
-   (removing a Portal later is the one exception, below).
+   (removing or rejecting a Portal later is the one exception, below).
    No tsnet instance opens originals. Ensure free space first; copy/validation
    failure removes only incomplete staging and leaves originals untouched.
 5. Fsync staged metadata, identities and directories. Atomically commit the
@@ -515,12 +515,14 @@ allowed. Startup/approval failure is visible and never starts a local UI owner.
    with that mutation. Runtime identity files may change as soon as started;
    even with no accepted command, rollback is not automatically safe.
 
-**Removing a Portal is the exception to keeping originals.** Once its node is
-closed and its working identity deleted, the service also deletes that Portal's
-identity from the checkpoint and the original `tsnet/` directory, before it
-drops the record. A failed deletion keeps the record as removal failed, so it
-can be retried. Other Portals' identities and the rollback metadata stay, and a
-removed Portal cannot be rolled back.
+**Removing a Portal, by request or by tailnet rejection, is the exception to
+keeping originals.** Once its node is closed and its working identity deleted,
+the service also deletes that Portal's identity from the checkpoint and the
+original `tsnet/` directory, before it drops the record. A failed deletion keeps
+the record so it can be retried: a removal reports removal failed and can be
+retried; a rejection reports cleanup failed and is retried when the service next
+starts. Other Portals' identities and the rollback metadata stay, and a removed
+or rejected Portal cannot be rolled back.
 
 **MIG-1 is an implementation proof gate, not completed evidence.** Neither the
 baseline nor this design delivers legacy quiescence. #103 can develop import and
