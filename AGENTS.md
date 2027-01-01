@@ -17,11 +17,14 @@ Orchestration facts and the Project binding are in
 
 ### UI tests
 
-Run native UI tests with `Scripts/test-ui-in-vm.sh`, not on the host. On the
-host they terminate a running Portico Dev and take over the keyboard and mouse.
-The script needs Tart and its `macos-golden-gate-xcode:27` image (about 81 GB).
-Extra arguments reach `xcodebuild`, for example `-only-testing:...`. Results
-land in `.build/test-results/xcode-ui-vm/`.
+Leave native UI tests to CI: the Swift job in `.github/workflows/ci.yml` runs
+`PorticoUITests`. Never run them on the host, where they terminate a running
+Portico Dev and take over the keyboard and mouse, and don't pull the Tart image
+(about 81 GB) to run them in a VM.
+
+CI runs them on every push to `main`, and on a pull request only when its changed
+paths select the Swift job (see `docs/ci.md`). It uses macOS 26 only, not macOS
+14 or 27, and the tests run against a fake service boundary.
 
 ### Domain docs
 
