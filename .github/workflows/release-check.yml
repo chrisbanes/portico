@@ -31,10 +31,18 @@ jobs:
       sha256: ${{ steps.encrypt.outputs.sha256 }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      # The fallback is for the temporary push trigger; remove them together.
       VERSION: ${{ inputs.version || '0.0.3' }}
       FASTLANE_SKIP_UPDATE_CHECK: 'true'
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
+      - name: Validate version
+        run: |
+          [[ "$VERSION" =~ ^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "Version must be a 0.x.y version, got: $VERSION" >&2
+            exit 1
+          }
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
@@ -85,7 +93,7 @@ jobs:
           echo "sha256=$(shasum -a 256 dmgs.tar | awk '{ print $1 }')" >>"$GITHUB_OUTPUT"
           KEY=$(printf 'portico-release-check-artifact-v1:%s' "$KEY_SOURCE" | shasum -a 256 | awk '{ print $1 }')
           export KEY
-          /usr/bin/openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:KEY -in dmgs.tar -out "$RUNNER_TEMP/encrypted/dmgs.enc"
+          /usr/bin/openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 100000 -salt -pass env:KEY -in dmgs.tar -out "$RUNNER_TEMP/encrypted/dmgs.enc"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -140,7 +148,7 @@ jobs:
           cd "$RUNNER_TEMP/plain"
           KEY=$(printf 'portico-release-check-artifact-v1:%s' "$KEY_SOURCE" | shasum -a 256 | awk '{ print $1 }')
           export KEY
-          /usr/bin/openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KEY -in "$RUNNER_TEMP/encrypted/dmgs.enc" -out dmgs.tar
+          /usr/bin/openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 100000 -pass env:KEY -in "$RUNNER_TEMP/encrypted/dmgs.enc" -out dmgs.tar
           echo "$SHA256  dmgs.tar" | shasum -a 256 -c -
           tar -xf dmgs.tar
           shasum -a 256 candidate.dmg previous.dmg
@@ -165,10 +173,18 @@ jobs:
           function run(argv) {
             const app = Application("System Events").processes.byName("Portico")
             if (argv[0] === "extra") {
-              for (const bar of app.menuBars()) {
-                for (const item of bar.menuBarItems()) {
-                  if (attr(item, "AXSubrole") === "AXMenuExtra") { item.click(); return "clicked the menu bar item" }
-                }
+              // The app may have only just started, and not be visible here yet.
+              for (let i = 0; i < 15; i++) {
+                let extra = null
+                try {
+                  for (const bar of app.menuBars()) {
+                    for (const item of bar.menuBarItems()) {
+                      if (attr(item, "AXSubrole") === "AXMenuExtra") extra = item
+                    }
+                  }
+                } catch (_) {}
+                if (extra) { extra.click(); return "clicked the menu bar item" }
+                delay(1)
               }
               throw new Error("no menu bar item")
             }
@@ -205,7 +221,7 @@ jobs:
           js() { osascript -l JavaScript "$(dirname "$0")/ui.js" "$@"; }
           open_settings() {
             for _ in 1 2 3; do
-              js extra
+              js extra || continue
               sleep 2
               if js has settings >/dev/null 2>&1; then
                 js click settings
@@ -213,7 +229,7 @@ jobs:
                 return 0
               fi
             done
-            echo "INFO: NOT CHECKED: the menu bar item; its menu did not open, so Settings was opened from the app menu"
+            echo "INFO: NOT CHECKED: the menu bar item; its menu could not be opened, so Settings was opened from the app menu"
             js app-menu
           }
           case "$1" in
@@ -278,6 +294,7 @@ jobs:
           Still manual, and not checked by this run (docs/release-checklist.md):
 
           - MANUAL: step 3, `portals` and `update`: whether Portals, their sign-ins and their URLs survive an update. They need a person to sign in to Tailscale.
+          - MANUAL: step 3, `update-turned-off` and `turned-on` with Portals. This run has none.
           - MANUAL: whether an ordinary Mac asks to approve the login item or blocks replacing the app. Runners have System Integrity Protection off and some privacy permissions already granted.
           - MANUAL: steps 2, 4, 5 and 6.
           - This DMG is discarded. Steps 4 to 6 use one you build in step 0, which has not been through this run.
