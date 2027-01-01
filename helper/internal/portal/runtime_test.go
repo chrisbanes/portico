@@ -1297,7 +1297,7 @@ func TestRemovePortalRejectsUntrustedDeletionTargets(t *testing.T) {
 	}
 }
 
-func TestCleanupWaitsForStartBeforeDeletingAnyPortalState(t *testing.T) {
+func TestRemovePortalDeletesOnlyTargetStateWhileAnotherPortalStarts(t *testing.T) {
 	root := t.TempDir()
 	blocked := &fakeNode{
 		watcher:      newFakeWatcher(),
@@ -1305,10 +1305,20 @@ func TestCleanupWaitsForStartBeforeDeletingAnyPortalState(t *testing.T) {
 		releaseStart: make(chan struct{}),
 	}
 	runtime := NewRuntime(root, func(_, _ string) Node { return blocked })
-	protected := filepath.Join(root, secondPortalID)
-	if err := os.MkdirAll(protected, 0o700); err != nil {
+	startingState := filepath.Join(root, testPortalID)
+	if err := os.MkdirAll(startingState, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	removedState := filepath.Join(root, secondPortalID)
+	if err := os.MkdirAll(removedState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(blocked.releaseStart) }) }
+	t.Cleanup(func() {
+		release()
+		_ = runtime.Close(context.Background())
+	})
 	startDone := make(chan error, 1)
 	go func() {
 		startDone <- reconcileOne(runtime, Config{PublicAccess: PublicAccessModePrivate, ID: testPortalID, Name: "hermes", Destination: localAppDestination(8787)}, func(Event) {})
@@ -1318,21 +1328,28 @@ func TestCleanupWaitsForStartBeforeDeletingAnyPortalState(t *testing.T) {
 	go func() { cleanupDone <- runtime.RemovePortal(context.Background(), secondPortalID) }()
 
 	select {
-	case <-cleanupDone:
-		t.Fatal("cleanup completed while another Portal start was in progress")
-	default:
+	case err := <-cleanupDone:
+		if err != nil {
+			t.Fatalf("RemovePortal: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RemovePortal blocked while another Portal start was in progress")
 	}
-	if _, err := os.Stat(protected); err != nil {
-		t.Fatalf("state was deleted during another Portal start: %v", err)
+	if _, err := os.Stat(removedState); !os.IsNotExist(err) {
+		t.Fatalf("removed Portal state directory remains: %v", err)
 	}
-	close(blocked.releaseStart)
-	if err := <-startDone; err != nil {
-		t.Fatalf("Start: %v", err)
+	if _, err := os.Stat(startingState); err != nil {
+		t.Fatalf("starting Portal state directory was affected: %v", err)
 	}
-	if err := <-cleanupDone; err != nil {
-		t.Fatalf("RemovePortal: %v", err)
+	release()
+	select {
+	case err := <-startDone:
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Start did not complete after release")
 	}
-	_ = runtime.Close(context.Background())
 }
 
 func TestRuntimeUsesUUIDStateDirectoryAndStableIdentity(t *testing.T) {
