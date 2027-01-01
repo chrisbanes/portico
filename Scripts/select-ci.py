@@ -12,7 +12,8 @@ import sys
 
 EVERYTHING = {"swift", "guard", "exclusion", "registration", "go", "lifecycle"}
 
-# First match wins. "go" and "lifecycle" mean their macOS legs.
+# First match wins. "go" and "lifecycle" mean their macOS legs. "swift" is the
+# whole Swift job; "smoke" is that job running only the real-service smoke test.
 RULES = (
     (r"\.github/workflows/.*|Scripts/(test-)?select-ci\.py", EVERYTHING),
     # No macOS job: Linux covers it, or no CI job reads it.
@@ -25,10 +26,11 @@ RULES = (
     ),
     (
         r"(Portico|PorticoLauncher|fastlane)/.*|project\.yml|Gemfile(\.lock)?"
-        r"|Scripts/(generate-xcode-project|verify-xcode-project-generation|build-helper)\.sh"
-        r"|helper/cmd/portico/.*",
+        r"|Scripts/(generate-xcode-project|verify-xcode-project-generation|build-helper)\.sh",
         {"swift", "registration"},
     ),
+    # The Swift suites use fakes, so only the smoke test sees a Go source change.
+    (r"helper/cmd/portico/.*", {"smoke", "registration"}),
     # The project generation check requires .gitignore to cover the project.
     (
         r"(PorticoTests|PorticoUITests)/.*|Scripts/(smoke-test-local-app|release-check|test-release-check)\.sh"
@@ -41,6 +43,7 @@ RULES = (
         {"guard", "exclusion", "go"},
     ),
     (r"helper/.*_test\.go", {"go"}),
+    (r"helper/((cmd|internal)/.*|go\.(mod|sum))", {"smoke", "registration", "go", "lifecycle"}),
     (r"helper/.*", {"swift", "registration", "go", "lifecycle"}),
 )
 
@@ -67,7 +70,10 @@ def jobs(path):
 
 def outputs(paths):
     selected = set().union(*map(jobs, paths))
-    result = {name: json.dumps(name in selected) for name in ("swift", "guard", "exclusion", "registration")}
+    result = {name: json.dumps(name in selected) for name in ("guard", "exclusion", "registration")}
+    # "swift" runs the Swift job; "suites" runs all of it, not just the smoke test.
+    result["swift"] = json.dumps(bool(selected & {"swift", "smoke"}))
+    result["suites"] = json.dumps("swift" in selected)
     for name in ("go", "lifecycle"):
         result[name] = json.dumps(["ubuntu-24.04"] + (["macos-26"] if name in selected else []))
     return result

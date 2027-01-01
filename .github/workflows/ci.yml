@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       swift: ${{ steps.select.outputs.swift }}
+      suites: ${{ steps.select.outputs.suites }}
       guard: ${{ steps.select.outputs.guard }}
       go: ${{ steps.select.outputs.go }}
       lifecycle: ${{ steps.select.outputs.lifecycle }}
@@ -59,9 +60,11 @@ jobs:
 
       # First, to fail fast: it needs only bash and macOS tools.
       - name: Test the release check script
+        if: needs.changes.outputs.suites == 'true'
         run: Scripts/test-release-check.sh
 
       - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b
+        if: needs.changes.outputs.suites == 'true'
         with:
           ruby-version: '3.3'
           bundler-cache: true
@@ -78,10 +81,17 @@ jobs:
           xcodegen --version
 
       - name: Verify Xcode project generation
+        if: needs.changes.outputs.suites == 'true'
         run: ./Scripts/verify-xcode-project-generation.sh
 
       - name: Run Swift unit and native UI suites
+        if: needs.changes.outputs.suites == 'true'
         run: bundle exec fastlane mac test
+
+      # For a Go-only change; the fastlane lane above runs it otherwise.
+      - name: Run the real-service smoke test
+        if: needs.changes.outputs.suites != 'true'
+        run: Scripts/smoke-test-local-app.sh
 
   go-matrix:
     name: Go ${{ matrix.os }}

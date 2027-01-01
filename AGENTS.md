@@ -23,7 +23,7 @@ Portico Dev and take over the keyboard and mouse, and don't pull the Tart image
 (about 81 GB) to run them in a VM.
 
 CI runs them on every push to `main`, and on a pull request only when its changed
-paths select the Swift job (see `docs/ci.md`). It uses macOS 26 only, not macOS
+paths select the whole Swift job (see `docs/ci.md`). It uses macOS 26 only, not macOS
 14 or 27, and the tests run against a fake service boundary.
 
 ### Domain docs
