@@ -240,7 +240,12 @@ func (e *Engine) converge(unsaved map[string]bool) {
 			if skip {
 				continue
 			}
-			if err := callRuntime(func(ctx context.Context) error { return rt.RemovePortal(ctx, p.ID) }); err != nil {
+			err := callRuntime(func(ctx context.Context) error { return rt.RemovePortal(ctx, p.ID) })
+			if err == nil {
+				// The other copies go before the record, as for removal.
+				err = e.store.RemoveIdentityCopies(p.ID)
+			}
+			if err != nil {
 				e.mu.Lock()
 				e.cleanupFailed[p.ID] = true
 				e.publishLocked()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -825,6 +826,97 @@ func TestInvalidRejectionEvidenceFailsClosed(t *testing.T) {
 				t.Fatalf("decodeState() = %v, want unsupportedState", err)
 			}
 		})
+	}
+}
+
+// rejectMigrated rejects hermes, whose identity has original, checkpoint and
+// working copies, and keeps the other Portal.
+func rejectMigrated(t *testing.T, h *harness) {
+	t.Helper()
+	h.settle()
+	if n := len(identityPaths(t, h.dir)); n != 3 {
+		t.Fatalf("copies before rejection = %d, want original, checkpoint and working", n)
+	}
+	rejectAfterBinding(h, otherID, hermesID)
+}
+
+func TestRejectingAMigratedPortalDeletesEveryCopy(t *testing.T) {
+	h := migratedHarness(t)
+	before := untouched(t, h.dir)
+	rejectMigrated(t, h)
+	assertRemoved(t, h, hermesID)
+	assertRejectionAlert(t, h)
+	if after := untouched(t, h.dir); !reflect.DeepEqual(after, before) {
+		t.Fatalf("other files changed: %v -> %v", before, after)
+	}
+}
+
+func TestRejectionFinishesAfterTheFinalSaveFails(t *testing.T) {
+	interval := cleanupRetryInterval
+	t.Cleanup(func() { cleanupRetryInterval = interval })
+	cleanupRetryInterval = 10 * time.Millisecond
+	var failSave atomic.Bool
+	h := migratedHarness(t)
+	h.storeOpt.Hook = func(p Phase) error {
+		if failSave.Load() && p == PhaseCommitWrite {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	h.restart()
+	h.factory.set(func(f *fakeFactory) {
+		remove := f.onRemove
+		f.onRemove = func() { remove(); failSave.Store(true) }
+	})
+	before := untouched(t, h.dir)
+	rejectMigrated(t, h)
+	if p := h.portal(hermesID); p == nil || p.Problem != ProblemCleanupFailed {
+		t.Fatalf("rejected Portal while saving fails = %+v", p)
+	}
+	if found := identityPaths(t, h.dir); len(found) != 0 {
+		t.Fatalf("identity left at %v", found)
+	}
+	failSave.Store(false)
+	waitFor(t, "cleanup to finish", func() bool { return h.portal(hermesID) == nil })
+	h.settle()
+	assertRemoved(t, h, hermesID)
+	assertRejectionAlert(t, h)
+	if after := untouched(t, h.dir); !reflect.DeepEqual(after, before) {
+		t.Fatalf("other files changed: %v -> %v", before, after)
+	}
+}
+
+func TestRejectionFinishesAfterACopyDeletionFailsAndRestart(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permissions")
+	}
+	h := migratedHarness(t)
+	originals := filepath.Join(h.dir, identitiesDir)
+	if err := os.Chmod(originals, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(originals, 0o700) })
+	before := untouched(t, h.dir)
+	rejectMigrated(t, h)
+	if p := h.portal(hermesID); p == nil || p.Lifecycle != installation.LifecyclePendingTailnetRejection || p.Problem != ProblemCleanupFailed {
+		t.Fatalf("rejected Portal after a failed deletion = %+v", p)
+	}
+	if found := identityPaths(t, h.dir); len(found) != 1 || found[0] != filepath.Join("tsnet", hermesOriginal) {
+		t.Fatalf("copies after the failure = %v", found)
+	}
+	if err := os.Chmod(originals, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	h.settle()
+	assertRemoved(t, h, hermesID)
+	assertRejectionAlert(t, h)
+	after := untouched(t, h.dir)
+	// Only the mode this test changed differs.
+	delete(before, identitiesDir)
+	delete(after, identitiesDir)
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("other files changed: %v -> %v", before, after)
 	}
 }
 
