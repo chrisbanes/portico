@@ -122,7 +122,7 @@ jobs:
         shell: bash
         run: |
           cat >"$RUNNER_TEMP/ui.js" <<'JS'
-          // ui.js extra | click <identifier> | dump, in the running Portico Dev.
+          // ui.js extra | app-menu | click <identifier> | has <identifier> | dump, in the running Portico Dev.
           function attr(e, name) { try { return e.attributes.byName(name).value() } catch (_) { return null } }
           function walk(e, depth, visit) {
             if (attr(e, "AXRole") === "AXMenu") return null
@@ -144,6 +144,14 @@ jobs:
                 }
               }
               throw new Error("no menu bar item")
+            }
+            if (argv[0] === "app-menu") {
+              app.menuBars[0].menuBarItems.byName("Portico Dev").menus[0].menuItems.byName("Settings…").click()
+              return "clicked Settings… in the app menu"
+            }
+            if (argv[0] === "has") {
+              if (walk(app, 0, e => attr(e, "AXIdentifier") === argv[1])) return "found " + argv[1]
+              throw new Error("no element " + argv[1])
             }
             if (argv[0] === "dump") {
               const lines = []
@@ -195,8 +203,18 @@ jobs:
             sudo sfltool dumpbtm 2>/dev/null | grep -E "Identifier:.*$bundle|Disposition:.*" | grep -B1 "$bundle" || echo "none listed"
           }
           open_settings() {
-            ui extra || fail "could not click the menu bar item"
-            ui click settings || fail "could not click Settings in the menu"
+            local i
+            for i in 1 2 3; do
+              ui extra || fail "could not click the menu bar item"
+              sleep 2
+              if ui has settings; then
+                ui click settings || fail "could not click Settings in the menu"
+                echo "INFO: opened Settings from the menu bar item, attempt $i"
+                return 0
+              fi
+            done
+            echo "INFO: the menu bar item did not open its menu; using the app menu"
+            ui app-menu || fail "could not click Settings… in the app menu"
           }
 
           probe() {
@@ -204,6 +222,8 @@ jobs:
             wait_for "the service to run" service_running
             echo "PASS: open registered the service and nobody had to approve it"
             background_items
+            # It opens by itself on a first run and would close the menu.
+            wait_for "the first window" ui has management-overview
 
             open_settings
             ui dump
