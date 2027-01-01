@@ -552,11 +552,8 @@ cmd_turned_on() {
   fi
 }
 
-cmd_portals() { # <previous.dmg>
-  require_owned
-  require_previous "$1"
-  require_local_page
-  local pid name
+install_previous() { # install_previous <previous.dmg>
+  local pid
   pid=$(service_pid)
   mount_dmg "$1"
   # On a rerun the previous build is already in, so nothing replaces the service.
@@ -566,6 +563,14 @@ cmd_portals() { # <previous.dmg>
   wait_for_service "$pid"
   wait_for 60 "portico to reach the service" cli_ready
   pass "installed the previous build; its service runs"
+}
+
+cmd_portals() { # <previous.dmg>
+  require_owned
+  require_previous "$1"
+  require_local_page
+  local name
+  install_previous "$1"
   for name in "$PORTAL" "$STOPPED_PORTAL"; do
     portal_exists "$name" || portico create "$name" "$PORT" >/dev/null || fail "could not create Portal $name"
   done
@@ -589,21 +594,18 @@ cmd_portals() { # <previous.dmg>
 registered_identity() { defaults read "$BUNDLE_ID" BackgroundServiceRegisteredIdentity 2>/dev/null || true; }
 identity_is() { [[ "$(registered_identity)" == "$1" ]]; }
 
-cmd_update() { # <candidate.dmg>
-  require_owned
-  require_candidate "$1"
-  require_local_page
-  local pid hash new
+# An update is two halves, so that Portals can be checked before and after it.
+# Sets pid and hash, which the caller declares, to the service that must go.
+record_running_service() {
   pid=$(service_pid)
   [[ -n "$pid" ]] || fail "the service is not running"
   hash=$(sha_of "$app/Contents/Helpers/portico-service")
   [[ "$(registered_identity)" == "$hash" ]] || fail "the recorded service identity does not match the installed service; run portals again"
   pass "before: recorded identity matches the installed service"
-  portal_online "$PORTAL" || fail "$PORTAL is not online; run portals first"
-  require_same_url
-  read_portal "$STOPPED_PORTAL"
-  [[ "$(field portal.desiredState)" == stopped ]] || fail "$STOPPED_PORTAL is not stopped; run portals first"
+}
 
+replace_running_service() { # replace_running_service <candidate.dmg> <old pid> <old hash>
+  local pid=$2 hash=$3 new
   mount_dmg "$1"
   [[ "$(mounted_service)" != "$hash" ]] ||
     fail "the candidate's service is already installed; run portals again to go back to the previous build (if it still says this, both builds have the same service)"
@@ -617,10 +619,38 @@ cmd_update() { # <candidate.dmg>
   wait_for 10 "the recorded identity to be the candidate's service" identity_is "$new"
   pass "recorded identity matches the candidate's service and differs from before"
   wait_for 60 "portico to reach the service" cli_ready
+}
+
+cmd_update() { # <candidate.dmg>
+  require_owned
+  require_candidate "$1"
+  require_local_page
+  local pid hash
+  record_running_service
+  portal_online "$PORTAL" || fail "$PORTAL is not online; run portals first"
+  require_same_url
+  read_portal "$STOPPED_PORTAL"
+  [[ "$(field portal.desiredState)" == stopped ]] || fail "$STOPPED_PORTAL is not stopped; run portals first"
+
+  replace_running_service "$1" "$pid" "$hash"
   wait_for 120 "$PORTAL to be online without signing in" portal_online "$PORTAL"
   require_same_url
   require_stayed_stopped
   pass "$PORTAL is online without signing in and $STOPPED_PORTAL stayed stopped"
+}
+
+# For a Mac where nobody can sign in to Tailscale. It does not replace update.
+cmd_update_without_portals() { # <previous.dmg> <candidate.dmg>
+  require_owned
+  require_previous "$1"
+  require_candidate "$2"
+  service_running || fail "the service is not running; click Turn On in Settings first"
+  local pid hash
+  install_previous "$1"
+  wait_for 10 "the recorded identity to be the previous service" identity_is "$(sha_of "$app/Contents/Helpers/portico-service")"
+  record_running_service
+  replace_running_service "$2" "$pid" "$hash"
+  info "NOT CHECKED: Portals, sign-ins and Portal URLs across the update; only portals and update check those"
 }
 
 cmd_update_turned_off() { # <previous.dmg> <candidate.dmg>
@@ -813,6 +843,8 @@ usage: release-check.sh <command>
   turned-on                                  after clicking Turn On
   portals <previous.dmg>                     install the previous build, create Portals
   update <candidate.dmg>                     update to the candidate
+  update-without-portals <previous.dmg> <candidate.dmg>
+                                             the service only, without sign-ins
   update-turned-off <previous.dmg> <candidate.dmg>
   public-blocked | public-enable | public-restart | public-after-reboot
   public-stop-start | public-private
@@ -825,7 +857,7 @@ main() {
   [[ $# -gt 0 ]] && shift
   case "$name" in
     register | portals | update | login-item) args=1 ;;
-    update-turned-off) args=2 ;;
+    update-turned-off | update-without-portals) args=2 ;;
     turned-off | turned-on | public-blocked | public-enable | public-restart | \
       public-after-reboot | public-stop-start | public-private) args=0 ;;
     *)

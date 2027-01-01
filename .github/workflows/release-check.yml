@@ -1,0 +1,297 @@
+name: Release check
+
+# Runs what a hosted runner can of steps 1 and 3 of docs/release-checklist.md on
+# a signed, notarized build. It publishes nothing: no tag, no release, and the
+# build leaves its job only encrypted, because artifacts here are public.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Unpublished 0.x.y version to build (for example, 0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-check-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the candidate and the previous build
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: macos-26
+    timeout-minutes: 120
+    outputs:
+      sha256: ${{ steps.encrypt.outputs.sha256 }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      VERSION: ${{ inputs.version }}
+      FASTLANE_SKIP_UPDATE_CHECK: 'true'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - name: Validate version
+        run: |
+          [[ "$VERSION" =~ ^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "Version must be a 0.x.y version, got: $VERSION" >&2
+            exit 1
+          }
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.5'
+          cache: false
+
+      - name: Install XcodeGen with Homebrew
+        run: brew install xcodegen
+
+      - name: Import signing certificate
+        uses: apple-actions/import-codesign-certs@5142e029c445c10ffc7149d172e540235a065466
+        with:
+          keychain: portico-release
+          p12-file-base64: ${{ secrets.APPLE_SIGNING_CERTIFICATE_BASE64 }}
+          p12-password: ${{ secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD }}
+
+      # The build lane, never the release lane. Step 0 of the checklist.
+      - name: Build, sign and notarize both
+        env:
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          bundle exec fastlane mac build version:"$VERSION"
+          bundle exec fastlane mac build version:"$VERSION" output_directory:"$PWD/.build/release-previous"
+
+      - name: Encrypt both
+        id: encrypt
+        shell: bash
+        env:
+          KEY_SOURCE: ${{ secrets.APPLE_SIGNING_CERTIFICATE_BASE64 }}
+        run: |
+          [[ -n "$KEY_SOURCE" ]] || { echo "the signing certificate secret is empty" >&2; exit 1; }
+          mkdir "$RUNNER_TEMP/plain" "$RUNNER_TEMP/encrypted"
+          mv ".build/release/Portico-$VERSION-arm64.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
+          mv ".build/release-previous/Portico-$VERSION-arm64.dmg" "$RUNNER_TEMP/plain/previous.dmg"
+          cd "$RUNNER_TEMP/plain"
+          shasum -a 256 candidate.dmg previous.dmg
+          tar -cf dmgs.tar candidate.dmg previous.dmg
+          echo "sha256=$(shasum -a 256 dmgs.tar | awk '{ print $1 }')" >>"$GITHUB_OUTPUT"
+          KEY=$(printf 'portico-release-check-artifact-v1:%s' "$KEY_SOURCE" | shasum -a 256 | awk '{ print $1 }')
+          export KEY
+          /usr/bin/openssl enc -aes-256-cbc -md sha256 -pbkdf2 -iter 100000 -salt -pass env:KEY -in dmgs.tar -out "$RUNNER_TEMP/encrypted/dmgs.enc"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: encrypted-dmgs
+          path: ${{ runner.temp }}/encrypted/dmgs.enc
+          if-no-files-found: error
+          retention-days: 1
+
+  check:
+    name: Steps 1 and 3 on ${{ matrix.macos }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - macos: macOS 26
+            runner: macos-26
+          # GitHub has no macos-27 label; this image runs macOS 27.
+          - macos: macOS 27
+            runner: xcode-27
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Machine
+        shell: bash
+        env:
+          WANTED: ${{ matrix.macos }}
+        run: |
+          sw_vers
+          csrutil status
+          [[ "macOS $(sw_vers -productVersion | cut -d. -f1)" == "$WANTED" ]] || { echo "this runner is not $WANTED" >&2; exit 1; }
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: encrypted-dmgs
+          path: ${{ runner.temp }}/encrypted
+
+      # Needs the secret that the key comes from, in this step only. The hash
+      # comes from the build job, so a wrong or damaged file stops here.
+      - name: Decrypt and verify both
+        shell: bash
+        env:
+          KEY_SOURCE: ${{ secrets.APPLE_SIGNING_CERTIFICATE_BASE64 }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          [[ -n "$KEY_SOURCE" && -n "$SHA256" ]] || { echo "the key source or the expected hash is empty" >&2; exit 1; }
+          mkdir "$RUNNER_TEMP/plain"
+          cd "$RUNNER_TEMP/plain"
+          KEY=$(printf 'portico-release-check-artifact-v1:%s' "$KEY_SOURCE" | shasum -a 256 | awk '{ print $1 }')
+          export KEY
+          /usr/bin/openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 100000 -pass env:KEY -in "$RUNNER_TEMP/encrypted/dmgs.enc" -out dmgs.tar
+          echo "$SHA256  dmgs.tar" | shasum -a 256 -c -
+          tar -xf dmgs.tar
+          shasum -a 256 candidate.dmg previous.dmg
+
+      - name: Write the clicker
+        shell: bash
+        run: |
+          cat >"$RUNNER_TEMP/ui.js" <<'JS'
+          // ui.js extra | app-menu | click <identifier> | has <identifier> | dump, in the running Portico.
+          function attr(e, name) { try { return e.attributes.byName(name).value() } catch (_) { return null } }
+          function walk(e, depth, visit) {
+            if (attr(e, "AXRole") === "AXMenu") return null
+            if (visit(e, depth)) return e
+            let children = []
+            try { children = e.uiElements() } catch (_) {}
+            for (const child of children) {
+              const hit = walk(child, depth + 1, visit)
+              if (hit) return hit
+            }
+            return null
+          }
+          function run(argv) {
+            const app = Application("System Events").processes.byName("Portico")
+            if (argv[0] === "extra") {
+              // The app may have only just started, and not be visible here yet.
+              for (let i = 0; i < 15; i++) {
+                let extra = null
+                try {
+                  for (const bar of app.menuBars()) {
+                    for (const item of bar.menuBarItems()) {
+                      if (attr(item, "AXSubrole") === "AXMenuExtra") extra = item
+                    }
+                  }
+                } catch (_) {}
+                if (extra) { extra.click(); return "clicked the menu bar item" }
+                delay(1)
+              }
+              throw new Error("no menu bar item")
+            }
+            if (argv[0] === "app-menu") {
+              app.menuBars[0].menuBarItems.byName("Portico").menus[0].menuItems.byName("Settings…").click()
+              return "clicked Settings… in the app menu"
+            }
+            if (argv[0] === "has") {
+              if (walk(app, 0, e => attr(e, "AXIdentifier") === argv[1])) return "found " + argv[1]
+              throw new Error("no element " + argv[1])
+            }
+            if (argv[0] === "dump") {
+              const lines = []
+              walk(app, 0, (e, depth) => {
+                lines.push("  ".repeat(depth) + ["AXRole", "AXSubrole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue"]
+                  .map(name => attr(e, name)).filter(v => v !== null && v !== "").join(" | "))
+                return false
+              })
+              return lines.join("\n")
+            }
+            for (let i = 0; i < 15; i++) {
+              const hit = walk(app, 0, e => attr(e, "AXIdentifier") === argv[1])
+              if (hit && attr(hit, "AXEnabled")) { hit.click(); return "clicked " + argv[1] }
+              delay(1)
+            }
+            throw new Error("no enabled element " + argv[1])
+          }
+          JS
+          cat >"$RUNNER_TEMP/ui" <<'SH'
+          #!/bin/bash
+          # ui turn-off | turn-on | dump. Clicks as a person would; it never
+          # writes the setting that the click is supposed to write.
+          set -euo pipefail
+          js() { osascript -l JavaScript "$(dirname "$0")/ui.js" "$@"; }
+          open_settings() {
+            for _ in 1 2 3; do
+              js extra || continue
+              sleep 2
+              if js has settings >/dev/null 2>&1; then
+                js click settings
+                echo "INFO: opened Settings from the menu bar item"
+                return 0
+              fi
+            done
+            echo "INFO: NOT CHECKED: the menu bar item; its menu could not be opened, so Settings was opened from the app menu"
+            js app-menu
+          }
+          case "$1" in
+            turn-off)
+              open_settings
+              js click background-service-turn-off
+              js click background-service-confirm-turn-off
+              ;;
+            turn-on)
+              open_settings
+              js click background-service-turn-on
+              ;;
+            dump) js dump ;;
+            *) exit 64 ;;
+          esac
+          sleep 2
+          SH
+          chmod +x "$RUNNER_TEMP/ui"
+
+      - name: Step 1, register and survive quit
+        run: Scripts/release-check.sh register "$RUNNER_TEMP/plain/candidate.dmg"
+
+      - name: Step 1, Turn Off
+        run: |
+          "$RUNNER_TEMP/ui" turn-off
+          Scripts/release-check.sh turned-off
+
+      - name: Step 1, Turn On
+        run: |
+          "$RUNNER_TEMP/ui" turn-on
+          Scripts/release-check.sh turned-on
+
+      - name: Step 3, update a running service, without Portals
+        run: Scripts/release-check.sh update-without-portals "$RUNNER_TEMP/plain/previous.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
+
+      - name: Step 3, update while turned off
+        run: |
+          "$RUNNER_TEMP/ui" turn-off
+          Scripts/release-check.sh update-turned-off "$RUNNER_TEMP/plain/previous.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
+          "$RUNNER_TEMP/ui" turn-on
+          Scripts/release-check.sh turned-on
+
+      - name: Diagnose
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          {
+            echo "--- accessibility tree"
+            "$RUNNER_TEMP/ui" dump
+            echo "--- system log"
+            sudo /usr/bin/log show --last 10m --info --style compact --predicate \
+              "process IN {'launchd', 'smd', 'backgroundtaskmanagementd', 'amfid', 'syspolicyd'} AND eventMessage CONTAINS 'dev.chrisbanes.Portico'" |
+              tail -n 300
+          } 2>&1 | sed -e "s|$HOME|~|g" -e "s|$(hostname)|<host>|g"
+
+      - name: Not checked here
+        if: always()
+        shell: bash
+        run: |
+          tee -a "$GITHUB_STEP_SUMMARY" <<'EOF'
+          Still manual, and not checked by this run (docs/release-checklist.md):
+
+          - MANUAL: step 3, `portals` and `update`: whether Portals, their sign-ins and their URLs survive an update. They need a person to sign in to Tailscale.
+          - MANUAL: step 3, `update-turned-off` and `turned-on` with Portals. This run has none.
+          - MANUAL: whether an ordinary Mac asks to approve the login item or blocks replacing the app. Runners have System Integrity Protection off and some privacy permissions already granted.
+          - MANUAL: steps 2, 4, 5 and 6.
+          - This DMG is discarded. Steps 4 to 6 use one you build in step 0, which has not been through this run.
+          EOF
