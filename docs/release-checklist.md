@@ -54,10 +54,10 @@ A green run does **not** replace these steps on a spare Mac:
 - **It is not your candidate.** The workflow throws its DMGs away. Steps 4 to 6
   use the one you build in step 0, from the same commit if you choose, but with
   another signature.
-- **It does not check the menu bar item on macOS 27.** In a trial with the Debug
-  app, an accessibility click on it opened its menu on macOS 26 but not on macOS
-  27, for a reason we do not know. The workflow then opens Settings from the app
-  menu and says so. Open it from the menu bar item yourself.
+- **It does not check the menu bar item on macOS 27.** An accessibility click
+  on it opened its menu on macOS 26 but not on macOS 27, for a reason we do not
+  know. The workflow then opens Settings from the app menu and says so. Open it
+  from the menu bar item yourself.
 - **Look for `NOT CHECKED` and `MANUAL` in the log.** The script and the workflow
   print them for what they left out.
 
@@ -364,7 +364,8 @@ does not open the app means #87 is not fixed.
 > replaces `installation-v4.json` and `installation-v5.json` with a guard marked
 > immutable, so v0.0.2 can neither load nor save. It keeps copies of the old
 > records in `service/guard/originals/`, leaves the old `tsnet/` directories
-> alone and runs on copies of them. The exception is **Remove**, which deletes
+> alone and runs on copies of them. There are two exceptions: **Remove**, and
+> signing a Portal in to a different tailnet, which Portico rejects. Both delete
 > every copy of that Portal's identity, including the old one. The documented
 > [manual recovery](service-lifecycle.md#recovery-and-downgrade-macos) applies
 > only if nothing changed after the upgrade, which in practice means no Portal
