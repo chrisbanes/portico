@@ -172,7 +172,6 @@ final class PortalController: ObservableObject {
             case uncertain
             /// getRequestResult is unanswered on this connection.
             case checking
-            case notYetValid
             case expired
         }
 
@@ -480,7 +479,7 @@ final class PortalController: ObservableObject {
             return "Portal removal could not be completed. Retry when ready."
         }
         if problems.contains(.cleanupFailed) {
-            return "Local cleanup will be retried the next time the background service starts."
+            return "Local cleanup will be retried."
         }
         return problems.isEmpty ? nil : "Some Portals could not be reconciled."
     }
@@ -533,9 +532,13 @@ final class PortalController: ObservableObject {
             setPhase(.expired, for: request)
             creationBecameUncertain(request)
         case .requestNotYetValid:
-            setPhase(.notYetValid, for: request)
-            creationBecameUncertain(request)
-            scheduleRecovery(after: 30)
+            if snapshot?.service.persistenceHealthy == false {
+                // The store may hold a receipt it has not loaded yet.
+                becomeUncertain(request, retryAfter: 30)
+            } else {
+                forget(request)
+                fail(request, with: error)
+            }
         case .unsupportedState:
             // Only a restarted service can answer, and that is a new connection.
             becomeUncertain(request, retryAfter: nil)
@@ -577,46 +580,51 @@ final class PortalController: ObservableObject {
     }
 
     private func fail(_ request: PendingRequest, with error: ManagementError?) {
-        let conflict = error?.code == .revisionConflict
-            ? "Something else changed first, so this was not done. Review the current state and try again."
-            : nil
+        let override: String? = switch error?.code {
+        case .revisionConflict:
+            "Something else changed first, so this was not done. Review the current state and try again."
+        case .requestNotYetValid:
+            "This change was not applied because this Mac’s clock moved back. Try again."
+        default:
+            nil
+        }
         switch request.mutation {
         case .createPortal:
             if creationRequestID == request.requestID.uuid {
                 creationRequestID = nil
                 isCreatingPortal = false
-                portalCreationError = conflict ?? (error?.code == .invalidRequest
+                portalCreationError = override ?? (error?.code == .invalidRequest
                     ? "Enter a lower-case DNS label and valid destination details."
                     : "The Portal could not be saved.")
             } else {
-                actionMessage = conflict ?? "The Portal could not be saved."
+                actionMessage = override ?? "The Portal could not be saved."
             }
         case .setOperationalLogging:
             loggingRestartPending = false
-            operationalLoggingError = conflict ?? "The operational-support logging setting could not be saved."
+            operationalLoggingError = override ?? "The operational-support logging setting could not be saved."
             actionMessage = operationalLoggingError
         case .setLaunchAtLoginOffer:
             onLaunchAtLoginOfferFailed?()
         case .setDesiredState, .setDestination:
-            actionMessage = conflict ?? "The Portal could not be saved."
+            actionMessage = override ?? "The Portal could not be saved."
         case let .removePortal(id):
             requestedRemovals.remove(id)
-            actionMessage = conflict ?? "The Portal could not be saved for removal."
+            actionMessage = override ?? "The Portal could not be saved for removal."
         case .retryRemoval:
-            actionMessage = conflict ?? "Portal removal could not be completed. Retry when ready."
+            actionMessage = override ?? "Portal removal could not be completed. Retry when ready."
         case .setPublicAccess:
-            actionMessage = conflict ?? "Public Access could not be changed."
+            actionMessage = override ?? "Public Access could not be changed."
         case .retryPublicAccess:
-            actionMessage = conflict ?? "Public Access could not be retried."
+            actionMessage = override ?? "Public Access could not be retried."
         case let .resumeEnrolment(id):
             authenticationRequests[id] = nil
-            actionMessage = conflict ?? "Authentication could not be started."
+            actionMessage = override ?? "Authentication could not be started."
         case .dismissAlert:
-            actionMessage = conflict ?? "The warning could not be dismissed."
+            actionMessage = override ?? "The warning could not be dismissed."
         case .resetTailnet:
-            actionMessage = conflict ?? "The tailnet binding could not be reset."
+            actionMessage = override ?? "The tailnet binding could not be reset."
         case .retryRuntime:
-            actionMessage = conflict ?? "The background service could not be retried."
+            actionMessage = override ?? "The background service could not be retried."
         }
         updateMessage()
     }
@@ -645,7 +653,7 @@ final class PortalController: ObservableObject {
     }
 
     private func recoverRequests() {
-        for tracked in requests where tracked.phase == .uncertain || tracked.phase == .notYetValid {
+        for tracked in requests where tracked.phase == .uncertain {
             let request = tracked.request
             setPhase(.checking, for: request)
             client.requestResult(for: request) { [weak self] result in
@@ -710,12 +718,6 @@ final class PortalController: ObservableObject {
                 return PendingRequestNotice(
                     id: tracked.id,
                     text: "Portico does not know yet whether \(subject) took effect. It will check with the background service.",
-                    isDismissable: false
-                )
-            case .notYetValid:
-                return PendingRequestNotice(
-                    id: tracked.id,
-                    text: "The background service cannot confirm \(subject) yet because this Mac’s clock has moved back. Portico will keep checking.",
                     isDismissable: false
                 )
             case .expired:

@@ -86,8 +86,10 @@ type Engine struct {
 }
 
 // New starts an engine over an opened store. Enabled Portals are reconciled,
-// pending cleanup and removal get one automatic attempt, and Stopped Portals
-// stay down.
+// Stopped Portals stay down, pending removal gets one automatic attempt before
+// needing retryRemoval, and pending rejected-Portal cleanup gets one runtime
+// attempt while a failed final save (with a usable store) is retried every
+// cleanupRetryInterval.
 func New(store *Store, opts EngineOptions) (*Engine, error) {
 	if opts.RuntimeFactory == nil {
 		return nil, errors.New("service: RuntimeFactory is required")
