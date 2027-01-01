@@ -231,8 +231,8 @@ not run them on your own Mac, where they close a running Portico Dev and take
 over the keyboard and mouse. CI runs them with `bundle exec fastlane mac test`,
 together with the unit tests and the local app smoke test, so do not use that
 lane on a Mac you are working on either. That happens on every push to `main`,
-and on a pull request only when its changed paths select the Swift job ([CI job
-selection](docs/ci.md)). CI uses macOS 26 only, not macOS 14 or 27, and the UI
+and on a pull request only when its changed paths select the whole Swift job
+([CI job selection](docs/ci.md)). CI uses macOS 26 only, not macOS 14 or 27, and the UI
 tests run against a fake service boundary.
 
 For the generated-project check, the local app smoke test, and the service
