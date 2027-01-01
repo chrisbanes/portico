@@ -532,13 +532,8 @@ final class PortalController: ObservableObject {
             setPhase(.expired, for: request)
             creationBecameUncertain(request)
         case .requestNotYetValid:
-            if snapshot?.service.persistenceHealthy == false {
-                // The store may hold a receipt it has not loaded yet.
-                becomeUncertain(request, retryAfter: 30)
-            } else {
-                forget(request)
-                fail(request, with: error)
-            }
+            forget(request)
+            fail(request, with: error)
         case .unsupportedState:
             // Only a restarted service can answer, and that is a new connection.
             becomeUncertain(request, retryAfter: nil)
@@ -580,11 +575,11 @@ final class PortalController: ObservableObject {
     }
 
     private func fail(_ request: PendingRequest, with error: ManagementError?) {
-        let override: String? = switch error?.code {
+        let specificReason: String? = switch error?.code {
         case .revisionConflict:
             "Something else changed first, so this was not done. Review the current state and try again."
         case .requestNotYetValid:
-            "This change was not applied because this Mac’s clock moved back. Try again."
+            "Portico did not apply \(describe(request.mutation)) because this Mac’s clock moved back. Try again."
         default:
             nil
         }
@@ -593,38 +588,38 @@ final class PortalController: ObservableObject {
             if creationRequestID == request.requestID.uuid {
                 creationRequestID = nil
                 isCreatingPortal = false
-                portalCreationError = override ?? (error?.code == .invalidRequest
+                portalCreationError = specificReason ?? (error?.code == .invalidRequest
                     ? "Enter a lower-case DNS label and valid destination details."
                     : "The Portal could not be saved.")
             } else {
-                actionMessage = override ?? "The Portal could not be saved."
+                actionMessage = specificReason ?? "The Portal could not be saved."
             }
         case .setOperationalLogging:
             loggingRestartPending = false
-            operationalLoggingError = override ?? "The operational-support logging setting could not be saved."
+            operationalLoggingError = specificReason ?? "The operational-support logging setting could not be saved."
             actionMessage = operationalLoggingError
         case .setLaunchAtLoginOffer:
             onLaunchAtLoginOfferFailed?()
         case .setDesiredState, .setDestination:
-            actionMessage = override ?? "The Portal could not be saved."
+            actionMessage = specificReason ?? "The Portal could not be saved."
         case let .removePortal(id):
             requestedRemovals.remove(id)
-            actionMessage = override ?? "The Portal could not be saved for removal."
+            actionMessage = specificReason ?? "The Portal could not be saved for removal."
         case .retryRemoval:
-            actionMessage = override ?? "Portal removal could not be completed. Retry when ready."
+            actionMessage = specificReason ?? "Portal removal could not be completed. Retry when ready."
         case .setPublicAccess:
-            actionMessage = override ?? "Public Access could not be changed."
+            actionMessage = specificReason ?? "Public Access could not be changed."
         case .retryPublicAccess:
-            actionMessage = override ?? "Public Access could not be retried."
+            actionMessage = specificReason ?? "Public Access could not be retried."
         case let .resumeEnrolment(id):
             authenticationRequests[id] = nil
-            actionMessage = override ?? "Authentication could not be started."
+            actionMessage = specificReason ?? "Authentication could not be started."
         case .dismissAlert:
-            actionMessage = override ?? "The warning could not be dismissed."
+            actionMessage = specificReason ?? "The warning could not be dismissed."
         case .resetTailnet:
-            actionMessage = override ?? "The tailnet binding could not be reset."
+            actionMessage = specificReason ?? "The tailnet binding could not be reset."
         case .retryRuntime:
-            actionMessage = override ?? "The background service could not be retried."
+            actionMessage = specificReason ?? "The background service could not be retried."
         }
         updateMessage()
     }

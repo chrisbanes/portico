@@ -255,13 +255,13 @@ func (s *Session) GetRequestResult(id string, issuedAt time.Time) (RequestResult
 		receipt, err := recoverable(now, r)
 		return RequestResult{Receipt: receipt}, err
 	}
-	if err := admissible(now, issuedAt); err != nil {
-		return RequestResult{}, err
-	}
 	// After an uncertain commit the receipt may be durable but not in
-	// memory, so "not accepted" would be a guess.
+	// memory, so neither "not accepted" nor timestamp rejection is safe.
 	if e.store.failed {
 		return RequestResult{}, codeErr(CodePersistenceUnavailable)
+	}
+	if err := admissible(now, issuedAt); err != nil {
+		return RequestResult{}, err
 	}
 	return RequestResult{NotAccepted: true}, nil
 }
@@ -326,14 +326,17 @@ func (e *Engine) mutate(op Operation, req Request, params any, apply func(st *St
 	}
 	state := e.store.state
 	now := effectiveNow(e.opts.Clock(), state)
-	if existing, err := recall(state, now, req, hash); err != nil || existing != nil {
-		if err != nil {
-			return Receipt{}, err
-		}
+	existing, err := recall(state, now, req, hash)
+	if existing != nil {
 		return *existing, nil
 	}
+	// After an uncertain commit the receipt may be durable but not in
+	// memory, so rejecting on timestamp or starting a new commit is unsafe.
 	if e.store.failed {
 		return Receipt{}, codeErr(CodePersistenceUnavailable)
+	}
+	if err != nil {
+		return Receipt{}, err
 	}
 	if retainedReceipts(state, now) >= maxReceipts {
 		return Receipt{}, codeErr(CodeCapacityExceeded)

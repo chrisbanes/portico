@@ -1044,14 +1044,16 @@ final class PortalControllerTests: XCTestCase {
 
     func testRequestNotYetValidDropsChangeAndUnblocksPortal() {
         let published = ServicePortal.fixture(name: "published", publicAccess: .public, publicAccessStatus: .enabled)
-        let expectedMessage = "This change was not applied because this Mac’s clock moved back. Try again."
         start(.fixture(portals: [first, published]))
 
         controller.stopPortal(id: first.id)
         client.reply(.rejected(ManagementError(code: .requestNotYetValid)))
         XCTAssertEqual(store.requests, [])
         XCTAssertEqual(controller.pendingRequestNotices, [])
-        XCTAssertEqual(controller.message, expectedMessage)
+        XCTAssertEqual(
+            controller.message,
+            "Portico did not apply stopping Portal “first” because this Mac’s clock moved back. Try again."
+        )
         XCTAssertTrue(controller.actionAvailability(for: first).stop)
         controller.stopPortal(id: first.id)
         XCTAssertEqual(client.sent.count, 2)
@@ -1062,7 +1064,10 @@ final class PortalControllerTests: XCTestCase {
         client.reply(.rejected(ManagementError(code: .requestNotYetValid)))
         XCTAssertEqual(store.requests, [])
         XCTAssertEqual(controller.pendingRequestNotices, [])
-        XCTAssertEqual(controller.message, expectedMessage)
+        XCTAssertEqual(
+            controller.message,
+            "Portico did not apply making Portal “published” private because this Mac’s clock moved back. Try again."
+        )
         XCTAssertTrue(controller.actionAvailability(for: published).makePrivate)
         controller.makePrivate(id: published.id)
         XCTAssertEqual(client.mutations.last, .setPublicAccess(portalID: published.id, publicAccess: .private))
@@ -1070,7 +1075,7 @@ final class PortalControllerTests: XCTestCase {
     }
 
     func testRequestNotYetValidAfterRelaunchDropsRequestAndMessageSurvivesFirstSnapshot() {
-        let expectedMessage = "This change was not applied because this Mac’s clock moved back. Try again."
+        let expectedMessage = "Portico did not apply stopping a Portal because this Mac’s clock moved back. Try again."
         start(.fixture(portals: [first]))
         controller.stopPortal(id: first.id)
         let original = client.sent[0]
@@ -1094,32 +1099,19 @@ final class PortalControllerTests: XCTestCase {
     }
 
     func testRequestNotYetValidOnCreationKeepsDraftAndShowsError() {
-        let expectedMessage = "This change was not applied because this Mac’s clock moved back. Try again."
         start(.fixture())
         fillDraft()
         controller.addPortal()
         client.reply(.rejected(ManagementError(code: .requestNotYetValid)))
         XCTAssertFalse(controller.isCreatingPortal)
         XCTAssertEqual(controller.portalName, "demo")
-        XCTAssertEqual(controller.portalCreationError, expectedMessage)
+        XCTAssertEqual(
+            controller.portalCreationError,
+            "Portico did not apply creating Portal “demo” because this Mac’s clock moved back. Try again."
+        )
         XCTAssertNil(controller.creationResult)
         XCTAssertEqual(store.requests, [])
         XCTAssertEqual(controller.pendingRequestNotices, [])
-    }
-
-    func testRequestNotYetValidWithUnhealthyPersistenceKeepsRequest() {
-        start(.fixture(portals: [first]))
-        controller.stopPortal(id: first.id)
-        var unhealthy = ServiceSnapshot.fixture(sequence: 2, portals: [first])
-        unhealthy.service.persistenceHealthy = false
-        push(unhealthy)
-
-        client.reply(.rejected(ManagementError(code: .requestNotYetValid)))
-        XCTAssertEqual(store.requests, client.sent)
-        XCTAssertEqual(controller.pendingRequestNotices.map(\.isDismissable), [false])
-        XCTAssertFalse(controller.actionAvailability(for: first).stop)
-        scheduler.run(delay: 30)
-        XCTAssertEqual(client.asked, client.sent)
     }
 
     func testCleanupFailedMessageDoesNotPromiseRestartTiming() {
