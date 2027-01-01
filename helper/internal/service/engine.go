@@ -86,8 +86,10 @@ type Engine struct {
 }
 
 // New starts an engine over an opened store. Enabled Portals are reconciled,
-// pending cleanup and removal get one automatic attempt, and Stopped Portals
-// stay down.
+// Stopped Portals stay down, pending removal gets one automatic attempt before
+// needing retryRemoval, and pending rejected-Portal cleanup gets one runtime
+// attempt while a failed final save (with a usable store) is retried every
+// cleanupRetryInterval.
 func New(store *Store, opts EngineOptions) (*Engine, error) {
 	if opts.RuntimeFactory == nil {
 		return nil, errors.New("service: RuntimeFactory is required")
@@ -253,13 +255,13 @@ func (s *Session) GetRequestResult(id string, issuedAt time.Time) (RequestResult
 		receipt, err := recoverable(now, r)
 		return RequestResult{Receipt: receipt}, err
 	}
-	if err := admissible(now, issuedAt); err != nil {
-		return RequestResult{}, err
-	}
 	// After an uncertain commit the receipt may be durable but not in
-	// memory, so "not accepted" would be a guess.
+	// memory, so neither "not accepted" nor timestamp rejection is safe.
 	if e.store.failed {
 		return RequestResult{}, codeErr(CodePersistenceUnavailable)
+	}
+	if err := admissible(now, issuedAt); err != nil {
+		return RequestResult{}, err
 	}
 	return RequestResult{NotAccepted: true}, nil
 }
@@ -324,14 +326,17 @@ func (e *Engine) mutate(op Operation, req Request, params any, apply func(st *St
 	}
 	state := e.store.state
 	now := effectiveNow(e.opts.Clock(), state)
-	if existing, err := recall(state, now, req, hash); err != nil || existing != nil {
-		if err != nil {
-			return Receipt{}, err
-		}
+	existing, err := recall(state, now, req, hash)
+	if existing != nil {
 		return *existing, nil
 	}
+	// After an uncertain commit the receipt may be durable but not in
+	// memory, so rejecting on timestamp or starting a new commit is unsafe.
 	if e.store.failed {
 		return Receipt{}, codeErr(CodePersistenceUnavailable)
+	}
+	if err != nil {
+		return Receipt{}, err
 	}
 	if retainedReceipts(state, now) >= maxReceipts {
 		return Receipt{}, codeErr(CodeCapacityExceeded)

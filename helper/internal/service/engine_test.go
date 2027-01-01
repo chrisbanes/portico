@@ -961,6 +961,56 @@ func TestUncertainCommitIsNeverReportedNotAccepted(t *testing.T) {
 	}
 }
 
+func TestFailedStoreDoesNotRejectFutureRequest(t *testing.T) {
+	var fail bool
+	h := newHarness(t, func(h *harness) {
+		h.storeOpt = Options{Hook: func(p Phase) error {
+			if fail && p == PhaseCommitFsync {
+				return errors.New("injected")
+			}
+			return nil
+		}}
+	})
+	h.chooseLogging(installation.LoggingEnabled)
+	priorParams := CreatePortalParams{Name: "atlas", Destination: localApp(2), PublicAccess: portal.PublicAccessModePrivate}
+	priorReq := h.req()
+	prior, err := h.session.CreatePortal(priorReq, priorParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseTime := h.clock.Now()
+	h.clock.set(baseTime.Add(futureAllowance + time.Hour))
+	fail = true
+	req := h.req()
+	_, err = h.session.CreatePortal(req, hermesParams)
+	wantCode(t, err, CodePersistenceUnavailable)
+
+	// Move the clock back past the future allowance while the store is failed.
+	h.clock.set(baseTime)
+	_, err = h.session.GetRequestResult(req.ID, req.IssuedAt)
+	wantCode(t, err, CodePersistenceUnavailable)
+	_, err = h.session.CreatePortal(req, hermesParams)
+	wantCode(t, err, CodePersistenceUnavailable)
+
+	// A receipt already retained in memory is still returned.
+	got, err := h.session.CreatePortal(priorReq, priorParams)
+	if err != nil || got.RequestID != prior.RequestID {
+		t.Fatalf("retained mutate = %+v, %v; want %+v", got, err, prior)
+	}
+	res, err := h.session.GetRequestResult(priorReq.ID, priorReq.IssuedAt)
+	if err != nil || res.Receipt == nil || res.Receipt.RequestID != prior.RequestID {
+		t.Fatalf("retained GetRequestResult = %+v, %v; want %+v", res, err, prior)
+	}
+
+	fail = false
+	h.restart()
+	res, err = h.session.GetRequestResult(req.ID, req.IssuedAt)
+	if err != nil || res.Receipt == nil {
+		t.Fatalf("after reload = %+v, %v; want the durable receipt", res, err)
+	}
+}
+
 func TestReconcileFailureFailsPendingRemoval(t *testing.T) {
 	h := newHarness(t)
 	h.chooseLogging(installation.LoggingEnabled)
