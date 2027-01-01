@@ -158,6 +158,7 @@ open() {
   put "exe/$pid" "$app/Contents/MacOS/Portico"
   [[ "$(value pref/BackgroundServiceTurnedOff)" != 1 ]] || return 0
   hash=$(sha_of "$app/Contents/Helpers/portico-service")
+  if has keeps_service; then return 0; fi
   if ! has job || [[ "$(value pref/BackgroundServiceRegisteredIdentity)" != "$hash" ]]; then start_service; fi
   if has slow_identity; then put late_identity "$hash"; else put pref/BackgroundServiceRegisteredIdentity "$hash"; fi
   seed_data
@@ -501,7 +502,8 @@ untouched
 later_commands() { # later_commands <scenario> <message>
   local command
   for command in turned-off turned-on "portals previous.dmg" "update candidate.dmg" \
-    "update-turned-off previous.dmg candidate.dmg" public-blocked public-enable public-restart \
+    "update-turned-off previous.dmg candidate.dmg" \
+    "update-without-portals previous.dmg candidate.dmg" public-blocked public-enable public-restart \
     public-after-reboot public-stop-start public-private "login-item on"; do
     : >"$W/log"
     # shellcheck disable=SC2086
@@ -633,6 +635,29 @@ with_portals
 put app_locked yes
 no "nothing can be moved in" "Your previous app is at $apps/.portico-release-check." portals "$W/previous.dmg"
 compgen -G "$apps/.portico-release-check.*/old.app" >/dev/null || wrong "deleted the old app"
+
+# The running service alone, with no Portals.
+owned
+ok "update without Portals" update-without-portals "$W/previous.dmg" "$W/candidate.dmg"
+says "the service was replaced (new process)"
+says "NOT CHECKED: Portals, sign-ins and Portal URLs"
+[[ "$(cat "$app/Contents/Helpers/portico-service")" == service-candidate ]] || wrong "the candidate is not installed"
+not_logged '^(curl|launchctl)|^portico [^l]|^portico lo'
+ok "update without Portals again" update-without-portals "$W/previous.dmg" "$W/candidate.dmg"
+: >"$W/log"
+no "update without Portals, DMGs swapped" "give the previous build" update-without-portals "$W/candidate.dmg" "$W/previous.dmg"
+untouched
+no "update without Portals to another DMG" "not the candidate DMG" update-without-portals "$W/previous.dmg" "$W/previous.dmg"
+untouched
+stop_service
+no "update without Portals while turned off" "not running" update-without-portals "$W/previous.dmg" "$W/candidate.dmg"
+untouched
+owned
+put slow_identity yes
+ok "update without Portals, identity recorded late" update-without-portals "$W/previous.dmg" "$W/candidate.dmg"
+owned
+put keeps_service yes
+no "the update leaves the old service" "timed out" update-without-portals "$W/previous.dmg" "$W/candidate.dmg"
 
 # Turn Off and Turn On.
 turn_off() {

@@ -24,6 +24,45 @@ nor the script has been run against a real Mac yet. Anything marked
 **Unverified** is something the code cannot settle: record what you see instead
 of treating a difference as a failure.
 
+## What a GitHub runner can check first
+
+The **Release check** workflow runs the parts of steps 1 and 3 that need no
+person, on GitHub's macOS 26 and macOS 27 runners, so that they need no space on
+your Mac. Start it from `main` with an unpublished `0.x.y` version:
+
+```shell
+gh workflow run release-check.yml --ref main -f version=0.0.3
+```
+
+It builds, signs and notarizes a candidate and a previous build once, as in step
+0, and checks that same candidate on both. It creates no tag or release. The
+builds pass between its jobs only encrypted, and are deleted after a day.
+
+| Part | On the runner | Still manual |
+| --- | --- | --- |
+| Step 1 | all three commands, with real clicks on **Turn Off** and **Turn On** | whether an ordinary Mac asks for approval in Login Items |
+| Step 3, updating a running service | `update-without-portals`: the service is replaced | `portals` and `update`: that Portals, their sign-ins and their URLs survive. They need a person to sign in to Tailscale |
+| Step 3, updating while turned off | `update-turned-off`, **Turn On** and `turned-on`, with no Portals | the same with Portals |
+| Steps 2, 4, 5 and 6 | nothing | all of it |
+
+A green run does **not** replace these steps on a spare Mac:
+
+- **It is not your Mac, or an ordinary one.** The runners have System Integrity
+  Protection turned off, and Accessibility and Full Disk Access already granted
+  to the tools that run the script. They cannot show whether macOS asks for
+  approval or stops Terminal from replacing Portico.
+- **It is not your candidate.** The workflow throws its DMGs away. Steps 4 to 6
+  use the one you build in step 0, from the same commit if you choose, but with
+  another signature.
+- **It does not check the menu bar item on macOS 27.** In a trial with the Debug
+  app, an accessibility click on it opened its menu on macOS 26 but not on macOS
+  27, for a reason we do not know. The workflow then opens Settings from the app
+  menu and says so. Open it from the menu bar item yourself.
+- **Look for `NOT CHECKED` and `MANUAL` in the log.** The script and the workflow
+  print them for what they left out.
+
+A red run stops the release, unless the log shows that the runner was at fault.
+
 ## Before you start
 
 You need:
@@ -200,6 +239,10 @@ Portal changed or needs a sign-in:
 bash release-check.sh portals previous.dmg
 bash release-check.sh update candidate.dmg
 ```
+
+`update-without-portals previous.dmg candidate.dmg` checks only that the service
+is replaced. It is for the runner, where nobody can sign in, and does not replace
+the two commands above.
 
 Now the same while turned off. In Settings click **Turn Off…** and **Turn Off**,
 run the first command, click **Turn On**, and run the second:

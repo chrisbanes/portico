@@ -1,128 +1,155 @@
 name: Release check
 
-# PROBE, not a release check: what a hosted runner allows of steps 1 and 3 of
-# docs/release-checklist.md. It uses the ad-hoc signed Debug app and no secrets.
+# Runs what a hosted runner can of steps 1 and 3 of docs/release-checklist.md on
+# a signed, notarized build. It publishes nothing: no tag, no release, and the
+# build leaves its job only encrypted, because artifacts here are public.
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Unpublished 0.x.y version to build (for example, 0.1.0)
+        required: true
+        type: string
+  # TEMPORARY, for trying this out before it is on main.
   push:
     branches: [cb/portico-release-runner]
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-check-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  probe:
-    name: Probe ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26
-            xcode: /Applications/Xcode_26.3.app
-          # GitHub has no macos-27 label; this image runs macOS 27.
-          - runner: xcode-27
-            xcode: /Applications/Xcode.app
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+  build:
+    name: Build the candidate and the previous build
+    if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/cb/portico-release-runner' }}
+    runs-on: macos-26
+    timeout-minutes: 120
+    outputs:
+      sha256: ${{ steps.encrypt.outputs.sha256 }}
     env:
-      DEVELOPER_DIR: ${{ matrix.xcode }}/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      VERSION: ${{ inputs.version || '0.0.3' }}
+      FASTLANE_SKIP_UPDATE_CHECK: 'true'
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
 
-      - name: Machine
-        run: |
-          sw_vers
-          df -h /System/Volumes/Data
-          csrutil status || true
-          echo "Gatekeeper: $(spctl --status 2>&1 || true)"
-          echo "launchd session: $(launchctl managername)"
-          echo "console user is this user: $([[ "$(stat -f %Su /dev/console)" == "$(id -un)" ]] && echo yes || echo no)"
-          mdutil -s / /System/Volumes/Data || true
-
-      - name: The script's own clean Mac check
-        id: clean
-        shell: bash
-        run: |
-          check() { bash -c 'source Scripts/release-check.sh; require_account; require_clean_mac; pass "no Portico on this Mac"'; }
-          echo "--- as the runner comes"
-          check && exit 0
-          echo "--- after turning Spotlight indexing on"
-          sudo mdutil -i on / /System/Volumes/Data
-          sleep 10
-          check
+      - uses: ruby/setup-ruby@95ef2b042f9d7a56d8268cba8559e2842e2ad01b
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
-        if: always()
         with:
           go-version: '1.26.5'
           cache: false
 
-      - name: Build and install the Debug app
-        id: build
-        if: always()
-        run: |
-          brew install xcodegen
-          ./Scripts/generate-xcode-project.sh
-          xcodebuild -quiet -project Portico.xcodeproj -scheme Portico -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' -derivedDataPath .build/xcode build
-          mv ".build/xcode/Build/Products/Debug/Portico Dev.app" "/Applications/Portico Dev.app"
+      - name: Install XcodeGen with Homebrew
+        run: brew install xcodegen
 
-      - name: Spotlight finds an installed copy
-        if: always() && steps.build.outcome == 'success'
+      - name: Import signing certificate
+        uses: apple-actions/import-codesign-certs@5142e029c445c10ffc7149d172e540235a065466
+        with:
+          keychain: portico-release
+          p12-file-base64: ${{ secrets.APPLE_SIGNING_CERTIFICATE_BASE64 }}
+          p12-password: ${{ secrets.APPLE_SIGNING_CERTIFICATE_PASSWORD }}
+
+      # The build lane, never the release lane. Step 0 of the checklist.
+      - name: Build, sign and notarize both
+        env:
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          bundle exec fastlane mac build version:"$VERSION"
+          bundle exec fastlane mac build version:"$VERSION" output_directory:"$PWD/.build/release-previous"
+
+      - name: Encrypt both
+        id: encrypt
         shell: bash
+        env:
+          KEY_SOURCE: ${{ secrets.APPLE_SIGNING_CERTIFICATE_BASE64 }}
         run: |
-          # Without this, "no other copy found" would prove nothing.
-          for ((i = 0; i < 30; i++)); do
-            found=$(mdfind "kMDItemCFBundleIdentifier == 'dev.chrisbanes.Portico.Debug'")
-            if grep -qx "/Applications/Portico Dev.app" <<<"$found"; then
-              echo "PASS: found after about $((i * 10))s"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "FAIL: not found within 300s"
-          exit 1
+          [[ -n "$KEY_SOURCE" ]] || { echo "the signing certificate secret is empty" >&2; exit 1; }
+          mkdir "$RUNNER_TEMP/plain" "$RUNNER_TEMP/encrypted"
+          mv ".build/release/Portico-$VERSION-arm64.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
+          mv ".build/release-previous/Portico-$VERSION-arm64.dmg" "$RUNNER_TEMP/plain/previous.dmg"
+          cd "$RUNNER_TEMP/plain"
+          shasum -a 256 candidate.dmg previous.dmg
+          tar -cf dmgs.tar candidate.dmg previous.dmg
+          echo "sha256=$(shasum -a 256 dmgs.tar | awk '{ print $1 }')" >>"$GITHUB_OUTPUT"
+          KEY=$(printf 'portico-release-check-artifact-v1:%s' "$KEY_SOURCE" | shasum -a 256 | awk '{ print $1 }')
+          export KEY
+          /usr/bin/openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:KEY -in dmgs.tar -out "$RUNNER_TEMP/encrypted/dmgs.enc"
 
-      - name: Gatekeeper rejects an app that is not notarized
-        if: always() && steps.build.outcome == 'success'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: encrypted-dmgs
+          path: ${{ runner.temp }}/encrypted/dmgs.enc
+          if-no-files-found: error
+          retention-days: 1
+
+  check:
+    name: Steps 1 and 3 on ${{ matrix.macos }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - macos: macOS 26
+            runner: macos-26
+          # GitHub has no macos-27 label; this image runs macOS 27.
+          - macos: macOS 27
+            runner: xcode-27
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Machine
         shell: bash
+        env:
+          WANTED: ${{ matrix.macos }}
         run: |
-          failed=0
-          if spctl --assess --type execute "/Applications/Portico Dev.app" 2>/dev/null; then
-            echo "FAIL: accepted the ad-hoc signed app, so spctl proves nothing here"
-            failed=1
-          else
-            echo "PASS: rejected the ad-hoc signed app"
-          fi
-          if spctl --assess --type execute "/Applications/Google Chrome.app"; then
-            echo "PASS: accepted a notarized app"
-          else
-            echo "FAIL: rejected a notarized app"
-            failed=1
-          fi
-          exit $failed
+          sw_vers
+          csrutil status
+          [[ "macOS $(sw_vers -productVersion | cut -d. -f1)" == "$WANTED" ]] || { echo "this runner is not $WANTED" >&2; exit 1; }
 
-      - name: Replace a notarized app in /Applications
-        if: always()
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: encrypted-dmgs
+          path: ${{ runner.temp }}/encrypted
+
+      # Needs the secret that the key comes from, in this step only. The hash
+      # comes from the build job, so a wrong or damaged file stops here.
+      - name: Decrypt and verify both
         shell: bash
+        env:
+          KEY_SOURCE: ${{ secrets.APPLE_SIGNING_CERTIFICATE_BASE64 }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
-          # What release-check.sh does to Portico; App Management may forbid it.
-          app="/Applications/Google Chrome.app"
-          staging=$(mktemp -d /Applications/.probe.XXXXXX)
-          ditto "$app" "$staging/new.app"
-          mv "$app" "$staging/old.app"
-          mv "$staging/new.app" "$app"
-          rm -rf "$staging"
-          echo "PASS: replaced a notarized app"
+          [[ -n "$KEY_SOURCE" && -n "$SHA256" ]] || { echo "the key source or the expected hash is empty" >&2; exit 1; }
+          mkdir "$RUNNER_TEMP/plain"
+          cd "$RUNNER_TEMP/plain"
+          KEY=$(printf 'portico-release-check-artifact-v1:%s' "$KEY_SOURCE" | shasum -a 256 | awk '{ print $1 }')
+          export KEY
+          /usr/bin/openssl enc -d -aes-256-cbc -pbkdf2 -pass env:KEY -in "$RUNNER_TEMP/encrypted/dmgs.enc" -out dmgs.tar
+          echo "$SHA256  dmgs.tar" | shasum -a 256 -c -
+          tar -xf dmgs.tar
+          shasum -a 256 candidate.dmg previous.dmg
 
-      - name: Register, then click Turn Off and Turn On
-        if: always() && steps.build.outcome == 'success'
+      - name: Write the clicker
         shell: bash
         run: |
           cat >"$RUNNER_TEMP/ui.js" <<'JS'
-          // ui.js extra | app-menu | click <identifier> | has <identifier> | dump, in the running Portico Dev.
+          // ui.js extra | app-menu | click <identifier> | has <identifier> | dump, in the running Portico.
           function attr(e, name) { try { return e.attributes.byName(name).value() } catch (_) { return null } }
           function walk(e, depth, visit) {
             if (attr(e, "AXRole") === "AXMenu") return null
@@ -136,7 +163,7 @@ jobs:
             return null
           }
           function run(argv) {
-            const app = Application("System Events").processes.byName("Portico Dev")
+            const app = Application("System Events").processes.byName("Portico")
             if (argv[0] === "extra") {
               for (const bar of app.menuBars()) {
                 for (const item of bar.menuBarItems()) {
@@ -146,7 +173,7 @@ jobs:
               throw new Error("no menu bar item")
             }
             if (argv[0] === "app-menu") {
-              app.menuBars[0].menuBarItems.byName("Portico Dev").menus[0].menuItems.byName("Settings…").click()
+              app.menuBars[0].menuBarItems.byName("Portico").menus[0].menuItems.byName("Settings…").click()
               return "clicked Settings… in the app menu"
             }
             if (argv[0] === "has") {
@@ -170,82 +197,88 @@ jobs:
             throw new Error("no enabled element " + argv[1])
           }
           JS
-
-          bundle=dev.chrisbanes.Portico.Debug
-          job="gui/$(id -u)/$bundle.Service"
-          ui() { osascript -l JavaScript "$RUNNER_TEMP/ui.js" "$@"; }
-          service_pid() { launchctl print "$job" 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3 }'; }
-          service_running() { [[ -n "$(service_pid)" ]]; }
-          job_absent() {
-            local rc=0
-            launchctl print "$job" >/dev/null 2>&1 || rc=$?
-            ((rc == 113))
-          }
-          app_absent() { ! pgrep -x "Portico Dev" >/dev/null; }
-          app_running() { pgrep -x "Portico Dev" >/dev/null; }
-          turned_off_is() { [[ "$(defaults read "$bundle" BackgroundServiceTurnedOff 2>/dev/null)" == "$1" ]]; }
-          fail() {
-            echo "FAIL: $*"
-            echo "--- accessibility tree"
-            ui dump || true
-            exit 1
-          }
-          wait_for() {
-            local what=$1 deadline=$((SECONDS + 60))
-            shift
-            until "$@"; do
-              ((SECONDS < deadline)) || fail "timed out waiting for $what"
-              sleep 1
-            done
-          }
-          background_items() {
-            echo "--- background items"
-            sudo sfltool dumpbtm 2>/dev/null | grep -E "Identifier:.*$bundle|Disposition:.*" | grep -B1 "$bundle" || echo "none listed"
-          }
+          cat >"$RUNNER_TEMP/ui" <<'SH'
+          #!/bin/bash
+          # ui turn-off | turn-on | dump. Clicks as a person would; it never
+          # writes the setting that the click is supposed to write.
+          set -euo pipefail
+          js() { osascript -l JavaScript "$(dirname "$0")/ui.js" "$@"; }
           open_settings() {
-            local i
-            for i in 1 2 3; do
-              ui extra || fail "could not click the menu bar item"
+            for _ in 1 2 3; do
+              js extra
               sleep 2
-              if ui has settings; then
-                ui click settings || fail "could not click Settings in the menu"
-                echo "INFO: opened Settings from the menu bar item, attempt $i"
+              if js has settings >/dev/null 2>&1; then
+                js click settings
+                echo "INFO: opened Settings from the menu bar item"
                 return 0
               fi
             done
-            echo "INFO: the menu bar item did not open its menu; using the app menu"
-            ui app-menu || fail "could not click Settings… in the app menu"
+            echo "INFO: NOT CHECKED: the menu bar item; its menu did not open, so Settings was opened from the app menu"
+            js app-menu
           }
+          case "$1" in
+            turn-off)
+              open_settings
+              js click background-service-turn-off
+              js click background-service-confirm-turn-off
+              ;;
+            turn-on)
+              open_settings
+              js click background-service-turn-on
+              ;;
+            dump) js dump ;;
+            *) exit 64 ;;
+          esac
+          sleep 2
+          SH
+          chmod +x "$RUNNER_TEMP/ui"
 
-          probe() {
-            open "/Applications/Portico Dev.app"
-            wait_for "the service to run" service_running
-            echo "PASS: open registered the service and nobody had to approve it"
-            background_items
-            # It opens by itself on a first run and would close the menu.
-            wait_for "the first window" ui has management-overview
+      - name: Step 1, register and survive quit
+        run: Scripts/release-check.sh register "$RUNNER_TEMP/plain/candidate.dmg"
 
-            open_settings
-            ui dump
-            ui click background-service-turn-off || fail "could not click Turn Off…"
-            ui click background-service-confirm-turn-off || fail "could not confirm Turn Off"
-            wait_for "the service to unload" job_absent
-            turned_off_is 1 || fail "the choice was not saved"
-            echo "PASS: clicking Turn Off unregistered the service"
+      - name: Step 1, Turn Off
+        run: |
+          "$RUNNER_TEMP/ui" turn-off
+          Scripts/release-check.sh turned-off
 
-            pkill -TERM -x "Portico Dev"
-            wait_for "the app to quit" app_absent
-            open "/Applications/Portico Dev.app"
-            wait_for "the app to open" app_running
-            sleep 10
-            job_absent || fail "the service came back"
-            echo "PASS: the service stayed off after reopening the app"
+      - name: Step 1, Turn On
+        run: |
+          "$RUNNER_TEMP/ui" turn-on
+          Scripts/release-check.sh turned-on
 
-            open_settings
-            ui click background-service-turn-on || fail "could not click Turn On"
-            wait_for "the service to run" service_running
-            turned_off_is 0 || fail "the choice was not saved"
-            echo "PASS: clicking Turn On registered the service again"
-            background_items
-          }
-          (set -e; probe) 2>&1 | sed -e "s|$HOME|~|g" -e "s|$(hostname)|<host>|g"
+      - name: Step 3, update a running service, without Portals
+        run: Scripts/release-check.sh update-without-portals "$RUNNER_TEMP/plain/previous.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
+
+      - name: Step 3, update while turned off
+        run: |
+          "$RUNNER_TEMP/ui" turn-off
+          Scripts/release-check.sh update-turned-off "$RUNNER_TEMP/plain/previous.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
+          "$RUNNER_TEMP/ui" turn-on
+          Scripts/release-check.sh turned-on
+
+      - name: Diagnose
+        if: failure()
+        shell: bash
+        run: |
+          set +e
+          {
+            echo "--- accessibility tree"
+            "$RUNNER_TEMP/ui" dump
+            echo "--- system log"
+            sudo /usr/bin/log show --last 10m --info --style compact --predicate \
+              "process IN {'launchd', 'smd', 'backgroundtaskmanagementd', 'amfid', 'syspolicyd'} AND eventMessage CONTAINS 'dev.chrisbanes.Portico'" |
+              tail -n 300
+          } 2>&1 | sed -e "s|$HOME|~|g" -e "s|$(hostname)|<host>|g"
+
+      - name: Not checked here
+        if: always()
+        shell: bash
+        run: |
+          tee -a "$GITHUB_STEP_SUMMARY" <<'EOF'
+          Still manual, and not checked by this run (docs/release-checklist.md):
+
+          - MANUAL: step 3, `portals` and `update`: whether Portals, their sign-ins and their URLs survive an update. They need a person to sign in to Tailscale.
+          - MANUAL: whether an ordinary Mac asks to approve the login item or blocks replacing the app. Runners have System Integrity Protection off and some privacy permissions already granted.
+          - MANUAL: steps 2, 4, 5 and 6.
+          - This DMG is discarded. Steps 4 to 6 use one you build in step 0, which has not been through this run.
+          EOF
