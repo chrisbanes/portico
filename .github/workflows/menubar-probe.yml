@@ -47,7 +47,7 @@ jobs:
       - run: brew install xcodegen
       - run: |
           ./Scripts/generate-xcode-project.sh
-          xcodebuild -quiet -project Portico.xcodeproj -scheme Portico -configuration Debug -destination 'platform=macOS,arch=arm64' -only-testing:PorticoUITests/PorticoUITests/testNativeLaunchWindowAndMenuRouting test
+          xcodebuild -quiet -project Portico.xcodeproj -scheme "Portico UI Tests" -configuration Debug -destination 'platform=macOS,arch=arm64' -only-testing:PorticoUITests/PorticoUITests/testNativeLaunchWindowAndMenuRouting test
   probe:
     name: Probe on ${{ matrix.runner }}
     needs: build
