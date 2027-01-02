@@ -14,19 +14,20 @@ in order. A failed step stops the release, and you do not go on to step 6.
 > downgrade.
 
 [`Scripts/release-check.sh`](../Scripts/release-check.sh) runs most of steps 1,
-3, 4 and 5 and prints a `PASS` or `FAIL` line for each result. In the app you
-click only **Turn Off** and **Turn On** for the background service, and
-**Enable** and **Disable Launch at Login**. Outside it you may have to allow
-Portico in Login Items, and you approve two Tailscale sign-ins in a browser.
+3, 4 and 5 on your spare Mac and prints a `PASS` or `FAIL` line for each result.
+In the app you click only **Turn Off** and **Turn On** for the background
+service, and **Enable** and **Disable Launch at Login**. Outside it you may have
+to allow Portico in Login Items, and you approve two Tailscale sign-ins in a
+browser.
 
 The expected results come from the code and its tests. Neither this checklist
-nor the script has been run against a real Mac yet. Anything marked
-**Unverified** is something the code cannot settle: record what you see instead
-of treating a difference as a failure.
+nor the script has been run against an ordinary Mac yet, only on GitHub's
+runners. Anything marked **Unverified** is something the code cannot settle:
+record what you see instead of treating a difference as a failure.
 
 ## What a GitHub runner can check first
 
-The **Release check** workflow runs the parts of steps 1 and 3 that need no
+The **Release check** workflow runs the parts of steps 1, 3 and 6 that need no
 person, on GitHub's macOS 26 and macOS 27 runners, so that they need no space on
 your Mac. Start it from `main` with an unpublished `0.x.y` version:
 
@@ -41,9 +42,24 @@ builds pass between its jobs only encrypted, and are deleted after a day.
 | Part | On the runner | Still manual |
 | --- | --- | --- |
 | Step 1 | all three commands, with real clicks on **Turn Off** and **Turn On** | whether an ordinary Mac asks for approval in Login Items |
-| Step 3, updating a running service | `update-without-portals`: the service is replaced | `portals` and `update`: that Portals, their sign-ins and their URLs survive. They need a person to sign in to Tailscale |
-| Step 3, updating while turned off | `update-turned-off`, **Turn On** and `turned-on`, with no Portals | the same with Portals |
-| Steps 2, 4, 5 and 6 | nothing | all of it |
+| Step 3, updating a running service | `update-without-portals`, then `portals` and `update`: the service is replaced, and the Portal keeps its node ID, URL and sign-in and answers HTTPS | a person's sign-in in a browser |
+| Step 3, updating while turned off | `update-turned-off`, **Turn On** and `turned-on`, with the same Portals | the same |
+| Step 6, the upgrade | the published v0.0.2 is installed, a Portal is added by clicking, and the candidate replaces it: the results in item 8, and that the Portal stays up after Portico quits | your own install and data, Homebrew, Launch at Login, and everything after a logout |
+| Steps 2, 4 and 5 | nothing | all of it |
+
+On the runner, Portals join a throwaway tailnet with a key instead of a person's
+sign-in. The key is taken from macOS and deleted **before** each update and
+upgrade, so a Portal that comes back online kept its sign-in. A second tailnet
+client on the same runner, with no network interface, compares the node ID and
+asks for the page. `release-stopped` is only checked to stay stopped: its node ID
+is not compared, and it is not started again.
+
+The tailnet needs MagicDNS, HTTPS certificates and the tag `tag:release-check`.
+An OAuth client with write access to auth keys and devices for that tag is the
+secret `TS_OAUTH_CLIENT_SECRET` in the `release-check` environment. Without it
+the run fails. Each job deletes its devices at the end. If that step fails or the
+job is killed, delete the devices named after the run ID in the Tailscale admin
+console.
 
 A green run does **not** replace these steps on a spare Mac:
 
@@ -51,6 +67,12 @@ A green run does **not** replace these steps on a spare Mac:
   Protection turned off, and Accessibility and Full Disk Access already granted
   to the tools that run the script. They cannot show whether macOS asks for
   approval or stops Terminal from replacing Portico.
+- **It cannot restart or log out.** So it does not show that the service and its
+  Portals come back after a restart or a new login, before or after the upgrade,
+  or that Launch at Login works.
+- **Its upgrade is the simplest one.** The v0.0.2 data is minutes old and holds
+  one enabled Portal for a Local App. It quits v0.0.2 with SIGTERM, not from the
+  menu bar. Your data may hold more: do step 2 before step 6.
 - **It is not your candidate.** The workflow throws its DMGs away. Steps 4 to 6
   use the one you build in step 0, from the same commit if you choose, but with
   another signature.
@@ -262,8 +284,8 @@ bash release-check.sh update candidate.dmg
 ```
 
 `update-without-portals previous.dmg candidate.dmg` checks only that the service
-is replaced. It is for the runner, where nobody can sign in, and does not replace
-the two commands above.
+is replaced. On the runner it still gives a result when the tailnet does not work.
+It does not replace the two commands above.
 
 Now the same while turned off. In Settings click **Turn Off…** and **Turn Off**,
 run the first command, click **Turn On**, and run the second:
@@ -392,7 +414,8 @@ does not open the app means #87 is not fixed.
 > only if nothing changed after the upgrade, which in practice means no Portal
 > started.
 
-Go on only if steps 1 to 5 passed. The script has no command for this: type these
+Go on only if steps 1 to 5 passed. The script has no command for this: its
+`upgrade` commands refuse any Mac but a GitHub-hosted runner, so type these
 yourself.
 
 1. Keep the old installer:

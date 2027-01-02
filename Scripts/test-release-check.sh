@@ -14,11 +14,11 @@ trap 'rm -rf "$root"' EXIT
 
 bin="$root/bin"
 mkdir "$bin"
-for tool in awk cat chmod cp diff grep ln ls mkdir mktemp mv plutil rm sed shasum; do
+for tool in awk cat chmod cp diff grep jq ln ls mkdir mktemp mv plutil rm sed shasum; do
   ln -s "$(command -v "$tool")" "$bin/$tool"
 done
 for tool in codesign curl date defaults ditto dscacheutil hdiutil id ifconfig launchctl lsof mdfind mdutil \
-  open pgrep pkill killall osascript sleep spctl sw_vers sysctl; do
+  open pgrep pkill killall osascript sleep spctl stat sw_vers sysctl; do
   printf '#!/bin/sh\necho "UNSTUBBED %s" >>"%s/unstubbed"\nexit 99\n' "$tool" "$root" >"$bin/$tool"
   chmod +x "$bin/$tool"
 done
@@ -44,8 +44,9 @@ dscacheutil() {
   if [[ "$2" == host ]]; then value resolved || true; else echo "name: tester" && echo "dir: $(value real_home)"; fi
 }
 sw_vers() { echo 27.0; }
+# At least 20 fake seconds, so that a timeout takes few polls.
 sleep() {
-  put clock $(($(value clock) + $1))
+  put clock $(($(value clock) + ($1 < 20 ? 20 : $1)))
   ! has late_identity || command mv "$W/late_identity" "$W/pref/BackgroundServiceRegisteredIdentity"
 }
 # As lsof does on macOS, a running process follows its file when that is moved.
@@ -84,6 +85,8 @@ lsof() { echo "p$3" && echo "n$(value "exe/$3")"; }
 kill() {
   local f
   log "kill $1"
+  # The v0.0.2 helper goes with its app.
+  [[ "$(value proc/Portico)" != "$1" ]] || has helper_stays || rm -f "$W/proc/portico-helper"
   for f in "$W"/proc/*; do [[ "$(cat "$f")" != "$1" ]] || rm "$f"; done
 }
 defaults() {
@@ -108,6 +111,10 @@ start_service() {
 stop_service() { rm -f "$W/job" "$W/proc/portico-service"; }
 launchctl() {
   case "$1 $2" in
+    "getenv TS_AUTHKEY")
+      value launchd_key
+      ! has getenv_broken
+      ;;
     "print gui/501") ! has no_gui ;;
     "print gui/501/$LABEL")
       has job && printf '\tstate = running\n\tpid = %s\n' "$(value job)" && return 0
@@ -133,10 +140,14 @@ hdiutil() {
   contents="$mount/Portico.app/Contents"
   mkdir -p "$contents/Helpers" "$contents/MacOS"
   printf '{"CFBundleIdentifier":"%s","CFBundleShortVersionString":"0.0.3"}' "$(value bundle_id)" >"$contents/Info.plist"
-  echo "service-$build" >"$contents/Helpers/portico-service"
-  echo cli >"$contents/Helpers/portico"
+  if [[ "$build" == old ]]; then
+    echo helper >"$contents/Helpers/portico-helper"
+  else
+    echo "service-$build" >"$contents/Helpers/portico-service"
+    echo cli >"$contents/Helpers/portico"
+  fi
   echo app >"$contents/MacOS/Portico"
-  chmod +x "$contents/Helpers/portico-service" "$contents/Helpers/portico" "$contents/MacOS/Portico"
+  chmod +x "$contents"/Helpers/* "$contents/MacOS/Portico"
 }
 ditto() {
   log "ditto"
@@ -150,18 +161,40 @@ seed_data() {
   echo '{"schema":1,"source":"","files":{"installation-v4.json":{"present":false},"installation-v5.json":{"present":false}}}' \
     >"$service/guard/checkpoint.json"
 }
+# What the service does to v0.0.2 data.
+convert_data() {
+  local data service name
+  data="$W/real/Library/Application Support/Portico"
+  service="$data/service"
+  mkdir -p "$service/guard/originals"
+  cp "$data/installation-v4.json" "$service/guard/originals/"
+  for name in installation-v4.json installation-v5.json; do printf '%s' "$GUARD" >"$data/$name"; done
+  echo '{"schema":1,"source":"installation-v4.json","files":{}}' >"$service/guard/checkpoint.json"
+  echo '{"schema":1,"generation":"0","phase":"committed","sources":{}}' >"$service/manifest.json"
+  make_portal release-check enabled online private off
+  ! has convert_hook || eval "$(value convert_hook)"
+}
+stat() { value flags; }
 open() {
   local pid hash
   log open
   pid=$(next_pid)
   put proc/Portico "$pid"
   put "exe/$pid" "$app/Contents/MacOS/Portico"
+  if [[ -e "$app/Contents/Helpers/portico-helper" ]]; then
+    put proc/portico-helper "$(next_pid)"
+    return 0
+  fi
   [[ "$(value pref/BackgroundServiceTurnedOff)" != 1 ]] || return 0
   hash=$(sha_of "$app/Contents/Helpers/portico-service")
   if has keeps_service; then return 0; fi
   if ! has job || [[ "$(value pref/BackgroundServiceRegisteredIdentity)" != "$hash" ]]; then start_service; fi
   if has slow_identity; then put late_identity "$hash"; else put pref/BackgroundServiceRegisteredIdentity "$hash"; fi
-  seed_data
+  if [[ -e "$W/real/Library/Application Support/Portico/installation-v4.json" ]]; then
+    [[ -e "$W/real/Library/Application Support/Portico/service/manifest.json" ]] || convert_data
+  else
+    seed_data
+  fi
 }
 
 # --- Fake Portals and network ------------------------------------------------
@@ -187,7 +220,10 @@ portico() {
       printf '"connection":{"state":"%s","publicAccessStatus":"%s","freshness":"current","portalURL":"%s"}}}\n' \
         "$(value "$p/state")" "$(value "$p/status")" "$(value portal_url)"
       ;;
-    create) make_portal "$name" enabled authenticating private off ;;
+    create)
+      make_portal "$name" enabled authenticating private off
+      [[ -z "$(value launchd_key)" ]] || portal "$name" state online
+      ;;
     login)
       echo "portico: sign in at https://login.tailscale.com/a/fake" >&2
       portal "$name" state online
@@ -229,6 +265,10 @@ portico() {
 curl() {
   local url=${*: -1}
   log "curl $url"
+  if [[ "$*" == *"$OBSERVER_PROXY"* ]]; then
+    printf '%s\n\n%s' "$(value page)" "$(value tailnet_code)"
+    return 0
+  fi
   case "$url" in
     http://127.0.0.1:8787/) value page ;;
     "$CONTROL_URL")
@@ -259,8 +299,10 @@ fresh() {
   apps="$W/Applications"
   app="$apps/Portico.app"
   export HOME="$W/real"
-  unset CFFIXED_USER_HOME
+  unset CFFIXED_USER_HOME RELEASE_CHECK_OBSERVER GITHUB_ACTIONS RUNNER_ENVIRONMENT GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
   : >"$W/log"
+  put flags uchg
+  put tailnet_code 200
   put real_home "$W/real"
   put uid 501
   put clock 1000
@@ -298,6 +340,49 @@ with_portals() {
     >"$W/real/Library/Application Support/portico-release-check/url"
 }
 
+# A signed-in tailnet client that sees these devices, all named release-check.
+observer() { # observer <node ID...>
+  local id peers=""
+  export RELEASE_CHECK_OBSERVER="$W/observer"
+  mkdir -p "$W/observer"
+  for id in "$@"; do
+    peers="$peers\"nodekey:$id\":{\"ID\":\"$id\",\"HostName\":\"release-check\",\"DNSName\":\"release-check.example.ts.net.\"},"
+  done
+  echo "{\"Peer\":{$peers\"nodekey:x\":{\"ID\":\"nodeOther\",\"HostName\":\"other\",\"DNSName\":\"other.example.ts.net.\"}}}" >"$W/observer/status"
+  # shellcheck disable=SC2016 # the written script expands them
+  printf '#!/bin/sh\n[ "$1" = --socket ] && [ "$3 $4" = "status --json" ] && cat "%s/observer/status"\n' "$W" >"$W/observer/tailscale"
+  chmod +x "$W/observer/tailscale"
+}
+
+# A clean GitHub-hosted runner with the published v0.0.2.
+runner() {
+  fresh
+  export GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted GITHUB_RUN_ID=77 GITHUB_RUN_ATTEMPT=1
+  observer nodeOne
+  put portal_url https://release-check.example.ts.net/
+  echo old >"$W/old.dmg"
+  # shellcheck disable=SC2034 # release-check.sh reads it
+  old_sha256=$(sha_of "$W/old.dmg")
+}
+
+# What v0.0.2 saves when the Portal is added. The arguments replace its name
+# and add a second Portal.
+old_data() { # old_data [name] [more Portals]
+  local data="$W/real/Library/Application Support/Portico"
+  mkdir -p "$data/tsnet/id-one"
+  printf '{"version":4,"portals":[{"id":"ID-ONE","name":"%s","destination":{"kind":"localApp","port":8787},"createdAt":1,"desiredState":"enabled","lifecycle":"active"}%s],"alerts":[],"operationalLogging":"disabled","launchAtLoginOffer":"notOffered"}' \
+    "${1:-release-check}" "${2:-}" >"$data/installation-v4.json"
+}
+
+# The same runner with v0.0.2 running, its Portal recorded, and no key.
+old_portico() {
+  runner
+  run upgrade-install "$W/old.dmg" "$W/candidate.dmg"
+  old_data
+  run upgrade-record
+  : >"$W/log"
+}
+
 public_enabled() {
   with_portals
   portal release-check public public
@@ -324,7 +409,7 @@ wrong() {
 # Nothing private may be printed, apart from the sign-in URL. The fake
 # /Applications stands in for the real one.
 check_output() {
-  sed "s|$apps|/Applications|g" "$W/out" | grep -E "ts\.net|$root|203\.0\.113|100\.64\.|/Users/" >/dev/null &&
+  sed "s|$apps|/Applications|g" "$W/out" | grep -E "ts\.net|$root|203\.0\.113|100\.64\.|/Users/|tskey-|node(One|Two|Other)" >/dev/null &&
     wrong "printed something private"
   has ../unstubbed && wrong "$(cat "$root/unstubbed")"
 }
@@ -659,6 +744,49 @@ owned
 put keeps_service yes
 no "the update leaves the old service" "timed out" update-without-portals "$W/previous.dmg" "$W/candidate.dmg"
 
+# With an observer: a key instead of a person, and the node ID and HTTPS.
+observed_portals() {
+  owned
+  observer nodeOne
+  put launchd_key tskey-auth-fake
+}
+observed_portals
+ok "portals with a key" portals "$W/previous.dmg"
+not_logged '^portico login'
+says "the tailnet gets HTTPS 200"
+no "update while launchd holds the key" "still holds a sign-in key" update "$W/candidate.dmg"
+rm "$W/launchd_key"
+put getenv_broken yes
+no "launchd cannot say" "could not say whether" update "$W/candidate.dmg"
+rm "$W/getenv_broken"
+ok "update with an observer" update "$W/candidate.dmg"
+says "same node ID"
+put pref/BackgroundServiceTurnedOff 0
+rm -rf "$W/p/release-check"
+no "a Portal is gone after Turn On" "timed out" turned-on
+observed_portals
+rm "$W/launchd_key"
+no "no key reached the service" "to sign in with the key" portals "$W/previous.dmg"
+not_logged '^portico login'
+observed_portals
+observer
+no "the tailnet does not see the Portal" "timed out" portals "$W/previous.dmg"
+observed_portals
+put tailnet_code 502
+no "the tailnet gets an error" "timed out" portals "$W/previous.dmg"
+for nodes in "nodeTwo:node ID changed" "nodeOne nodeTwo:more than one device"; do
+  observed_portals
+  run portals "$W/previous.dmg"
+  rm "$W/launchd_key"
+  # shellcheck disable=SC2086
+  observer ${nodes%%:*}
+  no "update, tailnet sees ${nodes%%:*}" "${nodes#*:}" update "$W/candidate.dmg"
+done
+with_portals
+ok "portals without an observer" portals "$W/previous.dmg"
+ok "update without an observer" update "$W/candidate.dmg"
+says "NOT CHECKED: the node ID and the HTTPS status"
+
 # Turn Off and Turn On.
 turn_off() {
   put pref/BackgroundServiceTurnedOff 1
@@ -837,6 +965,146 @@ put copies "$(printf '%s\n%s' "$app" /Users/x/Portico.app)"
 no "two copies" "exactly one copy" login-item on
 untouched
 no "bad argument" "login-item on" login-item maybe
+
+# The v0.0.2 upgrade, only on a runner that upgrade-install set up in this run.
+runner
+ok "upgrade-install" upgrade-install "$W/old.dmg" "$W/candidate.dmg"
+[[ -e "$app/Contents/Helpers/portico-helper" ]] || wrong "v0.0.2 is not installed"
+old_data
+ok "upgrade-record" upgrade-record
+put launchd_key tskey-auth-fake
+: >"$W/log"
+no "upgrade while launchd holds the key" "still holds a sign-in key" upgrade "$W/candidate.dmg"
+not_logged '^(ditto|open|kill)'
+rm "$W/launchd_key"
+ok "upgrade" upgrade "$W/candidate.dmg"
+says "immutable"
+says "same Portal URL"
+says "same node ID"
+says "stays up after Portico quit"
+: >"$W/log"
+no "upgrade again" "not v0.0.2 data" upgrade "$W/candidate.dmg"
+untouched
+later_commands "an upgraded Mac" "register has not run"
+no "register on an upgraded Mac" "already exists" register "$W/candidate.dmg"
+untouched
+
+refused_install() { # refused_install <scenario> <message>
+  : >"$W/log"
+  no "upgrade-install: $1" "$2" upgrade-install "$W/old.dmg" "$W/candidate.dmg"
+  untouched
+  [[ ! -e "$W/real/Library/Application Support/portico-release-upgrade" ]] || wrong "wrote the marker"
+}
+runner
+unset GITHUB_ACTIONS
+refused_install "not in GitHub Actions" "only works on a GitHub-hosted runner"
+runner
+export RUNNER_ENVIRONMENT=self-hosted
+refused_install "self-hosted" "only works on a GitHub-hosted runner"
+runner
+unset RELEASE_CHECK_OBSERVER
+refused_install "no observer" "needs a tailnet observer"
+runner
+old_data
+refused_install "existing data" "data already exists"
+runner
+mkdir "$app"
+refused_install "installed app" "already exists"
+runner
+put prefs yes
+refused_install preferences "preferences already exist"
+runner
+put proc/portico-helper 7
+refused_install "running helper" "portico-helper is running"
+runner
+echo other >"$W/old.dmg"
+refused_install "another DMG" "not the published v0.0.2"
+runner
+mkdir "$W/real/Library/Application Support/portico-release-check"
+refused_install "a Mac that register set up" "already set this Mac up"
+
+refused_upgrade() { # refused_upgrade <scenario> <message>
+  local command before
+  before=$(cat "$(data)/installation-v4.json" 2>/dev/null)
+  for command in upgrade-record "upgrade $W/candidate.dmg"; do
+    : >"$W/log"
+    # shellcheck disable=SC2086
+    no "${command%% *}: $1" "$2" $command
+    untouched
+    [[ "$(cat "$(data)/installation-v4.json" 2>/dev/null)" == "$before" ]] || wrong "changed the data"
+  done
+}
+old_portico
+unset GITHUB_ACTIONS
+refused_upgrade "not in GitHub Actions" "only works on a GitHub-hosted runner"
+old_portico
+export RUNNER_ENVIRONMENT=self-hosted
+refused_upgrade "self-hosted" "only works on a GitHub-hosted runner"
+old_portico
+export GITHUB_RUN_ID=78
+refused_upgrade "another run" "has not set this Mac up in this run"
+old_portico
+rm -rf "$W/real/Library/Application Support/portico-release-upgrade"
+refused_upgrade "no marker" "has not set this Mac up in this run"
+old_portico
+mkdir "$W/real/Library/Application Support/portico-release-check"
+refused_upgrade "a Mac that register set up" "register ran on this Mac"
+old_portico
+old_data hermes
+refused_upgrade "another Portal" "only this run's test Portal"
+old_portico
+old_data release-check ',{"name":"hermes"}'
+refused_upgrade "a second Portal" "only this run's test Portal"
+old_portico
+mkdir "$(data)/tsnet/id-two"
+refused_upgrade "a second identity" "only this run's test Portal"
+old_portico
+mkdir "$(data)/service"
+refused_upgrade "service data" "only this run's test Portal"
+old_portico
+echo '{}' >"$(data)/installation-v5.json"
+refused_upgrade "a newer record" "only this run's test Portal"
+old_portico
+command mv "$(data)" "$W/linked"
+ln -s "$W/linked" "$(data)"
+refused_upgrade "data link" "only this run's test Portal"
+old_portico
+rm -rf "$(data)"
+refused_upgrade "no data" "only this run's test Portal"
+
+old_portico
+no "upgrade to another DMG" "not the candidate DMG" upgrade "$W/previous.dmg"
+untouched
+old_portico
+rm "$W/real/Library/Application Support/portico-release-upgrade/url"
+no "upgrade before upgrade-record" "run upgrade-record first" upgrade "$W/candidate.dmg"
+not_logged '^(ditto|open|kill)'
+old_portico
+put helper_stays yes
+no "the old helper keeps running" "portico-helper to quit" upgrade "$W/candidate.dmg"
+not_logged '^(ditto|open)'
+
+# Each way in which the conversion can be wrong is a failure.
+bad_upgrade() { # bad_upgrade <scenario> <message> <what goes wrong, in convert_data>
+  old_portico
+  echo "$3" >"$W/convert_hook"
+  no "upgrade: $1" "$2" upgrade "$W/candidate.dmg"
+}
+# shellcheck disable=SC2016 # evaluated in convert_data
+{
+  bad_upgrade "not immutable" "is not immutable" 'put flags -'
+  bad_upgrade "no guard" "does not hold the guard" 'echo {} >"$data/installation-v5.json"'
+  bad_upgrade "failed migration" "the conversion failed" 'echo {} >"$service/migration-failed.json"'
+  bad_upgrade "never committed" "conversion to be committed" 'rm "$service/manifest.json"'
+  bad_upgrade "a damaged copy" "differs from the original" 'echo {} >"$service/guard/originals/installation-v4.json"'
+  bad_upgrade "another source" "did not come from" 'echo "{\"source\":\"\"}" >"$service/guard/checkpoint.json"'
+  bad_upgrade "signed out" "without signing in" 'portal release-check state authenticating'
+  bad_upgrade "another URL" "URL changed" 'put portal_url https://release-check-1.example.ts.net/'
+  bad_upgrade "another node" "node ID changed" 'observer nodeTwo'
+  bad_upgrade "a second node" "more than one device" 'observer nodeOne nodeTwo'
+  bad_upgrade "HTTPS fails" "timed out" 'put tailnet_code 502'
+  bad_upgrade "public" "is not private" 'portal release-check public public'
+}
 
 [[ ! -e "$root/unstubbed" ]] || {
   cat "$root/unstubbed" >&2

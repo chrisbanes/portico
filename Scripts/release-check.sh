@@ -5,25 +5,40 @@
 # Copy this one file to that Mac: it needs no repository, Homebrew or jq.
 # Opening a candidate where v0.0.2 data exists converts that data for good, so
 # every command refuses unless this script set the Mac up itself. Nothing
-# bypasses those checks. There is deliberately no command for the real upgrade.
+# bypasses those checks. There is deliberately no command for upgrading a real
+# install: the upgrade commands work only on a GitHub-hosted runner, on a v0.0.2
+# that upgrade-install put on a clean Mac.
+#
+# The Release check workflow sets RELEASE_CHECK_SUFFIX, which makes Portal names
+# unique to a run, and RELEASE_CHECK_OBSERVER, a directory with a tailscale
+# client and the socket of a signed-in tailscaled. With an observer, Portals
+# sign in with a key that the workflow gives to launchd, and the observer checks
+# their node IDs and HTTPS status.
 #
 # Output is meant to be shared: it never prints tailnet names, URLs, addresses,
 # IDs, user names or home paths. The one exception is the sign-in URL that
-# `portico login` prints.
+# `portico login` prints, which never runs with an observer.
 
 set -euo pipefail
 
 apps=/Applications
 app="$apps/Portico.app"
+# The published v0.0.2 DMG.
+old_sha256=254de987bc3f6d6a2869cc59d5982f6738f87a4124a64ec7ad0a674d6762f50b
 
 readonly BUNDLE_ID=dev.chrisbanes.Portico
 readonly LABEL=dev.chrisbanes.Portico.Service
-readonly PORTAL=release-check
-readonly STOPPED_PORTAL=release-stopped
+readonly SUFFIX=${RELEASE_CHECK_SUFFIX:-}
+readonly PORTAL="release-check$SUFFIX"
+readonly STOPPED_PORTAL="release-stopped$SUFFIX"
 readonly PORT=8787
 readonly PAGE=portico-release-check
 # Reached to tell "the Portal is private" from "this Mac is offline".
 readonly CONTROL_URL=https://www.apple.com/library/test/success.html
+# The observer's SOCKS proxy.
+readonly OBSERVER_PROXY=socks5h://127.0.0.1:1055
+# What the service leaves in place of the records that v0.0.2 reads.
+readonly GUARD='{"version":2147483647,"porticoServiceGuard":1}'
 
 work="" mounted="" staging="" public_phase=""
 
@@ -71,6 +86,7 @@ require_account() {
     fail "refused: \$HOME is not this account's real home directory"
   data="$real/Library/Application Support/Portico"
   marker="$real/Library/Application Support/portico-release-check"
+  upgrade_marker="$real/Library/Application Support/portico-release-upgrade"
   job="gui/$uid/$LABEL"
 }
 
@@ -157,6 +173,60 @@ require_owned() {
     fail "refused: the Portico data here is not data that a candidate created. $NOT_HERE"
 }
 
+# --- The v0.0.2 upgrade ------------------------------------------------------
+
+require_hosted_runner() {
+  [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && -n "${GITHUB_RUN_ID:-}" ]] ||
+    fail "refused: this converts v0.0.2 data for good, so it only works on a GitHub-hosted runner. $NOT_HERE"
+  observed || fail "refused: the upgrade needs a tailnet observer. $NOT_HERE"
+}
+
+run_id() { echo "$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}"; }
+
+# The v0.0.2 data is unconverted and holds one Portal, the one this run made.
+only_test_portal() {
+  local record="$data/installation-v4.json" name identities
+  [[ -d "$data" && ! -L "$data" && -f "$record" && ! -L "$record" ]] || return 1
+  for name in installation-v5.json installation-v3.json installation-v2.json portal-v1.json service; do
+    [[ ! -e "$data/$name" && ! -L "$data/$name" ]] || return 1
+  done
+  identities=("$data"/tsnet/*)
+  [[ ${#identities[@]} -eq 1 && -d "${identities[0]}" ]] || return 1
+  jq -e --arg name "$PORTAL" --argjson port "$PORT" '
+    .version == 4 and .alerts == [] and (.portals | length) == 1 and (.portals[0] |
+      .name == $name and .destination == {kind: "localApp", port: $port} and
+      .desiredState == "enabled" and .lifecycle == "active")' "$record" >/dev/null 2>&1
+}
+
+# Required before upgrading. Points marker at the upgrade's own directory, so
+# that no other command takes this Mac for one that register set up.
+require_upgrade_mac() {
+  require_hosted_runner
+  require_account
+  [[ ! -e "$marker" && ! -L "$marker" ]] || fail "refused: register ran on this Mac. $NOT_HERE"
+  marker=$upgrade_marker
+  [[ -d "$marker" && ! -L "$marker" && -O "$marker" && "$(cat "$marker/run" 2>/dev/null)" == "$(run_id)" ]] ||
+    fail "refused: upgrade-install has not set this Mac up in this run. $NOT_HERE"
+  only_test_portal ||
+    fail "refused: the data here is not v0.0.2 data with only this run's test Portal. $NOT_HERE"
+}
+
+conversion_committed() { plist_is "$data/service/manifest.json" phase committed; }
+
+require_converted() { # require_converted <SHA-256 of the v0.0.2 record>
+  local name checkpoint="$data/service/guard/checkpoint.json"
+  [[ ! -e "$data/service/migration-failed.json" ]] || fail "the conversion failed"
+  for name in installation-v4.json installation-v5.json; do
+    [[ "$(cat "$data/$name" 2>/dev/null)" == "$GUARD" ]] || fail "$name does not hold the guard"
+    [[ ",$(stat -f %Sf "$data/$name" 2>/dev/null)," == *,uchg,* ]] || fail "$name is not immutable"
+  done
+  pass "v0.0.2 can no longer load or save: both records hold the guard and are immutable"
+  plist_is "$checkpoint" source installation-v4.json || fail "the conversion did not come from the v0.0.2 record"
+  [[ "$(sha_of "$data/service/guard/originals/installation-v4.json")" == "$1" ]] ||
+    fail "the kept copy of the v0.0.2 record differs from the original"
+  pass "the conversion is committed and keeps a copy of the v0.0.2 record"
+}
+
 # --- Processes ---------------------------------------------------------------
 
 wait_for() { # wait_for <seconds> <what> <command...>
@@ -231,13 +301,17 @@ wait_for_service() { # wait_for_service [old pid]
 sha_of() { shasum -a 256 "$1" 2>/dev/null | awk '{ print $1 }'; }
 recorded_candidate() { cat "$marker/candidate" 2>/dev/null || true; }
 
+# The executables that verify_app expects. v0.0.2 had another one.
+helpers=(portico-service portico)
+
 verify_app() { # verify_app <app> <where>
-  local id
+  local id helper
   [[ -d "$1" && ! -L "$1" ]] || fail "there is no Portico.app $2"
   id=$(plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null) || id=""
   [[ "$id" == "$BUNDLE_ID" ]] || fail "the app $2 is not Portico"
-  [[ -x "$1/Contents/Helpers/portico-service" && -x "$1/Contents/Helpers/portico" ]] ||
-    fail "the app $2 lacks its service or command line client"
+  for helper in "${helpers[@]}"; do
+    [[ -x "$1/Contents/Helpers/$helper" ]] || fail "the app $2 lacks $helper"
+  done
   codesign --verify --deep --strict "$1" >/dev/null 2>&1 || fail "codesign rejects the app $2"
   spctl --assess --type execute "$1" >/dev/null 2>&1 || fail "Gatekeeper rejects the app $2"
 }
@@ -372,6 +446,58 @@ require_same_url() {
   now=$(url_hash)
   [[ "$now" == "$(cat "$marker/url")" ]] || fail "the Portal URL changed"
   pass "same Portal URL"
+}
+
+# --- What the tailnet sees ----------------------------------------------------
+
+observed() { [[ -n "${RELEASE_CHECK_OBSERVER:-}" ]]; }
+
+# A Portal that comes back while launchd holds a key may just have signed in
+# again. The value is never printed.
+require_no_sign_in_key() {
+  local key
+  key=$(launchctl getenv TS_AUTHKEY 2>/dev/null) || fail "launchd could not say whether it holds a sign-in key"
+  [[ -z "$key" ]] || fail "launchd still holds a sign-in key, so this could not tell a kept sign-in from a new one"
+}
+
+# Sets host and node to the one device that asked for the name $PORTAL.
+find_node() {
+  local status found
+  status=$("$RELEASE_CHECK_OBSERVER/tailscale" --socket "$RELEASE_CHECK_OBSERVER/tailscaled.sock" status --json 2>/dev/null) || return 1
+  found=$(jq -r --arg name "$PORTAL" '.Peer // {} | .[] | select(.HostName == $name) | "\(.ID) \(.DNSName)"' <<<"$status" 2>/dev/null) || return 1
+  [[ -n "$found" ]] || return 1
+  [[ "$found" != *$'\n'* ]] || fail "the tailnet has more than one device for $PORTAL, so it signed in again"
+  node=${found%% *}
+  host=${found#* }
+  host=${host%.}
+}
+
+tailnet_gets_page() {
+  local out
+  find_node || return 1
+  out=$(curl -q -sS --proxy "$OBSERVER_PROXY" -m 30 -w '\n%{http_code}' "https://$host/" 2>/dev/null) || return 1
+  [[ "$out" == "$PAGE"$'\n\n200' ]]
+}
+
+hash_of() { printf '%s' "$1" | shasum -a 256 | awk '{ print $1 }'; }
+
+# The first HTTPS request also waits for a certificate.
+record_node() {
+  wait_for 300 "the tailnet to get the test page from $PORTAL" tailnet_gets_page
+  hash_of "$node" >"$marker/node"
+  pass "the tailnet gets HTTPS 200 and the test page from $PORTAL"
+}
+
+require_same_node() {
+  [[ -f "$marker/node" ]] || fail "no node ID is recorded"
+  wait_for 180 "the tailnet to get the test page from $PORTAL" tailnet_gets_page
+  [[ "$(hash_of "$node")" == "$(cat "$marker/node")" ]] || fail "the node ID changed"
+  pass "same node ID, and the tailnet still gets HTTPS 200 and the test page"
+}
+
+require_same_identity() {
+  require_same_url
+  if observed; then require_same_node; else info "NOT CHECKED: the node ID and the HTTPS status, which need a tailnet observer"; fi
 }
 
 # --- Reachability from off the tailnet ---------------------------------------
@@ -544,9 +670,10 @@ cmd_turned_on() {
   wait_for_service
   wait_for 60 "portico to reach the service" cli_ready
   pass "turned on: the service runs from $apps/Portico.app"
-  if portal_exists "$PORTAL"; then
+  # Once portals has run, a missing Portal is a failure.
+  if [[ -f "$marker/url" ]] || portal_exists "$PORTAL"; then
     wait_for 120 "$PORTAL to be online" portal_online "$PORTAL"
-    require_same_url
+    require_same_identity
     require_stayed_stopped
     pass "$PORTAL is online and $STOPPED_PORTAL stayed stopped"
   fi
@@ -575,12 +702,16 @@ cmd_portals() { # <previous.dmg>
     portal_exists "$name" || portico create "$name" "$PORT" >/dev/null || fail "could not create Portal $name"
   done
   require_test_portal
-  info "approve each sign-in URL below in a browser; do not share the URLs"
+  observed || info "approve each sign-in URL below in a browser; do not share the URLs"
   for name in "$PORTAL" "$STOPPED_PORTAL"; do
     portal_online "$name" && continue
     read_portal "$name"
     if [[ "$(field portal.desiredState)" == stopped ]]; then
       portico start "$name" >/dev/null || fail "could not start Portal $name"
+    fi
+    if observed; then
+      wait_for 180 "$name to sign in with the key" portal_online "$name"
+      continue
     fi
     portico login "$name" --wait >/dev/null ||
       fail "Portal $name did not sign in (approve the device if your tailnet asks); run this again"
@@ -588,6 +719,7 @@ cmd_portals() { # <previous.dmg>
   portico stop "$STOPPED_PORTAL" --wait >/dev/null || fail "could not stop $STOPPED_PORTAL"
   read_portal "$PORTAL"
   url_hash >"$marker/url"
+  ! observed || record_node
   pass "$PORTAL is online and $STOPPED_PORTAL is stopped"
 }
 
@@ -625,16 +757,17 @@ cmd_update() { # <candidate.dmg>
   require_owned
   require_candidate "$1"
   require_local_page
+  require_no_sign_in_key
   local pid hash
   record_running_service
   portal_online "$PORTAL" || fail "$PORTAL is not online; run portals first"
-  require_same_url
+  require_same_identity
   read_portal "$STOPPED_PORTAL"
   [[ "$(field portal.desiredState)" == stopped ]] || fail "$STOPPED_PORTAL is not stopped; run portals first"
 
   replace_running_service "$1" "$pid" "$hash"
   wait_for 120 "$PORTAL to be online without signing in" portal_online "$PORTAL"
-  require_same_url
+  require_same_identity
   require_stayed_stopped
   pass "$PORTAL is online without signing in and $STOPPED_PORTAL stayed stopped"
 }
@@ -657,6 +790,7 @@ cmd_update_turned_off() { # <previous.dmg> <candidate.dmg>
   require_owned
   require_previous "$1"
   require_candidate "$2"
+  require_no_sign_in_key
   require_turned_off "before the update"
   mount_dmg "$1"
   install_mounted
@@ -669,6 +803,74 @@ cmd_update_turned_off() { # <previous.dmg> <candidate.dmg>
   sleep 10
   require_turned_off "after updating to the candidate"
   info "now click Turn On in Settings, then run: turned-on"
+}
+
+# Installs the published v0.0.2 on a clean runner. Nothing else here may open it.
+cmd_upgrade_install() { # <v0.0.2.dmg> <candidate.dmg>
+  require_hosted_runner
+  require_account
+  [[ ! -e "$marker" && ! -L "$marker" && ! -e "$upgrade_marker" && ! -L "$upgrade_marker" ]] ||
+    fail "refused: this script has already set this Mac up. $NOT_HERE"
+  require_dmg "$1"
+  require_dmg "$2"
+  [[ "$(sha_of "$1")" == "$old_sha256" ]] || fail "refused: the first DMG is not the published v0.0.2"
+  require_clean_mac
+  pass "no Portico on this Mac"
+  helpers=(portico-helper)
+  mount_dmg "$1"
+  marker=$upgrade_marker
+  mkdir -m 700 "$marker" 2>/dev/null || fail "could not create the marker directory"
+  sha_of "$2" >"$marker/candidate"
+  run_id >"$marker/run"
+  install_mounted
+  open_app
+  pass "verified, installed and opened the published v0.0.2"
+  info "now choose logging and add the Portal $PORTAL for port $PORT, then run: upgrade-record"
+}
+
+# v0.0.2 has no portico, so its Portal is seen only from the tailnet.
+cmd_upgrade_record() {
+  require_upgrade_mac
+  require_local_page
+  record_node
+  hash_of "https://$host/" >"$marker/url"
+  info "now take the sign-in key from launchd, then run: upgrade"
+}
+
+cmd_upgrade() { # <candidate.dmg>
+  require_upgrade_mac
+  require_candidate "$1"
+  require_local_page
+  require_no_sign_in_key
+  [[ -f "$marker/url" ]] || fail "run upgrade-record first"
+  app_running || fail "v0.0.2 is not running"
+  require_same_node
+
+  local before
+  quit_app
+  wait_for 30 "portico-helper to quit" no_process portico-helper
+  only_test_portal || fail "refused: the v0.0.2 data changed when Portico quit"
+  before=$(sha_of "$data/installation-v4.json")
+  mount_dmg "$1"
+  install_mounted
+  pass "replaced v0.0.2 with the candidate"
+
+  open_app
+  wait_for_service
+  wait_for 120 "the conversion to be committed" conversion_committed
+  require_converted "$before"
+  wait_for 60 "portico to reach the service" cli_ready
+  wait_for 120 "$PORTAL to be online without signing in" portal_online "$PORTAL"
+  require_same_identity
+  portal_public_is private off || fail "$PORTAL is not private"
+  pass "$PORTAL is online without signing in, and private"
+
+  quit_app
+  sleep 30
+  no_process Portico || fail "Portico is running again after it was quit"
+  service_running || fail "the service did not survive Portico quitting"
+  require_same_node
+  pass "$PORTAL stays up after Portico quit"
 }
 
 # Checks shared by every Public Access phase. public_phase makes any failure
@@ -849,6 +1051,11 @@ usage: release-check.sh <command>
   public-blocked | public-enable | public-restart | public-after-reboot
   public-stop-start | public-private
   login-item on|off                          before logging out, and again after
+
+only on a clean GitHub-hosted runner, with a tailnet observer:
+  upgrade-install <v0.0.2.dmg> <candidate.dmg>
+  upgrade-record                             after adding the Portal in v0.0.2
+  upgrade <candidate.dmg>                    converts the data for good
 EOF
 }
 
@@ -856,10 +1063,10 @@ main() {
   local name=${1:-} args
   [[ $# -gt 0 ]] && shift
   case "$name" in
-    register | portals | update | login-item) args=1 ;;
-    update-turned-off | update-without-portals) args=2 ;;
+    register | portals | update | login-item | upgrade) args=1 ;;
+    update-turned-off | update-without-portals | upgrade-install) args=2 ;;
     turned-off | turned-on | public-blocked | public-enable | public-restart | \
-      public-after-reboot | public-stop-start | public-private) args=0 ;;
+      public-after-reboot | public-stop-start | public-private | upgrade-record) args=0 ;;
     *)
       usage >&2
       exit 64
@@ -867,6 +1074,7 @@ main() {
   esac
   trap cleanup EXIT
   [[ $# -eq $args ]] || fail "wrong number of arguments for $name"
+  [[ "$SUFFIX" =~ ^(-[a-z0-9]+)*$ && ${#SUFFIX} -le 40 ]] || fail "RELEASE_CHECK_SUFFIX is not a valid end of a Portal name"
   info "release-check $name, macOS $(sw_vers -productVersion)"
   "cmd_${name//-/_}" "$@"
 }

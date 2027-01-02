@@ -1,8 +1,11 @@
 name: Release check
 
-# Runs what a hosted runner can of steps 1 and 3 of docs/release-checklist.md on
-# a signed, notarized build. It publishes nothing: no tag, no release, and the
+# Runs what a hosted runner can of steps 1, 3 and 6 of docs/release-checklist.md
+# on a signed, notarized build. It publishes nothing: no tag, no release, and the
 # build leaves its job only encrypted, because artifacts here are public.
+#
+# Portals join a throwaway tailnet. Logs are public too: nothing here may print
+# a credential, a tailnet name, a Portal URL, a node ID or an address.
 on:
   workflow_dispatch:
     inputs:
@@ -99,11 +102,16 @@ jobs:
           retention-days: 1
 
   check:
-    name: Steps 1 and 3 on ${{ matrix.macos }}
+    name: ${{ matrix.part }} on ${{ matrix.macos }}
     needs: build
+    # Holds TS_OAUTH_CLIENT_SECRET.
+    environment: release-check
     strategy:
       fail-fast: false
       matrix:
+        # Each needs a clean Mac.
+        part: [Steps 1 and 3, Step 6]
+        macos: [macOS 26, macOS 27]
         include:
           - macos: macOS 26
             runner: macos-26
@@ -111,7 +119,7 @@ jobs:
           - macos: macOS 27
             runner: xcode-27
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -153,7 +161,8 @@ jobs:
         shell: bash
         run: |
           cat >"$RUNNER_TEMP/ui.js" <<'JS'
-          // ui.js extra | app-menu | click <identifier> | has <identifier> | dump, in the running Portico.
+          // ui.js extra | app-menu | click <identifier> | type <identifier> <text> |
+          // has <identifier> | dump, in the running Portico.
           function attr(e, name) { try { return e.attributes.byName(name).value() } catch (_) { return null } }
           function walk(e, depth, visit) {
             if (attr(e, "AXRole") === "AXMenu") return null
@@ -166,8 +175,17 @@ jobs:
             }
             return null
           }
+          function find(app, id) {
+            for (let i = 0; i < 15; i++) {
+              const hit = walk(app, 0, e => attr(e, "AXIdentifier") === id)
+              if (hit && attr(hit, "AXEnabled")) return hit
+              delay(1)
+            }
+            throw new Error("no enabled element " + id)
+          }
           function run(argv) {
-            const app = Application("System Events").processes.byName("Portico")
+            const events = Application("System Events")
+            const app = events.processes.byName("Portico")
             if (argv[0] === "extra") {
               // The app may have only just started, and not be visible here yet.
               for (let i = 0; i < 15; i++) {
@@ -195,24 +213,36 @@ jobs:
             if (argv[0] === "dump") {
               const lines = []
               walk(app, 0, (e, depth) => {
-                lines.push("  ".repeat(depth) + ["AXRole", "AXSubrole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue"]
+                // Text only where it is fixed wording: the rest can hold the
+                // tailnet, a URL or an address, and the log is public.
+                const id = attr(e, "AXIdentifier") || ""
+                const safe = attr(e, "AXRole") === "AXButton" || (/(error|state|status)$/.test(id) && !/tailnet/.test(id))
+                lines.push("  ".repeat(depth) + ["AXRole", "AXSubrole", "AXIdentifier", "AXEnabled"]
+                  .concat(safe ? ["AXTitle", "AXDescription", "AXValue"] : [])
                   .map(name => attr(e, name)).filter(v => v !== null && v !== "").join(" | "))
                 return false
               })
               return lines.join("\n")
             }
-            for (let i = 0; i < 15; i++) {
-              const hit = walk(app, 0, e => attr(e, "AXIdentifier") === argv[1])
-              if (hit && attr(hit, "AXEnabled")) { hit.click(); return "clicked " + argv[1] }
+            const hit = find(app, argv[1])
+            if (argv[0] === "type") {
+              app.frontmost = true
+              hit.attributes.byName("AXFocused").value = true
               delay(1)
+              events.keystroke("a", { using: "command down" })
+              events.keystroke(argv[2])
+              delay(1)
+              if (attr(hit, "AXValue") !== argv[2]) throw new Error("the text did not reach " + argv[1])
+              return "typed into " + argv[1]
             }
-            throw new Error("no enabled element " + argv[1])
+            hit.click()
+            return "clicked " + argv[1]
           }
           JS
           cat >"$RUNNER_TEMP/ui" <<'SH'
           #!/bin/bash
-          # ui turn-off | turn-on | dump. Clicks as a person would; it never
-          # writes the setting that the click is supposed to write.
+          # ui turn-off | turn-on | add-old-portal <name> <port> | dump. Clicks as
+          # a person would; it never writes what the click is supposed to write.
           set -euo pipefail
           js() { osascript -l JavaScript "$(dirname "$0")/ui.js" "$@"; }
           open_settings() {
@@ -238,6 +268,14 @@ jobs:
               open_settings
               js click background-service-turn-on
               ;;
+            add-old-portal) # in a v0.0.2 that has just opened for the first time
+              js click overview-logging-disabled
+              js click overview-empty-add-portal
+              js click add-portal-next
+              js type portal-name-field "$2"
+              js type local-app-port-field "$3"
+              js click add-portal
+              ;;
             dump) js dump ;;
             *) exit 64 ;;
           esac
@@ -245,23 +283,171 @@ jobs:
           SH
           chmod +x "$RUNNER_TEMP/ui"
 
+      # Portal names are public in Certificate Transparency logs, and repeating
+      # one runs into certificate limits, so each job has its own.
+      - name: Write the tailnet tool
+        shell: bash
+        env:
+          JOB: ${{ strategy.job-index }}
+        run: |
+          echo "RELEASE_CHECK_SUFFIX=-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$JOB" >>"$GITHUB_ENV"
+          echo "RELEASE_CHECK_OBSERVER=$RUNNER_TEMP/observer" >>"$GITHUB_ENV"
+          cat >"$RUNNER_TEMP/tailnet" <<'SH'
+          #!/bin/bash
+          # tailnet join | drop-key | leave. Needs TS_OAUTH_CLIENT_SECRET. Secrets
+          # go to curl on stdin, and nothing it learns from Tailscale is printed.
+          set -euo pipefail
+          umask 077
+          dir=$RELEASE_CHECK_OBSERVER
+          tag=tag:release-check
+          mask() { if [[ -n "$1" ]]; then echo "::add-mask::$1"; fi; }
+          die() { echo "::error::$*"; exit 1; }
+          sign_in() {
+            [[ -n "${TS_OAUTH_CLIENT_SECRET:-}" ]] || die "the release-check environment has no TS_OAUTH_CLIENT_SECRET, so no Portal was checked"
+            # Tailscale ignores the client ID: the secret names its client.
+            token=$(printf 'client_id=release-check&client_secret=%s' "$TS_OAUTH_CLIENT_SECRET" |
+              curl -q -fsS -m 30 --retry 2 --data-binary @- https://api.tailscale.com/api/v2/oauth/token | jq -er .access_token) ||
+              die "Tailscale gave no access token"
+            mask "$token"
+          }
+          api() { # api <method> <path> [JSON]
+            printf 'header = "Authorization: Bearer %s"\n' "$token" |
+              curl -q -fsS -m 30 --retry 2 -K - -X "$1" ${3:+-H "Content-Type: application/json" -d "$3"} "https://api.tailscale.com/api/v2/$2"
+          }
+          drop_key() {
+            launchctl unsetenv TS_AUTHKEY
+            [[ -z "$(launchctl getenv TS_AUTHKEY)" ]] || die "launchd still holds the sign-in key"
+            [[ -f "$dir/key-id" ]] || return 0
+            api DELETE "tailnet/-/keys/$(cat "$dir/key-id")" >/dev/null || die "could not delete the sign-in key; it expires in an hour"
+            rm "$dir/key-id"
+          }
+          case "$1" in
+            join)
+              sign_in
+              mkdir "$dir"
+              # Without an interface, so that this Mac itself stays off the tailnet.
+              GOBIN="$dir" go install tailscale.com/cmd/tailscale@v1.102.0 tailscale.com/cmd/tailscaled@v1.102.0
+              nohup "$dir/tailscaled" --tun=userspace-networking --socks5-server=127.0.0.1:1055 \
+                --statedir="$dir/state" --socket="$dir/tailscaled.sock" --no-logs-no-support >/dev/null 2>&1 &
+              echo $! >"$dir/pid"
+              for _ in {1..30}; do [[ ! -S "$dir/tailscaled.sock" ]] || break; sleep 1; done
+              [[ -S "$dir/tailscaled.sock" ]] || die "tailscaled did not start"
+              body=$(jq -n --arg tag "$tag" --arg name "release-check$RELEASE_CHECK_SUFFIX" '{expirySeconds: 3600, description: $name,
+                capabilities: {devices: {create: {reusable: true, ephemeral: false, preauthorized: true, tags: [$tag]}}}}')
+              created=$(api POST tailnet/-/keys "$body") || die "could not create a sign-in key"
+              key=$(jq -er .key <<<"$created") || die "Tailscale returned no sign-in key"
+              mask "$key"
+              jq -er .id <<<"$created" >"$dir/key-id"
+              printf '%s' "$key" >"$dir/key"
+              "$dir/tailscale" --socket "$dir/tailscaled.sock" up --auth-key="file:$dir/key" \
+                --hostname="observer$RELEASE_CHECK_SUFFIX" --timeout=90s >/dev/null 2>&1 || die "the observer could not join the tailnet"
+              rm "$dir/key"
+              suffix=$("$dir/tailscale" --socket "$dir/tailscaled.sock" status --json | jq -er .MagicDNSSuffix) || die "the tailnet has no MagicDNS name"
+              mask "$suffix"
+              mask "${suffix%%.*}"
+              launchctl setenv TS_AUTHKEY "$key"
+              [[ "$(launchctl getenv TS_AUTHKEY)" == "$key" ]] || die "launchd did not take the sign-in key"
+              echo "the observer is on the tailnet, and Portico will get a sign-in key"
+              ;;
+            drop-key)
+              sign_in
+              drop_key
+              echo "the sign-in key is gone from launchd and Tailscale"
+              ;;
+            leave)
+              launchctl unsetenv TS_AUTHKEY
+              if [[ ! -d "$dir" ]]; then echo "never joined the tailnet"; exit 0; fi
+              if [[ -f "$dir/pid" ]]; then kill "$(cat "$dir/pid")" 2>/dev/null || true; fi
+              sign_in
+              ids=$(api GET tailnet/-/devices | jq -r --arg suffix "$RELEASE_CHECK_SUFFIX" --arg tag "$tag" \
+                '.devices[] | select((.hostname | endswith($suffix)) and ((.tags // []) | index($tag))) | .nodeId') ||
+                die "could not list devices; delete this run's devices in the Tailscale admin console"
+              failed=0 deleted=0
+              for id in $ids; do
+                if api DELETE "device/$id" >/dev/null 2>&1; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi
+              done
+              echo "deleted $deleted devices"
+              drop_key
+              ((failed == 0)) || die "could not delete $failed devices; delete them in the Tailscale admin console"
+              ;;
+            *) exit 64 ;;
+          esac
+          SH
+          chmod +x "$RUNNER_TEMP/tailnet"
+
       - name: Step 1, register and survive quit
+        if: matrix.part == 'Steps 1 and 3'
         run: Scripts/release-check.sh register "$RUNNER_TEMP/plain/candidate.dmg"
 
       - name: Step 1, Turn Off
+        if: matrix.part == 'Steps 1 and 3'
         run: |
           "$RUNNER_TEMP/ui" turn-off
           Scripts/release-check.sh turned-off
 
       - name: Step 1, Turn On
+        if: matrix.part == 'Steps 1 and 3'
         run: |
           "$RUNNER_TEMP/ui" turn-on
           Scripts/release-check.sh turned-on
 
       - name: Step 3, update a running service, without Portals
+        if: matrix.part == 'Steps 1 and 3'
         run: Scripts/release-check.sh update-without-portals "$RUNNER_TEMP/plain/previous.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
 
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.5'
+          cache: false
+
+      # Killed with the job.
+      - name: Start the Local App
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/page"
+          echo portico-release-check >"$RUNNER_TEMP/page/index.html"
+          nohup python3 -m http.server 8787 --bind 127.0.0.1 --directory "$RUNNER_TEMP/page" >/dev/null 2>&1 &
+          curl -q -fsS --retry 10 --retry-connrefused -o /dev/null http://127.0.0.1:8787/
+
+      # After the steps that need no tailnet, so that they still run without one.
+      - name: Join the tailnet
+        env:
+          TS_OAUTH_CLIENT_SECRET: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
+        run: '"$RUNNER_TEMP/tailnet" join'
+
+      - name: Step 3, create Portals with the previous build
+        if: matrix.part == 'Steps 1 and 3'
+        run: Scripts/release-check.sh portals "$RUNNER_TEMP/plain/previous.dmg"
+
+      - name: Step 6, download the published v0.0.2
+        if: matrix.part == 'Step 6'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.0.2 --repo chrisbanes/portico --pattern Portico-0.0.2.dmg --output "$RUNNER_TEMP/plain/v0.0.2.dmg"
+
+      - name: Step 6, install v0.0.2 and create a Portal
+        if: matrix.part == 'Step 6'
+        run: |
+          Scripts/release-check.sh upgrade-install "$RUNNER_TEMP/plain/v0.0.2.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
+          "$RUNNER_TEMP/ui" add-old-portal "release-check$RELEASE_CHECK_SUFFIX" 8787
+          Scripts/release-check.sh upgrade-record
+
+      # From here a Portal that comes back online has kept its sign-in.
+      - name: Take the sign-in key away
+        env:
+          TS_OAUTH_CLIENT_SECRET: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
+        run: '"$RUNNER_TEMP/tailnet" drop-key'
+
+      - name: Step 6, upgrade to the candidate
+        if: matrix.part == 'Step 6'
+        run: Scripts/release-check.sh upgrade "$RUNNER_TEMP/plain/candidate.dmg"
+
+      - name: Step 3, update a running service
+        if: matrix.part == 'Steps 1 and 3'
+        run: Scripts/release-check.sh update "$RUNNER_TEMP/plain/candidate.dmg"
+
       - name: Step 3, update while turned off
+        if: matrix.part == 'Steps 1 and 3'
         run: |
           "$RUNNER_TEMP/ui" turn-off
           Scripts/release-check.sh update-turned-off "$RUNNER_TEMP/plain/previous.dmg" "$RUNNER_TEMP/plain/candidate.dmg"
@@ -280,18 +466,31 @@ jobs:
             sudo /usr/bin/log show --last 10m --info --style compact --predicate \
               "process IN {'launchd', 'smd', 'backgroundtaskmanagementd', 'amfid', 'syspolicyd'} AND eventMessage CONTAINS 'dev.chrisbanes.Portico'" |
               tail -n 300
-          } 2>&1 | sed -e "s|$HOME|~|g" -e "s|$(hostname)|<host>|g"
+          } 2>&1 | sed -E -e "s|$HOME|~|g" -e "s|$(hostname)|<host>|g" \
+            -e 's/[A-Za-z0-9.-]+\.ts\.net/<tailnet>/g' -e 's/tskey-[A-Za-z0-9-]+/<key>/g' \
+            -e 's|login\.tailscale\.com[^ ]*|<sign-in URL>|g' -e 's/n[A-Za-z0-9]+CNTRL/<node>/g' \
+            -e 's/100\.[0-9]+\.[0-9]+\.[0-9]+/<address>/g' -e 's/fd7a:[0-9a-f:]+/<address>/g'
+
+      - name: Leave the tailnet
+        if: always()
+        env:
+          TS_OAUTH_CLIENT_SECRET: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
+        run: |
+          if [[ -x "$RUNNER_TEMP/tailnet" ]]; then "$RUNNER_TEMP/tailnet" leave; fi
 
       - name: Not checked here
         if: always()
         shell: bash
         run: |
           tee -a "$GITHUB_STEP_SUMMARY" <<'EOF'
-          Still manual, and not checked by this run (docs/release-checklist.md):
+          Still manual, and not checked by this run even if it is green (docs/release-checklist.md):
 
-          - MANUAL: step 3, `portals` and `update`: whether Portals, their sign-ins and their URLs survive an update. They need a person to sign in to Tailscale.
-          - MANUAL: step 3, `update-turned-off` and `turned-on` with Portals. This run has none.
+          - MANUAL: anything after a restart or a logout, which a runner cannot do: step 4's restart, step 5, and the last part of step 6.
+          - MANUAL: a person's sign-in in a browser. Portals here sign in with a key.
           - MANUAL: whether an ordinary Mac asks to approve the login item or blocks replacing the app. Runners have System Integrity Protection off and some privacy permissions already granted.
-          - MANUAL: steps 2, 4, 5 and 6.
+          - MANUAL: steps 2 and 4.
+          - MANUAL: step 6 on your own install. This run upgrades a new v0.0.2 with one Portal, not your data.
           - This DMG is discarded. Steps 4 to 6 use one you build in step 0, which has not been through this run.
+
+          In a red run, every step that failed or was skipped is also not checked.
           EOF
