@@ -32,15 +32,26 @@ try() { # <app> <method>
   echo "=== VoiceOver | $name | $how"
   open -g -n --env PORTICO_UI_TEST_SCENARIO=online --env "PORTICO_UI_TEST_ROOT=/private/tmp/PorticoUITests-$(uuidgen)" "$dir/$name.app" --args --ui-testing
   sleep 5; pid=$(pgrep -f "$name.app/Contents/MacOS")
-  echo "  move to status menu: $(vo 'tell vo cursor to move to status menu')"; sleep 2; phrase "status menu"
-  # SwiftUI names the probe's item after its star symbol.
-  for direction in none left right; do
-    for _ in {1..8}; do
-      text=$(cursor)
-      [[ "$text" == *Probe* || "$text" == *Favorite* || "$text" == *Portico* ]] && { found=1; break 2; }
-      [[ "$direction" == none ]] && break
-      vo "tell vo cursor to move $direction" >/dev/null; sleep 1; phrase "$direction"
+  for route in vo-m-m status-menu control-f8 mouse; do
+    case "$route" in
+      vo-m-m) limited osascript -e 'tell application "System Events"' -e 'key code 46 using {control down, option down}' -e 'delay 0.3' -e 'key code 46 using {control down, option down}' -e 'end tell' ;;
+      status-menu) vo 'tell vo cursor to move to status menu' ;;
+      control-f8) keys 100 "control down" ;;
+      mouse) "$dir/drive" "$pid" hover; keys 96 "control down, option down, command down" ;;
+    esac
+    sleep 2; phrase "$route"
+    for direction in none right left; do
+      for _ in {1..7}; do
+        text=$(cursor)
+        # SwiftUI names the probe's item after its star symbol.
+        [[ "$text" == *Probe* || "$text" == *Favorite* || "$text" == *Portico* ]] && { found=$route; break 3; }
+        [[ "$direction" == none ]] && break
+        [[ "$text" == "missing value" ]] && break 2
+        case "$direction" in right) keys 124 "control down, option down" ;; left) keys 123 "control down, option down" ;; esac
+        sleep 1; phrase "$direction"
+      done
     done
+    keys 53 "shift down" >/dev/null
   done
   echo "  focused the item: ${found:-no}; cursor bounds: $(vo 'get bounds of vo cursor')"
   "$dir/drive" "$pid" info | sed 's/^/  /' | grep item:

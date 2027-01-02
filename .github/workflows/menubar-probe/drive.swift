@@ -58,6 +58,8 @@ case "info":
     if let e = hit() { print("at its centre: \(describe(e))") }
 case "press": print("AXPress code \(AXUIElementPerformAction(extra(), "AXPress" as CFString).rawValue)")
 case "hit-press": if let e = hit() { print("AXPress on hit code \(AXUIElementPerformAction(e, "AXPress" as CFString).rawValue)") }
+case "hover":
+    let f = frame(extra()); post(.mouseMoved, CGPoint(x: f.midX, y: f.midY))
 case "mouse":
     let f = frame(extra()), c = CGPoint(x: f.midX, y: f.midY)
     post(.mouseMoved, c); post(.leftMouseDown, c); post(.leftMouseUp, c); print("clicked \(c)")
