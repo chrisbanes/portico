@@ -24,7 +24,8 @@ concurrency:
 jobs:
   build:
     name: Build the candidate and the previous build
-    if: ${{ github.ref == 'refs/heads/main' }}
+    # TEMPORARY, for probe runs: drop this commit before merging.
+    if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-check-upgrade' }}
     runs-on: macos-26
     timeout-minutes: 120
     outputs:
