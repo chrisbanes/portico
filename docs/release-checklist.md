@@ -75,9 +75,9 @@ A green run does **not** replace these steps on a spare Mac:
   moved VoiceOver to Portico Dev's item and activated it, and on macOS 27 a
   prompt to allow control of VoiceOver stayed unanswered. On macOS 27, press
   Command-F5 to turn on VoiceOver. Hold Control-Option and press M twice. Press
-  Control-Option-Left or Right Arrow until you reach Portico's item, which
-  VoiceOver may call "Open Left-Hand Door". Press Control-Option-Space.
-  **Record** whether the window opens. Press Command-F5 again to turn VoiceOver
+  Control-Option-Left or Right Arrow until you reach the item that VoiceOver calls
+  "Portico". Press Control-Option-Space.
+  **Record** the name VoiceOver read and whether the window opens. Press Command-F5 again to turn VoiceOver
   off.
 - **Look for `NOT CHECKED` and `MANUAL` in the log.** The script and the workflow
   print them for what they left out.
