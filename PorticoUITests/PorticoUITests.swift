@@ -19,6 +19,10 @@ final class PorticoUITests: XCTestCase {
 
         app = launch(scenario: "service-unavailable")
         XCTAssertFalse(app.descendants(matching: .any)["management-overview"].waitForExistence(timeout: 2))
+        // VoiceOver reads this title; without one it is the icon's symbol name.
+        let statusItem = app.statusItems.firstMatch
+        XCTAssertTrue(statusItem.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(statusItem.title, "Portico Dev")
         openMenuBarExtra(app)
         let attention = app.buttons["compact-attention"]
         XCTAssertTrue(attention.waitForExistence(timeout: 5), app.debugDescription)

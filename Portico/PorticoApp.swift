@@ -62,6 +62,8 @@ private struct MenuBarLabel: View {
 
     var body: some View {
         Label(appName, systemImage: "door.left.hand.open")
+            // Without this the status item is named after the symbol, not the Label's title.
+            .accessibilityLabel(appName)
             .onChange(of: managementRouting.presentsWindow, initial: true) { _, presentsWindow in
                 guard presentsWindow else { return }
                 managementRouting.presentsWindow = false
