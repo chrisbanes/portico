@@ -2,7 +2,8 @@
 
 # Runs the unattended steps of docs/release-checklist.md on a disposable Mac.
 #
-# Copy this one file to that Mac: it needs no repository, Homebrew or jq.
+# Copy this one file to that Mac: it needs no repository or Homebrew. Only a
+# tailnet observer and the upgrade commands need jq, which the runners have.
 # Opening a candidate where v0.0.2 data exists converts that data for good, so
 # every command refuses unless this script set the Mac up itself. Nothing
 # bypasses those checks. There is deliberately no command for upgrading a real
@@ -191,15 +192,24 @@ only_test_portal() {
     [[ ! -e "$data/$name" && ! -L "$data/$name" ]] || return 1
   done
   identities=("$data"/tsnet/*)
-  [[ ${#identities[@]} -eq 1 && -d "${identities[0]}" ]] || return 1
+  [[ ${#identities[@]} -eq 1 && -d "${identities[0]}" && ! -L "${identities[0]}" ]] || return 1
   jq -e --arg name "$PORTAL" --argjson port "$PORT" '
     .version == 4 and .alerts == [] and (.portals | length) == 1 and (.portals[0] |
       .name == $name and .destination == {kind: "localApp", port: $port} and
       .desiredState == "enabled" and .lifecycle == "active")' "$record" >/dev/null 2>&1
 }
 
-# Required before upgrading. Points marker at the upgrade's own directory, so
-# that no other command takes this Mac for one that register set up.
+# v0.0.2 writes it some time after the Portal is added.
+identity_exists() { compgen -G "$data/tsnet/*" >/dev/null; }
+
+require_only_test_portal() {
+  only_test_portal ||
+    fail "refused: the data here is not v0.0.2 data with only this run's test Portal. $NOT_HERE"
+}
+
+# Required before upgrading, with require_only_test_portal. Points marker at the
+# upgrade's own directory, so that no other command takes this Mac for one that
+# register set up.
 require_upgrade_mac() {
   require_hosted_runner
   require_account
@@ -207,8 +217,6 @@ require_upgrade_mac() {
   marker=$upgrade_marker
   [[ -d "$marker" && ! -L "$marker" && -O "$marker" && "$(cat "$marker/run" 2>/dev/null)" == "$(run_id)" ]] ||
     fail "refused: upgrade-install has not set this Mac up in this run. $NOT_HERE"
-  only_test_portal ||
-    fail "refused: the data here is not v0.0.2 data with only this run's test Portal. $NOT_HERE"
 }
 
 conversion_committed() { plist_is "$data/service/manifest.json" phase committed; }
@@ -433,18 +441,27 @@ require_test_portal() {
     fail "refused: Portal $PORTAL does not point at 127.0.0.1:$PORT"
 }
 
+hash_of() { printf '%s' "$1" | shasum -a 256 | awk '{ print $1 }'; }
+
+# The file that holds the hash of a Portal's url or node.
+saved() { # saved <url|node> <Portal>
+  if [[ "$2" == "$STOPPED_PORTAL" ]]; then echo "$marker/$1-stopped"; else echo "$marker/$1"; fi
+}
+
 url_hash() {
   local url
   url=$(field portal.connection.portalURL)
   [[ -n "$url" ]] || fail "the Portal has no URL"
-  printf '%s' "$url" | shasum -a 256 | awk '{ print $1 }'
+  hash_of "$url"
 }
 
-require_same_url() {
-  local now
-  [[ -f "$marker/url" ]] || fail "no Portal URL is recorded; run portals first"
+# Of the Portal in doc, which is $PORTAL unless named.
+require_same_url() { # require_same_url [Portal]
+  local now file
+  file=$(saved url "${1:-$PORTAL}")
+  [[ -f "$file" ]] || fail "no Portal URL is recorded; run portals first"
   now=$(url_hash)
-  [[ "$now" == "$(cat "$marker/url")" ]] || fail "the Portal URL changed"
+  [[ "$now" == "$(cat "$file")" ]] || fail "the Portal URL changed"
   pass "same Portal URL"
 }
 
@@ -460,44 +477,44 @@ require_no_sign_in_key() {
   [[ -z "$key" ]] || fail "launchd still holds a sign-in key, so this could not tell a kept sign-in from a new one"
 }
 
-# Sets host and node to the one device that asked for the name $PORTAL.
-find_node() {
+# Sets host and node to the one device that asked for the Portal's name.
+find_node() { # find_node <Portal>
   local status found
   status=$("$RELEASE_CHECK_OBSERVER/tailscale" --socket "$RELEASE_CHECK_OBSERVER/tailscaled.sock" status --json 2>/dev/null) || return 1
-  found=$(jq -r --arg name "$PORTAL" '.Peer // {} | .[] | select(.HostName == $name) | "\(.ID) \(.DNSName)"' <<<"$status" 2>/dev/null) || return 1
+  found=$(jq -r --arg name "$1" '.Peer // {} | .[] | select(.HostName == $name) | "\(.ID) \(.DNSName)"' <<<"$status" 2>/dev/null) || return 1
   [[ -n "$found" ]] || return 1
-  [[ "$found" != *$'\n'* ]] || fail "the tailnet has more than one device for $PORTAL, so it signed in again"
+  [[ "$found" != *$'\n'* ]] || fail "the tailnet has more than one device for $1, so it signed in again"
   node=${found%% *}
   host=${found#* }
   host=${host%.}
 }
 
-tailnet_gets_page() {
+tailnet_gets_page() { # tailnet_gets_page <Portal>
   local out
-  find_node || return 1
+  find_node "$1" || return 1
   out=$(curl -q -sS --proxy "$OBSERVER_PROXY" -m 30 -w '\n%{http_code}' "https://$host/" 2>/dev/null) || return 1
   [[ "$out" == "$PAGE"$'\n\n200' ]]
 }
 
-hash_of() { printf '%s' "$1" | shasum -a 256 | awk '{ print $1 }'; }
-
 # The first HTTPS request also waits for a certificate.
-record_node() {
-  wait_for 300 "the tailnet to get the test page from $PORTAL" tailnet_gets_page
-  hash_of "$node" >"$marker/node"
-  pass "the tailnet gets HTTPS 200 and the test page from $PORTAL"
+record_node() { # record_node <Portal>
+  wait_for 300 "the tailnet to get the test page from $1" tailnet_gets_page "$1"
+  hash_of "$node" >"$(saved node "$1")"
+  pass "the tailnet gets HTTPS 200 and the test page from $1"
 }
 
-require_same_node() {
-  [[ -f "$marker/node" ]] || fail "no node ID is recorded"
-  wait_for 180 "the tailnet to get the test page from $PORTAL" tailnet_gets_page
-  [[ "$(hash_of "$node")" == "$(cat "$marker/node")" ]] || fail "the node ID changed"
+require_same_node() { # require_same_node [Portal]
+  local name=${1:-$PORTAL} file
+  file=$(saved node "$name")
+  [[ -f "$file" ]] || fail "no node ID is recorded"
+  wait_for 180 "the tailnet to get the test page from $name" tailnet_gets_page "$name"
+  [[ "$(hash_of "$node")" == "$(cat "$file")" ]] || fail "the node ID changed"
   pass "same node ID, and the tailnet still gets HTTPS 200 and the test page"
 }
 
-require_same_identity() {
-  require_same_url
-  if observed; then require_same_node; else info "NOT CHECKED: the node ID and the HTTPS status, which need a tailnet observer"; fi
+require_same_identity() { # require_same_identity [Portal]
+  require_same_url "$@"
+  if observed; then require_same_node "$@"; else info "NOT CHECKED: the node ID and the HTTPS status, which need a tailnet observer"; fi
 }
 
 # --- Reachability from off the tailnet ---------------------------------------
@@ -672,10 +689,17 @@ cmd_turned_on() {
   pass "turned on: the service runs from $apps/Portico.app"
   # Once portals has run, a missing Portal is a failure.
   if [[ -f "$marker/url" ]] || portal_exists "$PORTAL"; then
+    require_no_sign_in_key
     wait_for 120 "$PORTAL to be online" portal_online "$PORTAL"
     require_same_identity
     require_stayed_stopped
     pass "$PORTAL is online and $STOPPED_PORTAL stayed stopped"
+    # After every update, so that this covers them all.
+    portico start "$STOPPED_PORTAL" >/dev/null || fail "could not start $STOPPED_PORTAL"
+    wait_for 120 "$STOPPED_PORTAL to be online without signing in" portal_online "$STOPPED_PORTAL"
+    require_same_identity "$STOPPED_PORTAL"
+    portico stop "$STOPPED_PORTAL" --wait >/dev/null || fail "could not stop $STOPPED_PORTAL again"
+    pass "$STOPPED_PORTAL came online without signing in, and is stopped again"
   fi
 }
 
@@ -716,10 +740,12 @@ cmd_portals() { # <previous.dmg>
     portico login "$name" --wait >/dev/null ||
       fail "Portal $name did not sign in (approve the device if your tailnet asks); run this again"
   done
+  for name in "$PORTAL" "$STOPPED_PORTAL"; do
+    read_portal "$name"
+    url_hash >"$(saved url "$name")"
+    ! observed || record_node "$name"
+  done
   portico stop "$STOPPED_PORTAL" --wait >/dev/null || fail "could not stop $STOPPED_PORTAL"
-  read_portal "$PORTAL"
-  url_hash >"$marker/url"
-  ! observed || record_node
   pass "$PORTAL is online and $STOPPED_PORTAL is stopped"
 }
 
@@ -831,18 +857,22 @@ cmd_upgrade_install() { # <v0.0.2.dmg> <candidate.dmg>
 # v0.0.2 has no portico, so its Portal is seen only from the tailnet.
 cmd_upgrade_record() {
   require_upgrade_mac
+  wait_for 120 "v0.0.2 to write the Portal's identity" identity_exists
+  require_only_test_portal
   require_local_page
-  record_node
+  record_node "$PORTAL"
   hash_of "https://$host/" >"$marker/url"
+  hash_of "${host%%.*}" >"$marker/name"
   info "now take the sign-in key from launchd, then run: upgrade"
 }
 
 cmd_upgrade() { # <candidate.dmg>
   require_upgrade_mac
+  require_only_test_portal
   require_candidate "$1"
   require_local_page
   require_no_sign_in_key
-  [[ -f "$marker/url" ]] || fail "run upgrade-record first"
+  [[ -f "$marker/url" && -f "$marker/name" ]] || fail "run upgrade-record first"
   app_running || fail "v0.0.2 is not running"
   require_same_node
 
@@ -861,6 +891,8 @@ cmd_upgrade() { # <candidate.dmg>
   require_converted "$before"
   wait_for 60 "portico to reach the service" cli_ready
   wait_for 120 "$PORTAL to be online without signing in" portal_online "$PORTAL"
+  [[ "$(hash_of "$(field portal.connection.assignedName)")" == "$(cat "$marker/name")" ]] || fail "the Assigned Name changed"
+  pass "same Assigned Name"
   require_same_identity
   portal_public_is private off || fail "$PORTAL is not private"
   pass "$PORTAL is online without signing in, and private"

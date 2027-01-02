@@ -47,6 +47,7 @@ sw_vers() { echo 27.0; }
 # At least 20 fake seconds, so that a timeout takes few polls.
 sleep() {
   put clock $(($(value clock) + ($1 < 20 ? 20 : $1)))
+  ! has late_tsnet || command mv "$W/late_tsnet" "$W/real/Library/Application Support/Portico/tsnet"
   ! has late_identity || command mv "$W/late_identity" "$W/pref/BackgroundServiceRegisteredIdentity"
 }
 # As lsof does on macOS, a running process follows its file when that is moved.
@@ -217,8 +218,9 @@ portico() {
       has "$p" || return 3
       printf '{"portal":{"desiredState":"%s","publicAccess":"%s","destination":{"kind":"localApp","port":%s},' \
         "$(value "$p/desired")" "$(value "$p/public")" "$(value "$p/port")"
-      printf '"connection":{"state":"%s","publicAccessStatus":"%s","freshness":"current","portalURL":"%s"}}}\n' \
-        "$(value "$p/state")" "$(value "$p/status")" "$(value portal_url)"
+      printf '"connection":{"state":"%s","publicAccessStatus":"%s","freshness":"current","assignedName":"%s","portalURL":"%s"}}}\n' \
+        "$(value "$p/state")" "$(value "$p/status")" "$(value "$p/assigned" || echo "$name")" \
+        "$(value "$p/url" || value portal_url)"
       ;;
     create)
       make_portal "$name" enabled authenticating private off
@@ -230,7 +232,7 @@ portico() {
       ;;
     start)
       portal "$name" desired enabled
-      portal "$name" state online
+      portal "$name" state "$(value start_state)"
       [[ "$(value "$p/public")" != public ]] || portal "$name" status enabled
       ;;
     stop)
@@ -303,6 +305,8 @@ fresh() {
   : >"$W/log"
   put flags uchg
   put tailnet_code 200
+  put start_state online
+  put stopped_node nodeStopped
   put real_home "$W/real"
   put uid 501
   put clock 1000
@@ -336,11 +340,13 @@ with_portals() {
   owned
   make_portal release-check enabled online private off
   make_portal release-stopped stopped stopped private off
-  printf '%s' "$(value portal_url)" | shasum -a 256 | awk '{ print $1 }' \
-    >"$W/real/Library/Application Support/portico-release-check/url"
+  local recorded="$W/real/Library/Application Support/portico-release-check/url"
+  hash_of "$(value portal_url)" >"$recorded"
+  cp "$recorded" "$recorded-stopped"
 }
 
-# A signed-in tailnet client that sees these devices, all named release-check.
+# A signed-in tailnet client that sees these devices, all named release-check,
+# and the one for release-stopped.
 observer() { # observer <node ID...>
   local id peers=""
   export RELEASE_CHECK_OBSERVER="$W/observer"
@@ -348,6 +354,8 @@ observer() { # observer <node ID...>
   for id in "$@"; do
     peers="$peers\"nodekey:$id\":{\"ID\":\"$id\",\"HostName\":\"release-check\",\"DNSName\":\"release-check.example.ts.net.\"},"
   done
+  id=$(value stopped_node)
+  peers="$peers\"nodekey:$id\":{\"ID\":\"$id\",\"HostName\":\"release-stopped\",\"DNSName\":\"release-stopped.example.ts.net.\"},"
   echo "{\"Peer\":{$peers\"nodekey:x\":{\"ID\":\"nodeOther\",\"HostName\":\"other\",\"DNSName\":\"other.example.ts.net.\"}}}" >"$W/observer/status"
   # shellcheck disable=SC2016 # the written script expands them
   printf '#!/bin/sh\n[ "$1" = --socket ] && [ "$3 $4" = "status --json" ] && cat "%s/observer/status"\n' "$W" >"$W/observer/tailscale"
@@ -409,7 +417,7 @@ wrong() {
 # Nothing private may be printed, apart from the sign-in URL. The fake
 # /Applications stands in for the real one.
 check_output() {
-  sed "s|$apps|/Applications|g" "$W/out" | grep -E "ts\.net|$root|203\.0\.113|100\.64\.|/Users/|tskey-|node(One|Two|Other)" >/dev/null &&
+  sed "s|$apps|/Applications|g" "$W/out" | grep -E "ts\.net|$root|203\.0\.113|100\.64\.|/Users/|tskey-|node(One|Two|Other|Stopped|New)" >/dev/null &&
     wrong "printed something private"
   has ../unstubbed && wrong "$(cat "$root/unstubbed")"
 }
@@ -762,6 +770,25 @@ rm "$W/getenv_broken"
 ok "update with an observer" update "$W/candidate.dmg"
 says "same node ID"
 put pref/BackgroundServiceTurnedOff 0
+put launchd_key tskey-auth-fake
+no "turned on while launchd holds the key" "still holds a sign-in key" turned-on
+rm "$W/launchd_key"
+ok "turned on with an observer" turned-on
+says "release-stopped came online without signing in"
+[[ "$(value p/release-stopped/desired)" == stopped ]] || wrong "release-stopped was left running"
+put start_state authenticating
+no "the stopped Portal lost its sign-in" "release-stopped to be online without signing in" turned-on
+portico stop release-stopped
+put start_state online
+ok "portals again" portals "$W/previous.dmg"
+portal release-stopped url https://release-stopped-1.example.ts.net
+no "the stopped Portal has another URL" "URL changed" turned-on
+portico stop release-stopped
+rm "$W/p/release-stopped/url"
+put stopped_node nodeNew
+observer nodeOne
+no "the stopped Portal has another node" "node ID changed" turned-on
+portico stop release-stopped
 rm -rf "$W/p/release-check"
 no "a Portal is gone after Turn On" "timed out" turned-on
 observed_portals
@@ -971,7 +998,8 @@ runner
 ok "upgrade-install" upgrade-install "$W/old.dmg" "$W/candidate.dmg"
 [[ -e "$app/Contents/Helpers/portico-helper" ]] || wrong "v0.0.2 is not installed"
 old_data
-ok "upgrade-record" upgrade-record
+command mv "$(data)/tsnet" "$W/late_tsnet"
+ok "upgrade-record, identity written late" upgrade-record
 put launchd_key tskey-auth-fake
 : >"$W/log"
 no "upgrade while launchd holds the key" "still holds a sign-in key" upgrade "$W/candidate.dmg"
@@ -1059,6 +1087,10 @@ old_portico
 mkdir "$(data)/tsnet/id-two"
 refused_upgrade "a second identity" "only this run's test Portal"
 old_portico
+command mv "$(data)/tsnet/id-one" "$W/linked"
+ln -s "$W/linked" "$(data)/tsnet/id-one"
+refused_upgrade "a linked identity" "only this run's test Portal"
+old_portico
 mkdir "$(data)/service"
 refused_upgrade "service data" "only this run's test Portal"
 old_portico
@@ -1070,7 +1102,10 @@ ln -s "$W/linked" "$(data)"
 refused_upgrade "data link" "only this run's test Portal"
 old_portico
 rm -rf "$(data)"
-refused_upgrade "no data" "only this run's test Portal"
+no "upgrade: no data" "only this run's test Portal" upgrade "$W/candidate.dmg"
+untouched
+no "upgrade-record: no data" "to write the Portal's identity" upgrade-record
+untouched
 
 old_portico
 no "upgrade to another DMG" "not the candidate DMG" upgrade "$W/previous.dmg"
@@ -1100,6 +1135,8 @@ bad_upgrade() { # bad_upgrade <scenario> <message> <what goes wrong, in convert_
   bad_upgrade "another source" "did not come from" 'echo "{\"source\":\"\"}" >"$service/guard/checkpoint.json"'
   bad_upgrade "signed out" "without signing in" 'portal release-check state authenticating'
   bad_upgrade "another URL" "URL changed" 'put portal_url https://release-check-1.example.ts.net/'
+  bad_upgrade "another Assigned Name" "Assigned Name changed" 'portal release-check assigned release-check-1'
+  bad_upgrade "no Assigned Name" "Assigned Name changed" 'portal release-check assigned ""'
   bad_upgrade "another node" "node ID changed" 'observer nodeTwo'
   bad_upgrade "a second node" "more than one device" 'observer nodeOne nodeTwo'
   bad_upgrade "HTTPS fails" "timed out" 'put tailnet_code 502'

@@ -42,8 +42,8 @@ builds pass between its jobs only encrypted, and are deleted after a day.
 | Part | On the runner | Still manual |
 | --- | --- | --- |
 | Step 1 | all three commands, with real clicks on **Turn Off** and **Turn On** | whether an ordinary Mac asks for approval in Login Items |
-| Step 3, updating a running service | `update-without-portals`, then `portals` and `update`: the service is replaced, and the Portal keeps its node ID, URL and sign-in and answers HTTPS | a person's sign-in in a browser |
-| Step 3, updating while turned off | `update-turned-off`, **Turn On** and `turned-on`, with the same Portals | the same |
+| Step 3, updating a running service | `update-without-portals`, then `portals` and `update`: the service is replaced, and the running Portal keeps its node ID, URL and sign-in and answers HTTPS | a person's sign-in in a browser |
+| Step 3, updating while turned off | `update-turned-off`, **Turn On** and `turned-on`, with the same Portals. Then the stopped Portal is started, and kept its node ID, URL and sign-in across both updates | the same |
 | Step 6, the upgrade | the published v0.0.2 is installed, a Portal is added by clicking, and the candidate replaces it: the results in item 8, and that the Portal stays up after Portico quits | your own install and data, Homebrew, Launch at Login, and everything after a logout |
 | Steps 2, 4 and 5 | nothing | all of it |
 
@@ -51,15 +51,25 @@ On the runner, Portals join a throwaway tailnet with a key instead of a person's
 sign-in. The key is taken from macOS and deleted **before** each update and
 upgrade, so a Portal that comes back online kept its sign-in. A second tailnet
 client on the same runner, with no network interface, compares the node ID and
-asks for the page. `release-stopped` is only checked to stay stopped: its node ID
-is not compared, and it is not started again.
+asks for the page. The key is an exception for this test only: Portico itself
+still does not accept auth keys
+([ADR 0003](adr/0003-use-browser-authentication-and-manual-cleanup.md)).
 
-The tailnet needs MagicDNS, HTTPS certificates and the tag `tag:release-check`.
-An OAuth client with write access to auth keys and devices for that tag is the
-secret `TS_OAUTH_CLIENT_SECRET` in the `release-check` environment. Without it
-the run fails. Each job deletes its devices at the end. If that step fails or the
-job is killed, delete the devices named after the run ID in the Tailscale admin
-console.
+The tailnet must be a throwaway one that holds nothing else, because the run's
+credential can delete devices. It needs MagicDNS, HTTPS certificates and the tag
+`tag:release-check`. Create an OAuth client with that tag and write access to
+auth keys and devices.
+
+Its secret is `TS_OAUTH_CLIENT_SECRET` in the `release-check` environment.
+**Before** you save it, open **Settings** > **Environments** > **release-check**,
+set **Deployment branches and tags** to **Selected branches and tags**, and allow
+only `main`. Without that, anyone who can push a branch can change the workflow
+there and read the secret. To try a workflow change from another branch, allow
+that branch too, and remove it again afterwards.
+
+Without the secret the run fails. Each job deletes its key and its devices at the
+end. If that step fails or the job is killed, delete the devices named after the
+run ID in the Tailscale admin console. The key expires after an hour.
 
 A green run does **not** replace these steps on a spare Mac:
 
@@ -294,6 +304,9 @@ run the first command, click **Turn On**, and run the second:
 bash release-check.sh update-turned-off previous.dmg candidate.dmg
 bash release-check.sh turned-on
 ```
+
+`turned-on` also starts `release-stopped`, checks that it kept its URL without a
+sign-in, and stops it again.
 
 **Record** whether macOS asked for approval again (**Unverified**).
 

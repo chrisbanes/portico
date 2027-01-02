@@ -317,14 +317,15 @@ jobs:
           drop_key() {
             launchctl unsetenv TS_AUTHKEY
             [[ -z "$(launchctl getenv TS_AUTHKEY)" ]] || die "launchd still holds the sign-in key"
-            [[ -f "$dir/key-id" ]] || return 0
-            api DELETE "tailnet/-/keys/$(cat "$dir/key-id")" >/dev/null || die "could not delete the sign-in key; it expires in an hour"
+            [[ -s "$dir/key-id" ]] || return 0
+            api DELETE "tailnet/-/keys/$(cat "$dir/key-id")" >/dev/null 2>&1 || die "could not delete the sign-in key; it expires in an hour"
             rm "$dir/key-id"
           }
           case "$1" in
             join)
               sign_in
               mkdir "$dir"
+              trap 'rm -f "$dir/key"' EXIT
               # Without an interface, so that this Mac itself stays off the tailnet.
               GOBIN="$dir" go install tailscale.com/cmd/tailscale@v1.102.0 tailscale.com/cmd/tailscaled@v1.102.0
               nohup "$dir/tailscaled" --tun=userspace-networking --socks5-server=127.0.0.1:1055 \
@@ -337,12 +338,14 @@ jobs:
               created=$(api POST tailnet/-/keys "$body") || die "could not create a sign-in key"
               key=$(jq -er .key <<<"$created") || die "Tailscale returned no sign-in key"
               mask "$key"
-              jq -er .id <<<"$created" >"$dir/key-id"
+              key_id=$(jq -er .id <<<"$created") || die "Tailscale returned no key ID, so the sign-in key cannot be deleted; it expires in an hour"
+              printf '%s' "$key_id" >"$dir/key-id"
               printf '%s' "$key" >"$dir/key"
               "$dir/tailscale" --socket "$dir/tailscaled.sock" up --auth-key="file:$dir/key" \
                 --hostname="observer$RELEASE_CHECK_SUFFIX" --timeout=90s >/dev/null 2>&1 || die "the observer could not join the tailnet"
-              rm "$dir/key"
-              suffix=$("$dir/tailscale" --socket "$dir/tailscaled.sock" status --json | jq -er .MagicDNSSuffix) || die "the tailnet has no MagicDNS name"
+              status=$("$dir/tailscale" --socket "$dir/tailscaled.sock" status --json 2>/dev/null) || die "the observer has no status"
+              mask "$(jq -r '.CurrentTailnet.Name // empty' <<<"$status")"
+              suffix=$(jq -er '.MagicDNSSuffix | select(. != "")' <<<"$status") || die "the tailnet has no MagicDNS name"
               mask "$suffix"
               mask "${suffix%%.*}"
               launchctl setenv TS_AUTHKEY "$key"
@@ -357,8 +360,12 @@ jobs:
             leave)
               launchctl unsetenv TS_AUTHKEY
               if [[ ! -d "$dir" ]]; then echo "never joined the tailnet"; exit 0; fi
+              rm -f "$dir/key"
               if [[ -f "$dir/pid" ]]; then kill "$(cat "$dir/pid")" 2>/dev/null || true; fi
               sign_in
+              # First, and in a subshell: neither clean-up may stop the other.
+              failed_key=0
+              (drop_key) || failed_key=1
               ids=$(api GET tailnet/-/devices | jq -r --arg suffix "$RELEASE_CHECK_SUFFIX" --arg tag "$tag" \
                 '.devices[] | select((.hostname | endswith($suffix)) and ((.tags // []) | index($tag))) | .nodeId') ||
                 die "could not list devices; delete this run's devices in the Tailscale admin console"
@@ -367,8 +374,8 @@ jobs:
                 if api DELETE "device/$id" >/dev/null 2>&1; then deleted=$((deleted + 1)); else failed=$((failed + 1)); fi
               done
               echo "deleted $deleted devices"
-              drop_key
               ((failed == 0)) || die "could not delete $failed devices; delete them in the Tailscale admin console"
+              ((failed_key == 0)) || exit 1
               ;;
             *) exit 64 ;;
           esac
