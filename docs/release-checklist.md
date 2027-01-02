@@ -54,10 +54,31 @@ A green run does **not** replace these steps on a spare Mac:
 - **It is not your candidate.** The workflow throws its DMGs away. Steps 4 to 6
   use the one you build in step 0, from the same commit if you choose, but with
   another signature.
-- **It does not check the menu bar item on macOS 27.** An accessibility click
-  on it opened its menu on macOS 26 but not on macOS 27, for a reason we do not
-  know. The workflow then opens Settings from the app menu and says so. Open it
-  from the menu bar item yourself.
+- **It does not check the menu bar item on macOS 27.** On macOS 27.0.1, an
+  accessibility click did not open it on the signed build
+  ([run 53135475797](https://github.com/chrisbanes/portico/actions/runs/53135475797)).
+  This is macOS, not the runner, System Events or Portico. In
+  [run 53218800855](https://github.com/chrisbanes/portico/actions/runs/53218800855),
+  an accessibility press on the debug **Portico Dev** app's item reported success
+  and opened nothing. A minimal SwiftUI `MenuBarExtra` with the window style, and
+  a plain `NSStatusItem` with an `expandedInterfaceDelegate`, failed in the same
+  way, while items with a menu or a button action opened. A synthetic mouse click
+  opened Portico Dev's. The workflow then opens Settings from the app menu and
+  says so. Open it from the menu bar item yourself.
+- **It does not check VoiceOver on the menu bar item.** With VoiceOver on, on
+  macOS 27.0.1, Control-F8 opened the window of Portico Dev, the first item
+  there, and VoiceOver read it (runs
+  [53226786482](https://github.com/chrisbanes/portico/actions/runs/53226786482)
+  and
+  [53231026891](https://github.com/chrisbanes/portico/actions/runs/53231026891)).
+  Whether VoiceOver's own keys open it is not known: the automation never both
+  moved VoiceOver to Portico Dev's item and activated it, and on macOS 27 a
+  prompt to allow control of VoiceOver stayed unanswered. On macOS 27, press
+  Command-F5 to turn on VoiceOver. Hold Control-Option and press M twice. Press
+  Control-Option-Left or Right Arrow until you reach Portico's item, which
+  VoiceOver may call "Open Left-Hand Door". Press Control-Option-Space.
+  **Record** whether the window opens. Press Command-F5 again to turn VoiceOver
+  off.
 - **Look for `NOT CHECKED` and `MANUAL` in the log.** The script and the workflow
   print them for what they left out.
 
