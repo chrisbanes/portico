@@ -61,7 +61,8 @@ private struct MenuBarLabel: View {
     let windowActivation: AppWindowActivation
 
     var body: some View {
-        Label(appName, systemImage: "door.left.hand.open")
+        // The status item takes its accessibility title from the image, not from SwiftUI modifiers.
+        Image(nsImage: NSImage(systemSymbolName: "door.left.hand.open", accessibilityDescription: appName)!)
             .onChange(of: managementRouting.presentsWindow, initial: true) { _, presentsWindow in
                 guard presentsWindow else { return }
                 managementRouting.presentsWindow = false
