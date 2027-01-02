@@ -32,12 +32,12 @@ try() { # <app> <method>
   echo "=== VoiceOver | $name | $how"
   open -g -n --env PORTICO_UI_TEST_SCENARIO=online --env "PORTICO_UI_TEST_ROOT=/private/tmp/PorticoUITests-$(uuidgen)" "$dir/$name.app" --args --ui-testing
   sleep 5; pid=$(pgrep -f "$name.app/Contents/MacOS")
-  for route in vo-m-m status-menu control-f8 mouse; do
+  for route in vo-m-m mouse mouse-key control-f8; do
     case "$route" in
       vo-m-m) limited osascript -e 'tell application "System Events"' -e 'key code 46 using {control down, option down}' -e 'delay 0.3' -e 'key code 46 using {control down, option down}' -e 'end tell' ;;
-      status-menu) vo 'tell vo cursor to move to status menu' ;;
       control-f8) keys 100 "control down" ;;
-      mouse) "$dir/drive" "$pid" hover; keys 96 "control down, option down, command down" ;;
+      mouse) "$dir/drive" "$pid" hover; vo 'tell commander to perform command "move voiceover cursor to mouse pointer"' ;;
+      mouse-key) "$dir/drive" "$pid" hover; keys 96 "control down, option down, shift down" ;;
     esac
     sleep 2; phrase "$route"
     for direction in none right left; do
@@ -51,7 +51,6 @@ try() { # <app> <method>
         sleep 1; phrase "$direction"
       done
     done
-    keys 53 "shift down" >/dev/null
   done
   echo "  focused the item: ${found:-no}; cursor bounds: $(vo 'get bounds of vo cursor')"
   "$dir/drive" "$pid" info | sed 's/^/  /' | grep item:
