@@ -77,8 +77,8 @@ A green run does **not** replace these steps on a spare Mac:
   Command-F5 to turn on VoiceOver. Hold Control-Option and press M twice. Press
   Control-Option-Left or Right Arrow until you reach the item that VoiceOver calls
   "Portico". Press Control-Option-Space.
-  **Record** the name VoiceOver read and whether the window opens. Press Command-F5 again to turn VoiceOver
-  off.
+  **Record** the name VoiceOver read and whether the window opens. Press
+  Command-F5 again to turn VoiceOver off.
 - **Look for `NOT CHECKED` and `MANUAL` in the log.** The script and the workflow
   print them for what they left out.
 
